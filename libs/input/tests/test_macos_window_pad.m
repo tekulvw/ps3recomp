@@ -53,10 +53,37 @@ int main(int argc, char** argv) { @autoreleasepool {
     assert(cellPadSetPortSetting(0, CELL_PAD_SETTING_PRESS_ON) == CELL_OK);
     s_dev = MTLCreateSystemDefaultDevice(); assert(s_dev);
     s_width=320; s_height=180;
+    __block unsigned launch_notifications=0;
+    id launch_observer=[[NSNotificationCenter defaultCenter]
+        addObserverForName:NSApplicationDidFinishLaunchingNotification object:nil queue:nil
+        usingBlock:^(NSNotification* note) { (void)note; ++launch_notifications; }];
     assert(create_window_impl("ps3recomp keyboard regression") == 0);
     /* Under ARC a closed window must not also release itself (as tests/test_native_osk_macos.m does). */
     s_window.releasedWhenClosed=NO;
-    [NSApp finishLaunching];
+    for (int i=0; i<40 && ![NSRunningApplication currentApplication].finishedLaunching; ++i) {
+        NSEvent* event=[NSApp nextEventMatchingMask:NSEventMaskAny
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]
+            inMode:NSDefaultRunLoopMode dequeue:YES];
+        if(event) [NSApp sendEvent:event];
+    }
+    assert([NSRunningApplication currentApplication].finishedLaunching &&
+           "production window creation must complete AppKit application launching");
+    assert(launch_notifications==1 && "window creation must finish launching once");
+    if (argc==2 && !strcmp(argv[1],"lifecycle")) {
+        // Reinitializing a window must not repeat application launch lifecycle.
+        // This mode sends no keyboard, mouse, controller or accessibility input.
+        NSWindow* first=s_window;
+        assert(create_window_impl("ps3recomp launch lifecycle regression") == 0);
+        s_window.releasedWhenClosed=NO;
+        assert([NSRunningApplication currentApplication].finishedLaunching);
+        assert(launch_notifications==1);
+        [first close]; [s_window close];
+        [[NSNotificationCenter defaultCenter] removeObserver:launch_observer];
+        assert(cellPadEnd()==CELL_OK);free(vm_base);
+        puts("production AppKit window completes launching exactly once; no input sent");
+        return 0;
+    }
+    [[NSNotificationCenter defaultCenter] removeObserver:launch_observer];
     wait_key(s_window);
     NSView* view = s_window.contentView;
     assert([view acceptsFirstResponder] && "native view must accept game keys");

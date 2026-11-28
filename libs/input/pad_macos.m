@@ -1,9 +1,43 @@
 #import "pad_macos.h"
 #include "cellPad.h"
 #include <stdatomic.h>
+#include <time.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include "../misc/osk_native.h"
 
 static _Atomic(uint32_t) s_keys;
 static _Atomic(int) s_focused;
+static _Atomic(int) s_owned_focused,s_owned_session_ok;
+static _Atomic(uint64_t) s_focus_serial,s_window_id,s_focus_clock;
+static _Atomic(int) s_session_active=1;
+static _Atomic(uint64_t) s_focus_generation=1;
+static NSTimer* s_focus_timer;
+static int owned_harness_enabled(void){
+ static int enabled=-1;
+ if(enabled<0){const char* protocol=getenv("PAD_FILE_PROTOCOL");enabled=protocol&&!strcmp(protocol,"D1");}
+ return enabled;
+}
+static uint64_t focus_now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;}
+static void publish_focus(uint64_t window,int focused){
+ atomic_fetch_add(&s_focus_serial,1);
+ if(window!=atomic_load(&s_window_id)||focused!=atomic_load(&s_owned_focused))atomic_fetch_add(&s_focus_generation,1);
+ atomic_store(&s_window_id,window);atomic_store(&s_owned_focused,focused);atomic_store(&s_focus_clock,focus_now_ms());
+ atomic_fetch_add(&s_focus_serial,1);
+}
+PS3RecompMacOSPadFocus ps3recomp_pad_macos_focus(void){
+ PS3RecompMacOSPadFocus r={0};uint64_t before,after,clock=0;unsigned attempts=0;
+ do{if(++attempts>8){r.focused=0;return r;}before=atomic_load(&s_focus_serial);if(before&1)continue;
+  r.window_id=atomic_load(&s_window_id);r.generation=atomic_load(&s_focus_generation);r.focused=atomic_load(&s_owned_focused);clock=atomic_load(&s_focus_clock);
+  after=atomic_load(&s_focus_serial);
+ }while((before&1)||before!=after);
+#ifdef PS3RECOMP_NATIVE_OSK
+ uint64_t osk_generation=0;r.osk_active=osk_native_input_snapshot(&osk_generation);r.generation+=osk_generation;
+ r.osk_focused=osk_native_macos_input_focused(&r.osk_token) && atomic_load(&s_owned_session_ok);
+#endif
+ if(!clock||focus_now_ms()-clock>250){r.focused=0;r.osk_focused=0;}
+ if(r.osk_active)r.focused=0;
+ return r;
+}
 /* Keep physical keys separate so releasing an alias does not release the
  * button still held by its other key. Physical codes are layout-independent. */
 static const struct { unsigned short code; uint16_t button; } s_map[] = {
@@ -50,26 +84,56 @@ uint16_t ps3recomp_pad_macos_buttons(void) {
 }
 @implementation PS3RecompPadView
 - (BOOL)acceptsFirstResponder { return YES; }
+- (void)updateHarnessFocus {
+    if(!owned_harness_enabled())return;
+    /* Cocoa state is sampled only on its owner thread. A stalled UI publisher
+     * expires in the guest snapshot. No activation or input event is sent. */
+    NSDictionary* session=CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    BOOL unlocked=session && ![session[@"CGSSessionScreenIsLocked"] boolValue]
+        && [session[(__bridge NSString*)kCGSessionOnConsoleKey] boolValue];
+    atomic_store(&s_owned_session_ok,atomic_load(&s_session_active)&&unlocked);
+    BOOL focused=atomic_load(&s_owned_session_ok)&&NSApp.isActive&&self.window.isKeyWindow
+        && self.window.firstResponder==self && !self.window.attachedSheet;
+    publish_focus(self.window ? (uint64_t)self.window.windowNumber : 0,focused);
+}
+- (void)applicationChanged:(NSNotification*)note {(void)note;[self updateHarnessFocus];}
+- (void)sessionLost:(NSNotification*)note {(void)note;atomic_store(&s_session_active,0);[self releaseKeys];}
+- (void)sessionRestored:(NSNotification*)note {(void)note;atomic_store(&s_session_active,1);[self updateHarnessFocus];}
 - (void)releaseKeys {
-    atomic_store(&s_focused, 0);
+    publish_focus(atomic_load(&s_window_id),0);
+    atomic_store(&s_focused,0);
     atomic_store(&s_keys, 0);
 }
 - (BOOL)becomeFirstResponder {
-    atomic_store(&s_focused, self.window.isKeyWindow);
+    atomic_store(&s_focused,self.window.isKeyWindow);
+    [self updateHarnessFocus];
     return YES;
 }
 - (BOOL)resignFirstResponder { [self releaseKeys]; return YES; }
 - (void)windowBecameKey:(NSNotification*)note {
     (void)note;
-    if (self.window.firstResponder == self) atomic_store(&s_focused, 1);
+    if(self.window.firstResponder==self)atomic_store(&s_focused,1);
+    [self updateHarnessFocus];
 }
 - (void)windowLostKey:(NSNotification*)note { (void)note; [self releaseKeys]; }
 - (void)viewWillMoveToWindow:(NSWindow*)newWindow {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:self];
+    [s_focus_timer invalidate];s_focus_timer=nil;
     [self releaseKeys];
     [super viewWillMoveToWindow:newWindow];
     if (newWindow) {
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self selector:@selector(applicationChanged:) name:NSApplicationDidBecomeActiveNotification object:NSApp];
+        [nc addObserver:self selector:@selector(applicationChanged:) name:NSApplicationDidResignActiveNotification object:NSApp];
+        NSNotificationCenter* workspace=[NSWorkspace sharedWorkspace].notificationCenter;
+        [workspace addObserver:self selector:@selector(sessionLost:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+        [workspace addObserver:self selector:@selector(sessionRestored:) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+        __weak PS3RecompPadView* weakSelf=self;
+        if(owned_harness_enabled()){
+        s_focus_timer=[NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer*t){(void)t;[weakSelf updateHarnessFocus];}];
+        [[NSRunLoop mainRunLoop] addTimer:s_focus_timer forMode:NSRunLoopCommonModes];
+        }
         [nc addObserver:self selector:@selector(windowBecameKey:) name:NSWindowDidBecomeKeyNotification object:newWindow];
         [nc addObserver:self selector:@selector(windowLostKey:) name:NSWindowDidResignKeyNotification object:newWindow];
         [nc addObserver:self selector:@selector(windowLostKey:) name:NSWindowWillCloseNotification object:newWindow];

@@ -149,6 +149,7 @@ int main(int argc,char** argv){
  memset(memory+0x1100,0,20);
  int32_t rc=cellOskDialogLoadAsync(-1,(void*)0x1100,(void*)0x1000);
  if(rc){fprintf(stderr,"FAIL: valid retail LoadAsync without artificial Init returned %08X\n",(uint32_t)rc);return 1;}
+ uint64_t input_generation=0;assert(osk_native_input_snapshot(&input_generation) && input_generation==request.token);
  assert(opens==1 && request.message[0]=='N' && request.limit==32);
  assert(load()==(int32_t)0x8002B105);
  g_ps3_guest_caller=cb;assert(!cellSysutilRegisterCallback(1,(void*)0x3000,(void*)0xDEAD));
@@ -159,6 +160,7 @@ int main(int argc,char** argv){
  uint16_t text[]={'P',0x03A9,0xD83D,0xDE80,0};
  pthread_t worker;assert(!pthread_create(&worker,NULL,background_finish,text));assert(!pthread_join(worker,NULL));assert(events==1);
  cellSysutilCheckCallback();assert(events==2 && statuses[1]==0x503);assert(osk_native_has_ui_result(request.token));
+ assert(!osk_native_input_snapshot(&input_generation) && input_generation==request.token);
  result_at(2);assert(!cellOskDialogUnloadAsync((void*)0x1200));
  assert(read32(0x1200)==0 && read32(0x1204)==2);
  assert(read16(0x2200)=='P' && read16(0x2202)==0x03A9 && read16(0x2204)==0 && memory[0x2206]==0xA5);

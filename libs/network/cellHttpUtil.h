@@ -74,7 +74,12 @@ s32 cellHttpUtilUnescapeUri(u8* out, u32 outSize,
 s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
                                const char* key, const char* value, u32* written);
 
-/* Base64 encode/decode (used for HTTP Basic auth) */
+/* Console export: exactly 4 * ceil(len / 3) bytes, no trailing NUL.
+ * The ABI has no capacity argument; the caller owns that output allocation.
+ * Pointers are guest EAs, as for every other HLE entry point. */
+s32 cellHttpUtilBase64Encoder(char* out, const void* input, u32 len);
+
+/* Existing capacity-taking convenience encode/decode helpers. */
 s32 cellHttpUtilBase64Encode(char* out, u32 outSize,
                               const u8* data, u32 dataSize, u32* written);
 s32 cellHttpUtilBase64Decode(u8* out, u32 outSize,
