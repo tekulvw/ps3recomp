@@ -19,8 +19,10 @@ extern "C" {
  * Error codes
  * -----------------------------------------------------------------------*/
 #define CELL_HTTP_UTIL_ERROR_INVALID_PARAM  0x80711001
-#define CELL_HTTP_UTIL_ERROR_NO_MEMORY      0x80711002
-#define CELL_HTTP_UTIL_ERROR_NO_BUFFER      0x80711003
+#define CELL_HTTP_UTIL_ERROR_NO_MEMORY      0x80711001
+#define CELL_HTTP_UTIL_ERROR_NO_BUFFER      0x80711002
+#define CELL_HTTP_UTIL_ERROR_NO_STRING      0x80711003
+#define CELL_HTTP_UTIL_ERROR_INVALID_LENGTH 0x80711009
 #define CELL_HTTP_UTIL_ERROR_PARSE_FAILED   0x80711004
 
 /* ---------------------------------------------------------------------------
@@ -63,7 +65,12 @@ s32 cellHttpUtilUnescapeUri(u8* out, u32 outSize,
 s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
                                const char* key, const char* value, u32* written);
 
-/* Base64 encode/decode (used for HTTP Basic auth) */
+/* Console export: exactly 4 * ceil(len / 3) bytes, no trailing NUL.
+ * The ABI has no capacity argument; the caller owns that output allocation.
+ * Pointers are guest EAs, as for every other HLE entry point. */
+s32 cellHttpUtilBase64Encoder(char* out, const void* input, u32 len);
+
+/* Existing capacity-taking convenience encode/decode helpers. */
 s32 cellHttpUtilBase64Encode(char* out, u32 outSize,
                               const u8* data, u32 dataSize, u32* written);
 s32 cellHttpUtilBase64Decode(u8* out, u32 outSize,
