@@ -972,6 +972,15 @@ static int create_window_impl(const char* title)
 #ifndef PS3RECOMP_DISABLE_NATIVE_OSK
     osk_native_macos_set_window((__bridge void*)s_window);
 #endif
+    /* Our manual event pump bypasses NSApplication.run, which normally calls
+     * finishLaunching. Complete that standard lifecycle once, including for
+     * direct execution from an app bundle. An embedding application may have
+     * already completed it before creating this window. */
+    static dispatch_once_t launch_once;
+    dispatch_once(&launch_once, ^{
+        if (![NSRunningApplication currentApplication].finishedLaunching)
+            [NSApp finishLaunching];
+    });
     [NSApp activateIgnoringOtherApps:YES];
     fps_start();
     return 0;
