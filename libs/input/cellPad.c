@@ -29,6 +29,14 @@
 #ifdef _WIN32
 #include "pad_file_analog_win32.h"
 #else
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(PAD_D1_FOCUS_SNAPSHOT)
+#define PAD_D1_FOCUS_SNAPSHOT(out) do { \
+    PS3RecompMacOSPadFocus f=ps3recomp_pad_macos_focus(); \
+    (out)->window_id=f.window_id;(out)->generation=f.generation; \
+    (out)->focused=f.focused;(out)->osk_active=f.osk_active; \
+    (out)->osk_focused=f.osk_focused;(out)->osk_token=f.osk_token; \
+} while(0)
+#endif
 #include "pad_file_analog_io.h"
 #endif
 #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX */
@@ -1189,7 +1197,11 @@ skip_inject: ;
                       }
 #endif
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
-      if (s_pf && port_no == 0) {
+      if (s_pf && port_no == 0
+#ifndef _WIN32
+          && !pad_file_owned_selected()
+#endif
+      ) {
           int admit = 1;
 #ifdef _WIN32
           if (require_focus) {
@@ -1419,6 +1431,19 @@ emit:
         /* Optional owned PAD_FILE A1 extension. Hold the diagnostic lock through
          * the actual guest copy; len=0 drain reads never consume a hold/release. */
         uint8_t injected_axes[4];int injected_active=0;
+#ifndef _WIN32
+        unsigned owned_mask=0;
+        int owned_lock=port_no==0&&pad_file_owned_begin(pad_now_ms(),&owned_mask);
+        if(port_no==0&&pad_file_owned_selected()) {
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1]=(u16)(owned_mask&255);
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL2]=(u16)(owned_mask>>8);
+            for(unsigned i=CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X;i<=CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y;i++)data->button[i]=128;
+            /* D1 owns this virtual report, including pressures. Host input and
+             * unrelated legacy injection cannot contaminate its receipt. */
+            static const unsigned bits[12]={5,7,4,6,12,13,14,15,10,11,8,9};
+            for(unsigned i=0;i<12;i++)data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT+i]=(owned_mask&(1u<<bits[i]))?255:0;
+        }
+#endif
 #ifdef _WIN32
 #ifdef OSK_NATIVE_HAS_WIN32_HOST
         if(osk_native_win32_input_active())analog_allowed=0;
@@ -1444,6 +1469,7 @@ emit:
 #ifdef _WIN32
         if(injected_lock)pad_file_analog_commit(data->len>0,(long)GetCurrentProcessId());
 #else
+        if(owned_lock)pad_file_owned_commit(data->len>0,pad_now_ms());
         if(injected_lock)pad_file_analog_commit(data->len>0,(long)getpid());
 #endif
     }
