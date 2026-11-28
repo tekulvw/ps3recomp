@@ -10,6 +10,7 @@
 
 #include "ps3emu/ps3types.h"
 #include "ps3emu/error_codes.h"
+#include "cellHttp.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,8 @@ extern "C" {
 #define CELL_HTTP_UTIL_ERROR_NO_MEMORY      0x80711001
 #define CELL_HTTP_UTIL_ERROR_NO_BUFFER      0x80711002
 #define CELL_HTTP_UTIL_ERROR_NO_STRING      0x80711003
+#define CELL_HTTP_UTIL_ERROR_INSUFFICIENT   0x80711004
+#define CELL_HTTP_UTIL_ERROR_INVALID_URI    0x80711005
 #define CELL_HTTP_UTIL_ERROR_INVALID_LENGTH 0x80711009
 #define CELL_HTTP_UTIL_ERROR_PARSE_FAILED   0x80711004
 
@@ -44,7 +47,13 @@ typedef struct CellHttpUtilUri {
  * URL parsing
  * -----------------------------------------------------------------------*/
 
-s32 cellHttpUtilParseUri(CellHttpUtilUri* uri, const char* url,
+/* Console ABI: writes exactly 28 guest bytes; strings live in caller pool.
+ * NULL descriptor/pool with required queries its BE32 pool size. */
+s32 cellHttpUtilParseUri(CellHttpUri* uri, const char* url,
+                          void* pool, u32 poolSize, u32* required);
+/* Historical inline-array convenience API, not a firmware export. BuildUri
+ * below continues to consume this layout. */
+s32 ps3_http_util_parse_uri_inline(CellHttpUtilUri* uri, const char* url,
                           void* pool, u32 poolSize, u32* required);
 s32 cellHttpUtilBuildUri(char* urlBuf, u32 urlBufSize,
                           const CellHttpUtilUri* uri, u32* written);
