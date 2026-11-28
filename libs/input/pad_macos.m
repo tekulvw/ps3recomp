@@ -12,6 +12,11 @@ static _Atomic(uint64_t) s_focus_serial,s_window_id,s_focus_clock;
 static _Atomic(int) s_session_active=1;
 static _Atomic(uint64_t) s_focus_generation=1;
 static NSTimer* s_focus_timer;
+static int owned_harness_enabled(void){
+ static int enabled=-1;
+ if(enabled<0){const char* protocol=getenv("PAD_FILE_PROTOCOL");enabled=protocol&&!strcmp(protocol,"D1");}
+ return enabled;
+}
 static uint64_t focus_now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;}
 static void publish_focus(uint64_t window,int focused){
  atomic_fetch_add(&s_focus_serial,1);
@@ -80,6 +85,7 @@ uint16_t ps3recomp_pad_macos_buttons(void) {
 @implementation PS3RecompPadView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (void)updateHarnessFocus {
+    if(!owned_harness_enabled())return;
     /* Cocoa state is sampled only on its owner thread. A stalled UI publisher
      * expires in the guest snapshot. No activation or input event is sent. */
     NSDictionary* session=CFBridgingRelease(CGSessionCopyCurrentDictionary());
@@ -124,8 +130,7 @@ uint16_t ps3recomp_pad_macos_buttons(void) {
         [workspace addObserver:self selector:@selector(sessionLost:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
         [workspace addObserver:self selector:@selector(sessionRestored:) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
         __weak PS3RecompPadView* weakSelf=self;
-        const char* protocol=getenv("PAD_FILE_PROTOCOL");
-        if(protocol && !strcmp(protocol,"D1")){
+        if(owned_harness_enabled()){
         s_focus_timer=[NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer*t){(void)t;[weakSelf updateHarnessFocus];}];
         [[NSRunLoop mainRunLoop] addTimer:s_focus_timer forMode:NSRunLoopCommonModes];
         }
