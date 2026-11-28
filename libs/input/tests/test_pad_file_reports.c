@@ -6,6 +6,10 @@ static uint64_t fake_ms=1000;
 static int fixture_clock_gettime(clockid_t id,struct timespec* ts)
 { (void)id;ts->tv_sec=fake_ms/1000;ts->tv_nsec=(fake_ms%1000)*1000000;return 0; }
 #define clock_gettime fixture_clock_gettime
+static int owned_focus=1, owned_osk=0;
+static uint64_t owned_generation=1, owned_window=77;
+#define PAD_D1_FOCUS_FIXTURE 1
+#define PAD_D1_FOCUS_SNAPSHOT(out) do { (out)->window_id=owned_window; (out)->generation=owned_generation; (out)->focused=owned_focus; (out)->osk_active=owned_osk; } while(0)
 #include "../cellPad.c"
 #undef clock_gettime
 #include <assert.h>
@@ -75,6 +79,11 @@ int main(int argc,char** argv)
     if(strcmp(mode,"other-inputs"))setenv("PAD_FILE",path,1);
     else{setenv("PAD_SCRIPT","0:0x0020",1);setenv("PAD_STICK","140,150,160,170",1);}
     if(!strcmp(mode,"always"))setenv("PAD_ALWAYS_CHANGE","1",1);
+    if(!strncmp(mode,"owned",5)){
+        setenv("PAD_FILE_PROTOCOL","D1",1);setenv("PAD_FILE_REQUIRE_FOCUS","1",1);
+        setenv("PAD_FILE_ANALOG_NONCE","owned",1);
+    }
+    if(!strcmp(mode,"owned-initial"))owned_focus=0;
     if(!strcmp(mode,"analog"))setenv("PAD_FILE_ANALOG_NONCE","owned",1);
     vm_base=mmap(NULL,0x10000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
     assert(vm_base!=MAP_FAILED);ppu_vm_size=0x10000;
@@ -82,7 +91,59 @@ int main(int argc,char** argv)
     /* First call takes the host report. Admission on subsequent same-tick
      * reads is allowed, but these are len0 and must not spend a hold. */
     assert(read_pad(0)>0);
-    if(!strcmp(mode,"drains")){
+    if(!strncmp(mode,"owned",5)){
+        char state[1024],ack[1024],line[2048],command[256];
+        snprintf(state,sizeof state,"%s.state",path);snprintf(ack,sizeof ack,"%s.ack",path);
+        FILE*f=fopen(state,"r");assert(f && fgets(line,sizeof line,f));fclose(f);
+        assert(strstr(line,"\"protocol\":\"D1\"") && strstr(line,"\"window_id\":77") && strstr(line,"\"focus_generation\":1"));
+        if(!strcmp(mode,"owned-queued")){
+            snprintf(command,sizeof command,"D1 owned 1 2 1500 %ld 77 1 16384\n",(long)getpid());publish(path,command);
+            owned_focus=0;owned_generation=2;assert(read_pad(0)==0&&!buttons()&&!file_size(path));assert(access(ack,F_OK));
+            next_report();assert(read_pad(0)>0&&!buttons());f=fopen(ack,"r");assert(f&&fgets(line,sizeof line,f));fclose(f);
+            assert(strstr(line,"\"status\":\"canceled\"")&&strstr(line,"\"sequence\":1")&&strstr(line,"\"delivered\":0")&&strstr(line,"\"focus_generation\":1"));
+        }else if(!strcmp(mode,"owned-initial")){
+            snprintf(command,sizeof command,"D1 owned 1 2 1500 %ld 77 1 16384\n",(long)getpid());publish(path,command);
+            assert(read_pad(0)==0&&!buttons()&&!file_size(path));
+            owned_focus=1;owned_generation++;publish(path,command);next_report();assert(read_pad(0)>0&&!buttons()&&!file_size(path));
+            snprintf(command,sizeof command,"D1 owned 2 1 1500 %ld 77 2 8\n",(long)getpid());publish(path,command);
+            next_report();assert(read_pad(0)>0&&buttons()==CELL_PAD_CTRL_START);next_report();assert(read_pad(0)>0&&!buttons());
+        }else if(!strcmp(mode,"owned-identity")){
+            const char*bad[]={"D1 owned 1 2 1500 %ld 78 1 16384\n","D1 owned 1 2 1500 %ld 77 2 16384\n","D1 owned 1 121 1500 %ld 77 1 16384\n","D1 owned 1 2 1000 %ld 77 1 16384\n","D1 owned 1 2 20000 %ld 77 1 16384\n","D1 owned 1 2 1500 %ld 77 1 65536\n","D1 owned 1 0 1500 %ld 77 1 8\n","D1 owned 1 2 1500 %ld 77 1 16384 trailing\n"};
+            for(unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++){snprintf(command,sizeof command,bad[i],(long)getpid());publish(path,command);next_report();assert(read_pad(0)>0&&!buttons());assert(access(ack,F_OK));}
+            snprintf(command,sizeof command,"D1 owned 1 2 1500 %ld 77 1 16384\n",(long)getpid()+1);publish(path,command);next_report();assert(read_pad(0)>0&&!buttons()&&access(ack,F_OK));
+        }else if(!strcmp(mode,"owned-release")){
+            snprintf(command,sizeof command,"D1 owned 1 0 1500 %ld 77 1 0\n",(long)getpid());publish(path,command);
+            assert(read_pad(0)==0&&access(ack,F_OK));next_report();assert(read_pad(0)>0&&!buttons());
+            f=fopen(ack,"r");assert(f&&fgets(line,sizeof line,f));fclose(f);assert(strstr(line,"\"status\":\"released\"")&&strstr(line,"\"delivered\":0"));
+        }else if(!strcmp(mode,"owned-symlink")){
+            char target[1024];snprintf(target,sizeof target,"%s.target",path);publish(target,"preserve");assert(!unlink(path)&&!symlink(target,path));
+            next_report();assert(read_pad(0)>0&&!buttons());f=fopen(target,"r");assert(f&&fgets(line,sizeof line,f));fclose(f);assert(!strcmp(line,"preserve"));
+        }else if(!strcmp(mode,"owned-reject")){
+            const char*bad[]={"0x4000 2\n","A1 owned 1 2 1500 128 128 200 128\n","D1 foreign 1 2 1500 1 77 1 16384\n"};
+            for(unsigned i=0;i<3;i++){publish(path,bad[i]);next_report();assert(read_pad(0)>0 && !buttons());assert(access(ack,F_OK));}
+        }else{
+            snprintf(command,sizeof command,"D1 owned 1 2 1500 %ld 77 1 16384\n",(long)getpid());publish(path,command);
+            assert(read_pad(0)==0 && !file_size(path) && access(ack,F_OK));drains(100);
+            next_report();assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_CROSS);
+            assert(word(CELL_PAD_BTN_OFFSET_DIGITAL1)==0 && word(CELL_PAD_BTN_OFFSET_DIGITAL2)==0x40);assert(access(ack,F_OK));
+            const char*status="consumed";unsigned delivered=2;
+            if(!strcmp(mode,"owned-focus") || !strcmp(mode,"owned-osk")){
+                owned_generation++;if(!strcmp(mode,"owned-focus"))owned_focus=0;else owned_osk=1;
+                publish(path,command);assert(read_pad(0)==0 && !buttons() && !file_size(path));assert(access(ack,F_OK));
+                owned_focus=1;owned_osk=0;status="canceled";delivered=1;
+            }else if(!strcmp(mode,"owned-expiry")){fake_ms=1500;status="expired";delivered=1;}
+            else{next_report();assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_CROSS);assert(access(ack,F_OK));drains(100);}
+            next_report();assert(read_pad(0)>0 && !buttons());
+            f=fopen(ack,"r");assert(f&&fgets(line,sizeof line,f));fclose(f);
+            char field[80];snprintf(field,sizeof field,"\"delivered\":%u",delivered);assert(strstr(line,field));
+            snprintf(field,sizeof field,"\"status\":\"%s\"",status);assert(strstr(line,field));
+            assert(strstr(line,"\"neutral_delivered\":true") && strstr(line,"\"sequence\":1") && strstr(line,"\"mask\":16384"));
+            publish(path,command);next_report();assert(read_pad(0)>0&&!buttons()); /* replay / old generation */
+            snprintf(command,sizeof command,"D1 owned 2 1 %llu %ld 77 %llu 8\n",(unsigned long long)(fake_ms+500),(long)getpid(),(unsigned long long)owned_generation);
+            publish(path,command);next_report();assert(read_pad(0)>0&&buttons()==CELL_PAD_CTRL_START);
+            next_report();assert(read_pad(0)>0&&!buttons());
+        }
+    }else if(!strcmp(mode,"drains")){
         publish(path,"0x4000 4\n");assert(read_pad(0)==0);
         assert(!file_size(path)); /* admission ACK is not packet consumption */
         drains(200);held_reports(4,CELL_PAD_CTRL_CROSS,0);
