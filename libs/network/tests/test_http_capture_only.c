@@ -68,14 +68,11 @@ int main(int argc, char** argv)
     if (argc == 2 && strcmp(argv[1], "invalid") == 0)
         return cellHttpSendRequest(CELL_HTTP_MAX_TRANSACTIONS, NULL, 0, NULL)
                     == CELL_HTTP_ERROR_NOT_FOUND ? 0 : 7;
-    if (getenv("PS3RECOMP_HTTP_CAPTURE_ONLY") &&
-        strcmp(getenv("PS3RECOMP_HTTP_CAPTURE_ONLY"), "1") == 0) {
-        strcpy((char*)vm_base + 0x500, "HEADER_NAME_SECRET_CANARY");
-        strcpy((char*)vm_base + 0x540, "HEADER_HMAC_SECRET_CANARY");
-        if (cellHttpAddRequestHeader(trans, (char*)(uintptr_t)0x500,
-                                    (char*)(uintptr_t)0x540) != CELL_OK)
-            return 6;
-    }
+    strcpy((char*)vm_base + 0x500, "HEADER_NAME_SECRET_CANARY");
+    strcpy((char*)vm_base + 0x540, "HEADER_HMAC_SECRET_CANARY");
+    if (cellHttpAddRequestHeader(trans, (char*)(uintptr_t)0x500,
+                                (char*)(uintptr_t)0x540) != CELL_OK)
+        return 6;
     if (argc == 2 && strcmp(argv[1], "aborted") == 0) {
         cellHttpAbortTransaction(trans);
         return cellHttpSendRequest(trans, (void*)(uintptr_t)0x400, 18,

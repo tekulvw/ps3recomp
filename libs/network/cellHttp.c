@@ -1003,7 +1003,7 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
 
     if (!http_capture_only())
         printf("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
-               transId, name, value);
+               transId, h->name, h->value);
     return CELL_OK;
 }
 

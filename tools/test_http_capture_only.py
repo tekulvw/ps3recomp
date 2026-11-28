@@ -47,6 +47,8 @@ def main():
                 assert "NETWORK TRIPWIRE" not in output, output
             else:
                 assert PREFIX not in output and "NETWORK TRIPWIRE DNS" in output, output
+                assert "HEADER_NAME_SECRET_CANARY: HEADER_HMAC_SECRET_CANARY" in output, output
+                assert "BODY_SECRET_CANARY" not in output, output
             print(f"PASS capture setting {value!r}: exit {expected}")
         env["PS3RECOMP_HTTP_CAPTURE_ONLY"] = "1"
         run = subprocess.run([str(exe), "fragment"], env=env, text=True, capture_output=True, timeout=5)
