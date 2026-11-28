@@ -16,10 +16,13 @@ static int pad_analog_token(const char*s){
     for(;*s;s++)if(!((*s>='a'&&*s<='z')||(*s>='A'&&*s<='Z')||(*s>='0'&&*s<='9')||*s=='_'||*s=='-'))return 0;
     return 1;
 }
+#include <errno.h>
+#include "pad_file_owned.h"
 /* The caller holds this lock across the actual final guest copy and commit.
  * Default-off calls return before taking the lock after first initialization. */
 static int pad_file_analog_begin(uint64_t now,uint8_t axes[4],int*active){
     *active=0;
+    if(pad_file_owned_selected())return 0;
     if(atomic_load_explicit(&pad_analog_configured,memory_order_acquire)==1)return 0;
     /* Another guest caller owns this optional diagnostic state. Keep this
      * report on the ordinary path; a later positive report retries admission. */
