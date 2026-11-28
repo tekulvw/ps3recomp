@@ -348,6 +348,50 @@ s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
 static const char s_b64_table[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/* Firmware ABI (NID 0x83FAA354). See RPCS3 cellHttpUtil's three-argument
+ * declaration/error checks; encode bytes per RFC 4648 section 4. No URI or
+ * network state is involved. Unlike the convenience helper below, this
+ * export neither takes a capacity nor appends a NUL. */
+s32 cellHttpUtilBase64Encoder(char* out, const void* input, u32 len)
+{
+    if (!input || !len)
+        return (s32)CELL_HTTP_UTIL_ERROR_NO_STRING;
+    if (!out)
+        return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+
+    /* HLE receives raw register values: reject upper bits before narrowing,
+     * otherwise e.g. 0x100000000 aliases guest EA zero. */
+    if ((uintptr_t)input > UINT32_MAX || (uintptr_t)out > UINT32_MAX)
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
+    extern uint32_t ppu_vm_size; /* zero denotes the full 32-bit mapping */
+    const u32 src_ea = (u32)(uintptr_t)input;
+    const u32 dst_ea = (u32)(uintptr_t)out;
+    const uint64_t needed = (((uint64_t)len + 2) / 3) * 4;
+    const uint64_t src_end = (uint64_t)src_ea + len;
+    const uint64_t dst_end = (uint64_t)dst_ea + needed;
+    /* Reject wrap/invalid ranges before any read or partial output. The
+     * absent capacity argument cannot establish the caller's allocation. */
+    if (!vm_base || src_end > 0x100000000ull || dst_end > 0x100000000ull ||
+        (ppu_vm_size && (src_end > ppu_vm_size || dst_end > ppu_vm_size)))
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
+    const u8* data = GUEST_PTR(input, const u8*);
+    char* encoded = GUEST_PTR(out, char*);
+    u32 pos = 0;
+    for (u32 i = 0; i < len;) {
+        const u32 remaining = len - i;
+        u32 n = (u32)data[i++] << 16;
+        if (remaining > 1) n |= (u32)data[i++] << 8;
+        if (remaining > 2) n |= data[i++];
+        encoded[pos++] = s_b64_table[(n >> 18) & 63];
+        encoded[pos++] = s_b64_table[(n >> 12) & 63];
+        encoded[pos++] = remaining > 1 ? s_b64_table[(n >> 6) & 63] : '=';
+        encoded[pos++] = remaining > 2 ? s_b64_table[n & 63] : '=';
+    }
+    return CELL_OK;
+}
+
 s32 cellHttpUtilBase64Encode(char* out, u32 outSize,
                               const u8* data, u32 dataSize, u32* written)
 {
