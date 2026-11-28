@@ -956,6 +956,105 @@ s32 cellHttpSetRequestContentLength(CellHttpTransId transId, u64 length)
     return CELL_OK;
 }
 
+/* The console SetHeader export is not the three-argument convenience Add
+ * below. Its descriptor is two BE32 guest EAs. Keep console error values
+ * explicit here; historical convenience APIs use a separate legacy range. */
+enum {
+    HTTP_CONSOLE_NOT_INITIALIZED = 0x80710002u,
+    HTTP_CONSOLE_NO_MEMORY = 0x80710003u,
+    HTTP_CONSOLE_NO_BUFFER = 0x80710004u,
+    HTTP_CONSOLE_INVALID_HEADER = 0x80710008u,
+    HTTP_CONSOLE_BAD_TRANS = 0x80710011u,
+    HTTP_CONSOLE_LINE_EXCEEDS_MAX = 0x80710045u
+};
+
+static int http_header_guest_range(uintptr_t ea, u32 length)
+{
+    extern uint32_t ppu_vm_size; /* zero denotes the full 32-bit mapping */
+    const uint64_t end = (uint64_t)ea + length;
+    return vm_base && ea && ea <= UINT32_MAX && end <= 0x100000000ull &&
+           (!ppu_vm_size || end <= ppu_vm_size);
+}
+
+static s32 http_header_copy(u32 ea, char* out, u32 capacity, int name)
+{
+    if (!ea) return (s32)HTTP_CONSOLE_INVALID_HEADER;
+    for (u32 i = 0; i < capacity; ++i) {
+        if (!http_header_guest_range((uintptr_t)ea + i, 1))
+            return (s32)HTTP_CONSOLE_INVALID_HEADER;
+        unsigned char c = vm_base[(size_t)ea + i];
+        if (!c) {
+            if (name && !i) return (s32)HTTP_CONSOLE_INVALID_HEADER;
+            out[i] = 0;
+            return CELL_OK;
+        }
+        if (name) {
+            /* RFC 9110 field-name = token. Never allow delimiters/CRLF. */
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || strchr("!#$%&'*+-.^_`|~", c)))
+                return (s32)HTTP_CONSOLE_INVALID_HEADER;
+        } else if ((c < 0x20 && c != '\t') || c == 0x7f) {
+            return (s32)HTTP_CONSOLE_INVALID_HEADER;
+        }
+        out[i] = (char)c;
+    }
+    return (s32)HTTP_CONSOLE_LINE_EXCEEDS_MAX;
+}
+
+static int http_header_name_equal(const char* a, const char* b)
+{
+    for (u32 i = 0; i < sizeof(((HttpCustomHeader*)0)->name); ++i) {
+        unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+    return 0;
+}
+
+s32 cellHttpRequestSetHeader(CellHttpTransId transId, const CellHttpHeader* header)
+{
+    if (!s_http_initialized) return (s32)HTTP_CONSOLE_NOT_INITIALIZED;
+    if (transId >= CELL_HTTP_MAX_TRANSACTIONS || !s_transactions[transId].in_use)
+        return (s32)HTTP_CONSOLE_BAD_TRANS;
+    if (!header) return (s32)HTTP_CONSOLE_NO_BUFFER;
+    if (!http_header_guest_range((uintptr_t)header, 8))
+        return (s32)HTTP_CONSOLE_INVALID_HEADER;
+
+    const u32 ea = (u32)(uintptr_t)header;
+    HttpCustomHeader pending;
+    memset(&pending, 0, sizeof pending);
+    s32 error = http_header_copy(vm_read32(ea), pending.name, sizeof pending.name, 1);
+    if (error != CELL_OK) return error;
+    error = http_header_copy(vm_read32(ea + 4), pending.value, sizeof pending.value, 0);
+    if (error != CELL_OK) return error;
+
+    HttpTransSlot* t = &s_transactions[transId];
+    if (t->custom_header_count > CELL_HTTP_MAX_CUSTOM_HEADERS)
+        return (s32)HTTP_CONSOLE_INVALID_HEADER;
+    u32 first = t->custom_header_count;
+    for (u32 i = 0; i < t->custom_header_count; ++i)
+        if (http_header_name_equal(t->custom_headers[i].name, pending.name)) { first = i; break; }
+    if (first == t->custom_header_count) {
+        if (first == CELL_HTTP_MAX_CUSTOM_HEADERS) return (s32)HTTP_CONSOLE_NO_MEMORY;
+        t->custom_headers[t->custom_header_count++] = pending;
+    } else {
+        /* Set replaces every case-insensitive match with one stored value.
+         * Validation and complete guest copies precede any transaction write. */
+        u32 write = first + 1;
+        for (u32 i = first + 1; i < t->custom_header_count; ++i)
+            if (!http_header_name_equal(t->custom_headers[i].name, pending.name))
+                t->custom_headers[write++] = t->custom_headers[i];
+        memset(t->custom_headers + write, 0,
+               (t->custom_header_count - write) * sizeof pending);
+        t->custom_headers[first] = pending;
+        t->custom_header_count = write;
+    }
+    /* Never log names or values: these may carry authentication material. */
+    return CELL_OK;
+}
+
 s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
                              const char* value)
 {
