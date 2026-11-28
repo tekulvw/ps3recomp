@@ -58,6 +58,23 @@ int main(void)
     assert((u32)cellHttpUtilBase64Encoder((char*)0x200, (void*)4090, 20) == 0x80711009u);
     assert((u32)cellHttpUtilBase64Encoder((char*)4090, (void*)0x100, 20) == 0x80711009u);
     assert((u32)cellHttpUtilBase64Encoder((char*)0x200, (void*)0x100, UINT32_MAX) == 0x80711009u);
+#if UINTPTR_MAX > UINT32_MAX
+    /* Reject raw non-32-bit pointers rather than aliasing their low EA. */
+    memset(vm_base, 0x5a, 32);
+    assert((u32)cellHttpUtilBase64Encoder((char*)0x200,
+           (const void*)(uintptr_t)0x100000000ull, 1) == 0x80711009u);
+    assert((u32)cellHttpUtilBase64Encoder((char*)(uintptr_t)0x100000000ull,
+           (const void*)0x100, 1) == 0x80711009u);
+    assert((u32)cellHttpUtilBase64Encoder((char*)0x200,
+           (const void*)(uintptr_t)0x100000100ull, 1) == 0x80711009u);
+    assert((u32)cellHttpUtilBase64Encoder((char*)(uintptr_t)0x100000200ull,
+           (const void*)0x100, 1) == 0x80711009u);
+    assert((u32)cellHttpUtilBase64Encoder((char*)0x200,
+           (const void*)UINTPTR_MAX, 1) == 0x80711009u);
+    assert((u32)cellHttpUtilBase64Encoder((char*)UINTPTR_MAX,
+           (const void*)0x100, 1) == 0x80711009u);
+    for (u32 i = 0; i < 32; ++i) assert(vm_base[i] == 0x5a);
+#endif
     for (u32 i = 0; i < 32; ++i) assert(vm_base[0x200+i] == 0xa5);
     free(vm_base);
     puts("PASS: console Base64 encoder vectors, guest ABI, exact writes and invalid ranges");

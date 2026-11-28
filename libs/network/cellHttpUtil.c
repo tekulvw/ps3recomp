@@ -359,6 +359,11 @@ s32 cellHttpUtilBase64Encoder(char* out, const void* input, u32 len)
     if (!out)
         return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
 
+    /* HLE receives raw register values: reject upper bits before narrowing,
+     * otherwise e.g. 0x100000000 aliases guest EA zero. */
+    if ((uintptr_t)input > UINT32_MAX || (uintptr_t)out > UINT32_MAX)
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
     extern uint32_t ppu_vm_size; /* zero denotes the full 32-bit mapping */
     const u32 src_ea = (u32)(uintptr_t)input;
     const u32 dst_ea = (u32)(uintptr_t)out;
