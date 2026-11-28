@@ -105,6 +105,14 @@ typedef struct {
 static HttpClientSlot s_clients[CELL_HTTP_MAX_CLIENTS];
 static HttpTransSlot  s_transactions[CELL_HTTP_MAX_TRANSACTIONS];
 
+/* Explicit diagnostic only: capture the first request's route, then stop the
+ * process before DNS or sockets. Ordinary HTTP behavior remains the default. */
+static int http_capture_only(void)
+{
+    const char* value = getenv("PS3RECOMP_HTTP_CAPTURE_ONLY");
+    return value && strcmp(value, "1") == 0;
+}
+
 /* ---------------------------------------------------------------------------
  * Helpers
  * -----------------------------------------------------------------------*/
@@ -442,8 +450,9 @@ s32 cellHttpCreateTransaction(CellHttpTransId* transId, CellHttpClientId clientI
                      t->hostname, t->port, t->path);
 
             vm_write32((u32)(uintptr_t)transId, (u32)i);
-            printf("[cellHttp] CreateTransaction(client=%u, %s %s) -> trans=%u\n",
-                   clientId, method, t->url, i);
+            if (!http_capture_only())
+                printf("[cellHttp] CreateTransaction(client=%u, %s %s) -> trans=%u\n",
+                       clientId, method, t->url, i);
             return CELL_OK;
         }
     }
@@ -479,6 +488,17 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     if (t->aborted) {
         printf("[cellHttp] SendRequest(trans=%u) - transaction aborted\n", transId);
         return CELL_HTTP_ERROR_ABORTED;
+    }
+
+    if (http_capture_only()) {
+        /* Fixed slots are NUL-terminated at creation. Query and fragment may
+         * contain credentials; only the route is diagnostic metadata. Do not
+         * print headers or body, and do not rewrite the stored request URI. */
+        int route_len = (int)strcspn(t->path, "?#");
+        printf("[cellHttp] DIAGNOSTIC STOP before network method=%.15s hostname=%.255s port=%u path=%.*s\n",
+               t->method, t->hostname, t->port, route_len, t->path);
+        fflush(NULL);
+        _Exit(85);
     }
 
     printf("[cellHttp] SendRequest(trans=%u, %s %s, bodySize=%u)\n",
@@ -981,8 +1001,9 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
     h->value[sizeof(h->value) - 1] = '\0';
     t->custom_header_count++;
 
-    printf("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
-           transId, name, value);
+    if (!http_capture_only())
+        printf("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
+               transId, name, value);
     return CELL_OK;
 }
 
