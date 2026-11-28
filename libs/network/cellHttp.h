@@ -66,6 +66,12 @@ extern "C" {
 typedef u32 CellHttpClientId;
 typedef u32 CellHttpTransId;
 
+/* Console descriptor: two big-endian 32-bit guest EAs, never host pointers. */
+typedef struct CellHttpHeader {
+    u32 name;
+    u32 value;
+} CellHttpHeader;
+
 /* Guest layout (4-byte EAs): scheme +0, hostname +4, username +8,
  * password +12, path +16, port +20, reserved +24. cellHttp.c reads it by
  * guest offset; this host declaration only names the fields in order. */
@@ -119,6 +125,9 @@ s32 cellHttpSetSendTimeOut(CellHttpTransId transId, u32 usec);
 s32 cellHttpSetRecvTimeOut(CellHttpTransId transId, u32 usec);
 
 s32 cellHttpSetRequestContentLength(CellHttpTransId transId, u64 length);
+/* Console Set replaces case-insensitive matches; copies descriptor strings. */
+s32 cellHttpRequestSetHeader(CellHttpTransId transId, const CellHttpHeader* header);
+/* Existing separate three-argument convenience append API. */
 s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
                              const char* value);
 s32 cellHttpAbortTransaction(CellHttpTransId transId);
