@@ -19,8 +19,8 @@ def main():
    if 'SKIP:' in out:return False
    assert p.returncode==code,(mode,p.returncode,out)
    if code==85:assert PREFIX in out and 'NETWORK_TRIPWIRE' not in out,out
-   if env.get('PS3RECOMP_HTTP_LOCAL_ONLY')=='1' or env.get('PS3RECOMP_HTTP_CAPTURE_ONLY')=='1':assert 'SECRET_CANARY' not in out,out
-   if env.get('PS3RECOMP_HTTP_LOCAL_ONLY')=='1':
+   if ('PS3RECOMP_HTTP_LOCAL_ONLY' in env and env['PS3RECOMP_HTTP_LOCAL_ONLY']!='0') or env.get('PS3RECOMP_HTTP_CAPTURE_ONLY')=='1':assert 'SECRET_CANARY' not in out,out
+   if 'PS3RECOMP_HTTP_LOCAL_ONLY' in env and env['PS3RECOMP_HTTP_LOCAL_ONLY']!='0':
     for line in out.splitlines():
      if line.startswith('[cellHttp]'):
       assert line.startswith((PREFIX,'[cellHttp] LOCAL route allowed','[cellHttp]   Response status:','[cellHttp]   Content-Length:')),line
@@ -42,6 +42,10 @@ def main():
    run('configured-host',dict(configured,PS3RECOMP_HTTP_LOCAL_HOST=host),85)
   run('normal',base,91)
   run('normal',dict(configured,PS3RECOMP_HTTP_LOCAL_ONLY='0'),91)
+  for selected in ('2','true','01',''):
+   run('normal',dict(configured,PS3RECOMP_HTTP_LOCAL_ONLY=selected),85)
+
+  run('normal',dict(configured,PS3RECOMP_HTTP_LOCAL_ONLY='true',PS3RECOMP_HTTP_CAPTURE_ONLY='1'),85)
   run('allow',dict(configured,PS3RECOMP_HTTP_CAPTURE_ONLY='0'),0);run('allow-framing',configured,0);run('redirect',configured,0)
   print(f'PASS {len(cases)} actual local-route cases; numeric transport, denial, capture priority and log redaction')
  return 0

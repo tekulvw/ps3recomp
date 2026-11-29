@@ -7,7 +7,9 @@
 #define PS3RECOMP_HTTP_LOCAL_HOST_ENV "PS3RECOMP_HTTP_LOCAL_HOST"
 #define PS3RECOMP_HTTP_LOCAL_PORT_ENV "PS3RECOMP_HTTP_LOCAL_PORT"
 #define PS3RECOMP_HTTP_LOCAL_PATH_ENV "PS3RECOMP_HTTP_LOCAL_PATH"
-/* Exact mode1; capture-only1 takes priority. Tuple must be GET, canonical
+/* Unset/exact0 is legacy OFF; exact1 selects policy. Any other explicit
+ * value (including empty) restricts logs and stops85 before network.
+ * Capture-only1 always takes priority. Tuple must be GET, canonical
  * RFC1918/127 IPv4, decimal port1..65535, printable slash path without query,
  * fragment, whitespace/control or backslash. Explicit http URI, no credentials,
  * no truncation and no request body/content length are required. Custom headers

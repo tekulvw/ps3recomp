@@ -116,10 +116,13 @@ static int http_capture_only(void)
     return value && strcmp(value, "1") == 0;
 }
 
+/* 0: legacy OFF,1: selected policy,-1: malformed explicit selection.
+ * Invalid selection remains restricted at creation/header logging and send. */
 static int http_local_only(void)
 {
     const char* value=getenv(PS3RECOMP_HTTP_LOCAL_MODE_ENV);
-    return value&&strcmp(value,"1")==0;
+    if(!value||strcmp(value,"0")==0)return 0;
+    return strcmp(value,"1")==0?1:-1;
 }
 static int http_restricted_logs(void){return http_capture_only()||http_local_only();}
 /* Local mode publishes route/status/length metadata only. Legacy logs retain
@@ -617,7 +620,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
 
     const int local_only=http_local_only();
     if(local_only) {
-        if(!http_local_allowed(t,size))http_local_stop(t);
+        if(local_only<0||!http_local_allowed(t,size))http_local_stop(t);
         printf("[cellHttp] LOCAL route allowed method=%.15s hostname=%.255s port=%u path=%.511s\n",t->method,t->hostname,t->port,t->path);
     }
 

@@ -3,6 +3,8 @@
 Default behavior remains the existing HTTP transport. Capture-only exact1 keeps
 priority and its existing stop85 before DNS/socket behavior. A distinct exact1
 local-only switch permits one configured route, including repeated requests.
+Unset/exact0 is legacy OFF. Every other explicit selection (including empty)
+is malformed: raw logs stay suppressed and SendRequest stops85 before network.
 
 The environment tuple specifies METHOD, HOST, PORT and PATH. Only GET over an
 explicit http URI, with zero request bytes/content length, canonical dotted IPv4
