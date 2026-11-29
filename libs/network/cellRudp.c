@@ -1,7 +1,9 @@
 /*
  * ps3recomp - cellRudp HLE implementation
  *
- * Offline stub. Context management works, connect/send return errors.
+ * No RUDP transport. Library-wide state (init, event handler, internal I/O
+ * thread settings) is kept; context creation is refused before any guest
+ * write, so the per-context calls below only ever see unknown contexts.
  */
 
 #include "cellRudp.h"
@@ -12,25 +14,29 @@
 /* Internal state */
 
 static int s_initialized = 0;
+static u32 s_event_handler, s_event_arg;
+static int s_io_thread_enabled;
+static u32 s_io_stack_size, s_io_priority;
 
 typedef struct {
     int in_use;
     s32 state;
-    CellRudpEventHandler handler;
-    void* handlerArg;
 } RudpCtx;
 
 static RudpCtx s_ctx[CELL_RUDP_CTX_MAX];
 
 /* API */
 
-s32 cellRudpInit(u32 maxContexts)
+s32 cellRudpInit(void* allocator)
 {
-    (void)maxContexts;
+    (void)allocator;
     printf("[cellRudp] Init()\n");
     if (s_initialized)
         return (s32)CELL_RUDP_ERROR_ALREADY_INITIALIZED;
     memset(s_ctx, 0, sizeof(s_ctx));
+    s_event_handler = s_event_arg = 0;
+    s_io_thread_enabled = 0;
+    s_io_stack_size = s_io_priority = 0;
     s_initialized = 1;
     return CELL_OK;
 }
@@ -38,32 +44,46 @@ s32 cellRudpInit(u32 maxContexts)
 s32 cellRudpEnd(void)
 {
     printf("[cellRudp] End()\n");
+    if (!s_initialized)
+        return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
+    s_event_handler = s_event_arg = 0;
+    s_io_thread_enabled = 0;
     s_initialized = 0;
     return CELL_OK;
 }
 
-s32 cellRudpCreateContext(const CellRudpOption* option,
-                            CellRudpEventHandler handler,
-                            void* arg, CellRudpCtxId* ctxId)
+s32 cellRudpSetEventHandler(u32 handler, u32 arg)
 {
-    (void)option;
-    printf("[cellRudp] CreateContext()\n");
+    if (!s_initialized)
+        return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
+    s_event_handler = handler;
+    s_event_arg = arg;
+    printf("[cellRudp] SetEventHandler(0x%08x, 0x%08x): kept; no transport raises events\n",
+           (unsigned)handler, (unsigned)arg);
+    return CELL_OK;
+}
 
-    if (!s_initialized) return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
-    if (!ctxId) return (s32)CELL_RUDP_ERROR_INVALID_ARGUMENT;
+s32 cellRudpEnableInternalIOThread(u32 stackSize, u32 priority)
+{
+    if (!s_initialized)
+        return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
+    if (s_io_thread_enabled)
+        return (s32)CELL_RUDP_ERROR_ALREADY_INITIALIZED;
+    s_io_thread_enabled = 1;
+    s_io_stack_size = stackSize;
+    s_io_priority = priority;
+    printf("[cellRudp] EnableInternalIOThread(stack=0x%x, prio=%u): no transport, no I/O to process\n",
+           (unsigned)stackSize, (unsigned)priority);
+    return CELL_OK;
+}
 
-    for (int i = 0; i < CELL_RUDP_CTX_MAX; i++) {
-        if (!s_ctx[i].in_use) {
-            memset(&s_ctx[i], 0, sizeof(RudpCtx));
-            s_ctx[i].in_use = 1;
-            s_ctx[i].state = CELL_RUDP_STATE_IDLE;
-            s_ctx[i].handler = handler;
-            s_ctx[i].handlerArg = arg;
-            vm_write32((u32)(uintptr_t)ctxId, (u32)i);
-            return CELL_OK;
-        }
-    }
-    return (s32)CELL_RUDP_ERROR_OUT_OF_MEMORY;
+s32 cellRudpCreateContext(u32 handler, u32 arg, u32 option)
+{
+    if (!s_initialized)
+        return (s32)CELL_RUDP_ERROR_NOT_INITIALIZED;
+    fprintf(stderr, "[cellRudp] CreateContext(handler=0x%08x, arg=0x%08x, option=0x%08x) refused: "
+            "this runtime has no RUDP transport\n", (unsigned)handler, (unsigned)arg, (unsigned)option);
+    return (s32)CELL_RUDP_ERROR_NO_TRANSPORT;
 }
 
 s32 cellRudpDestroyContext(CellRudpCtxId ctxId)
