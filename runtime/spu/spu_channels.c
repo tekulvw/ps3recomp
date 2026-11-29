@@ -1046,12 +1046,14 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
               if(observing)spu_atomic_observe_end(ctx->atomic_stat);
               return 1;
           } }
-        /* A registered holder re-reading an already reserved line -- every
-         * job-manager poll -- publishes its reservation without the lock (see
-         * spu_coh_reserve_fast); any write that the copy below misses ends it. */
+        /* Re-reserving a registered holder can skip the registration walk,
+         * but its complete 128-byte read must still exclude a line writer.
+         * Reservation invalidation after a mixed copy cannot undo data the
+         * guest already observed. Rearm only after acquiring ownership too:
+         * a writer finishing while we wait must not invalidate the new read. */
+        spu_lockline_lock();
         const int llar_fast = spu_coh_reserve_fast(ctx, ea);
         if (!llar_fast) {
-            spu_lockline_lock();
             /* Tell the PPU store paths this line is live, so a store into it goes
              * through the lock and raises SPU_EVENT_LR here instead of landing
              * unannounced. Nothing else about this transaction changes. */
@@ -1108,7 +1110,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                       ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
                       m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
           } }
-        if (!llar_fast) spu_lockline_unlock();
+        spu_lockline_unlock();
         spu_dma_publication_observe_atomic(ctx, lsa, ea, cmd, SPU_DMA_ATOMIC_GETLLAR_COMPLETE);
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
