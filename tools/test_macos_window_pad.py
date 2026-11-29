@@ -20,6 +20,9 @@ with tempfile.TemporaryDirectory(prefix="macos-pad-") as tmp:
     if "--build-only" in sys.argv:
         print("native Metal window input fixture compiled (not launched)")
         raise SystemExit(0)
+    if "--lifecycle-only" in sys.argv:
+        subprocess.run([str(tmp/"test"),"lifecycle"],check=True,timeout=20)
+        raise SystemExit(0)
     subprocess.run([str(tmp/"test")],check=True,timeout=20)
     subprocess.run([str(tmp/"test"),"controller"],check=True,timeout=20)
     subprocess.run([str(tmp/"test"),"disabled"],env={**os.environ,"PAD_NO_KEYBOARD":"1"},check=True,timeout=20)

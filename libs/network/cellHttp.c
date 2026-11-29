@@ -8,6 +8,7 @@
 
 #include "../../runtime/memory/vm_watch.h"
 #include "cellHttp.h"
+#include "cellHttp_local_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,7 @@ typedef struct {
 
 /* Header receive buffer size - enough for typical HTTP response headers */
 #define HTTP_HDR_BUF_SIZE 8192
+#define HTTP_REQ_BUF_SIZE 4096
 
 typedef struct {
     int                  in_use;
@@ -82,6 +84,7 @@ typedef struct {
     u64                  request_content_length;
     int                  request_content_length_set;
     int                  aborted;
+    int                  local_uri_shape;
 
     /* Custom request headers */
     HttpCustomHeader     custom_headers[CELL_HTTP_MAX_CUSTOM_HEADERS];
@@ -104,6 +107,124 @@ typedef struct {
 
 static HttpClientSlot s_clients[CELL_HTTP_MAX_CLIENTS];
 static HttpTransSlot  s_transactions[CELL_HTTP_MAX_TRANSACTIONS];
+
+/* Explicit diagnostic only: capture the first request's route, then stop the
+ * process before DNS or sockets. Ordinary HTTP behavior remains the default. */
+static int http_capture_only(void)
+{
+    const char* value = getenv("PS3RECOMP_HTTP_CAPTURE_ONLY");
+    return value && strcmp(value, "1") == 0;
+}
+
+/* 0: legacy OFF,1: selected policy,-1: malformed explicit selection.
+ * Invalid selection remains restricted at creation/header logging and send. */
+static int http_local_only(void)
+{
+    const char* value=getenv(PS3RECOMP_HTTP_LOCAL_MODE_ENV);
+    if(!value||strcmp(value,"0")==0)return 0;
+    return strcmp(value,"1")==0?1:-1;
+}
+static int http_restricted_logs(void){return http_capture_only()||http_local_only();}
+/* Local mode publishes route/status/length metadata only. Legacy logs retain
+ * their exact default behavior; capture's existing URL/header suppression stays. */
+#define HTTP_LOG(...) do {if(!http_local_only())printf(__VA_ARGS__);} while(0)
+static size_t http_local_length(const char* s,size_t limit)
+{size_t n=0;if(!s)return limit;while(n<limit&&s[n])n++;return n;}
+static int http_local_ipv4(const char* s)
+{
+    unsigned octet[4];if(!s)return 0;
+    for(unsigned i=0;i<4;i++) {
+        if(*s<'0'||*s>'9'||(*s=='0'&&s[1]>='0'&&s[1]<='9'))return 0;
+        unsigned v=0,n=0;
+        while(*s>='0'&&*s<='9') {if(++n>3)return 0;v=v*10u+(unsigned)(*s++-'0');}
+        if(v>255u)return 0;octet[i]=v;
+        if(i<3){if(*s++!='.')return 0;}else if(*s)return 0;
+    }
+    return octet[0]==10u||octet[0]==127u||
+        (octet[0]==172u&&octet[1]>=16u&&octet[1]<=31u)||
+        (octet[0]==192u&&octet[1]==168u);
+}
+static int http_local_port(const char* s,u32* port)
+{
+    if(!s||*s<'1'||*s>'9')return 0;
+    u32 v=0,n=0;
+    while(*s>='0'&&*s<='9'){if(++n>5)return 0;v=v*10u+(u32)(*s++-'0');}
+    if(*s||v>65535u)return 0;*port=v;return 1;
+}
+static int http_local_path(const char* s)
+{
+    if(!s||*s!='/')return 0;
+    size_t n=0;
+    while(s[n]) {
+        const unsigned char c=(unsigned char)s[n];
+        if(++n>=512u||c<=32u||c>=127u||c=='?'||c=='#'||c=='\\')return 0;
+    }
+    return 1;
+}
+static int http_header_name_equal(const char* a,const char* b);
+static int http_local_headers(const HttpTransSlot* t)
+{
+    if(t->custom_header_count>CELL_HTTP_MAX_CUSTOM_HEADERS)return 0;
+    size_t bytes=strlen(t->method)+1+strlen(t->path)+strlen(" HTTP/1.1\r\nHost: ")+strlen(t->hostname)+2+2;
+    if(t->request_content_length_set)bytes+=strlen("Content-Length: 0\r\n");
+    for(u32 i=0;i<t->custom_header_count;i++) {
+        const HttpCustomHeader* h=&t->custom_headers[i];
+        size_t name=http_local_length(h->name,sizeof h->name),value=http_local_length(h->value,sizeof h->value);
+        if(!name||name==sizeof h->name||value==sizeof h->value)return 0;
+        for(size_t j=0;j<name;j++) {
+            const unsigned char c=(unsigned char)h->name[j];
+            if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||strchr("!#$%&'*+-.^_`|~",c)))return 0;
+        }
+        for(size_t j=0;j<value;j++) {
+            const unsigned char c=(unsigned char)h->value[j];
+            if((c<32u&&c!='\t')||c==127u)return 0;
+        }
+        if(http_header_name_equal(h->name,"Transfer-Encoding")||
+           (http_header_name_equal(h->name,"Content-Length")&&strcmp(h->value,"0"))||
+           (http_header_name_equal(h->name,"Host")&&strcmp(h->value,t->hostname)))return 0;
+        bytes+=name+value+4;
+        if(bytes>=HTTP_REQ_BUF_SIZE)return 0;
+    }
+    return bytes<HTTP_REQ_BUF_SIZE;
+}
+/* Console ParseUri represents absent credentials with EAs of empty strings. */
+static int http_local_empty_credential(u32 ea)
+{
+    extern uint32_t ppu_vm_size;
+    return !ea||(vm_base&&(!ppu_vm_size||ea<ppu_vm_size)&&vm_base[ea]==0);
+}
+static int http_local_allowed(const HttpTransSlot* t,u32 body_size)
+{
+    const char* method=getenv(PS3RECOMP_HTTP_LOCAL_METHOD_ENV);
+    const char* host=getenv(PS3RECOMP_HTTP_LOCAL_HOST_ENV);
+    const char* path=getenv(PS3RECOMP_HTTP_LOCAL_PATH_ENV);u32 port=0;
+    return t->local_uri_shape&&body_size==0&&
+        (!t->request_content_length_set||t->request_content_length==0)&&
+        method&&strcmp(method,"GET")==0&&strcmp(t->method,method)==0&&
+        http_local_ipv4(host)&&strcmp(t->hostname,host)==0&&
+        http_local_port(getenv(PS3RECOMP_HTTP_LOCAL_PORT_ENV),&port)&&t->port==port&&
+        http_local_path(path)&&http_local_path(t->path)&&strcmp(t->path,path)==0&&
+        http_local_headers(t);
+}
+static void http_local_safe(char* out,size_t capacity,const char* in,int route)
+{
+    size_t n=0;
+    while(n+1<capacity&&in[n]) {
+        const unsigned char c=(unsigned char)in[n];
+        if(c<=32u||c>=127u||(route&&(c=='?'||c=='#')))break;
+        out[n]=(char)c;n++;
+    }
+    out[n]=0;
+}
+static void http_local_stop(const HttpTransSlot* t)
+{
+    char method[16],host[256],path[512];
+    http_local_safe(method,sizeof method,t->method,0);
+    http_local_safe(host,sizeof host,t->hostname,0);
+    http_local_safe(path,sizeof path,t->path,1);
+    printf("[cellHttp] DIAGNOSTIC STOP before network method=%s hostname=%s port=%u path=%s\n",method,host,t->port,path);
+    fflush(NULL);_Exit(85);
+}
 
 /* ---------------------------------------------------------------------------
  * Helpers
@@ -214,7 +335,7 @@ static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
     /* Parse status line: "HTTP/1.x SSS reason\r\n" */
     int major = 0, minor = 0, status = 0;
     if (sscanf(t->hdr_buf, "HTTP/%d.%d %d", &major, &minor, &status) < 3) {
-        printf("[cellHttp]   Failed to parse status line\n");
+        HTTP_LOG("[cellHttp]   Failed to parse status line\n");
         return -1;
     }
     t->status_code = (s32)status;
@@ -271,7 +392,7 @@ static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
 
 s32 cellHttpInit(void* pool, u32 poolSize)
 {
-    printf("[cellHttp] Init(pool=%p, poolSize=%u)\n", pool, poolSize);
+    HTTP_LOG("[cellHttp] Init(pool=%p, poolSize=%u)\n", pool, poolSize);
 
     if (s_http_initialized)
         return CELL_HTTP_ERROR_ALREADY_INITIALIZED;
@@ -280,7 +401,7 @@ s32 cellHttpInit(void* pool, u32 poolSize)
     if (!s_wsa_initialized) {
         WSADATA wsa;
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-            printf("[cellHttp] WSAStartup failed\n");
+            HTTP_LOG("[cellHttp] WSAStartup failed\n");
             return CELL_HTTP_ERROR_UNKNOWN;
         }
         s_wsa_initialized = 1;
@@ -301,7 +422,7 @@ s32 cellHttpInit(void* pool, u32 poolSize)
 
 s32 cellHttpEnd(void)
 {
-    printf("[cellHttp] End()\n");
+    HTTP_LOG("[cellHttp] End()\n");
 
     if (!s_http_initialized)
         return CELL_HTTP_ERROR_NOT_INITIALIZED;
@@ -352,7 +473,7 @@ s32 cellHttpCreateClient(CellHttpClientId* clientId)
             s_clients[i].send_timeout    = 120000000;
             s_clients[i].recv_timeout    = 120000000;
             *clientId_h = i;
-            printf("[cellHttp] CreateClient(id=%u)\n", i);
+            HTTP_LOG("[cellHttp] CreateClient(id=%u)\n", i);
             return CELL_OK;
         }
     }
@@ -377,7 +498,7 @@ s32 cellHttpDestroyClient(CellHttpClientId clientId)
     }
 
     s_clients[clientId].in_use = 0;
-    printf("[cellHttp] DestroyClient(id=%u)\n", clientId);
+    HTTP_LOG("[cellHttp] DestroyClient(id=%u)\n", clientId);
     return CELL_OK;
 }
 
@@ -435,6 +556,14 @@ s32 cellHttpCreateTransaction(CellHttpTransId* transId, CellHttpClientId clientI
             t->path[sizeof(t->path) - 1] = '\0';
 
             t->port = uri_port ? uri_port : 80;
+            if(http_local_only()) {
+                t->local_uri_shape=uri_scheme&&strcmp(uri_scheme,"http")==0&&
+                    http_local_length(method,sizeof t->method)<sizeof t->method&&
+                    http_local_length(uri_hostname,sizeof t->hostname)<sizeof t->hostname&&
+                    http_local_length(uri_path,sizeof t->path)<sizeof t->path&&
+                    http_local_empty_credential(vm_read32(uri_ea+8))&&
+                    http_local_empty_credential(vm_read32(uri_ea+12));
+            }
 
             /* Build URL string for logging */
             snprintf(t->url, sizeof(t->url), "%s://%s:%u%s",
@@ -442,8 +571,9 @@ s32 cellHttpCreateTransaction(CellHttpTransId* transId, CellHttpClientId clientI
                      t->hostname, t->port, t->path);
 
             vm_write32((u32)(uintptr_t)transId, (u32)i);
-            printf("[cellHttp] CreateTransaction(client=%u, %s %s) -> trans=%u\n",
-                   clientId, method, t->url, i);
+            if (!http_restricted_logs())
+                HTTP_LOG("[cellHttp] CreateTransaction(client=%u, %s %s) -> trans=%u\n",
+                       clientId, method, t->url, i);
             return CELL_OK;
         }
     }
@@ -461,7 +591,7 @@ s32 cellHttpDestroyTransaction(CellHttpTransId transId)
 
     http_close_slot_socket(&s_transactions[transId]);
     s_transactions[transId].in_use = 0;
-    printf("[cellHttp] DestroyTransaction(trans=%u)\n", transId);
+    HTTP_LOG("[cellHttp] DestroyTransaction(trans=%u)\n", transId);
     return CELL_OK;
 }
 
@@ -477,12 +607,29 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     HttpTransSlot* t = &s_transactions[transId];
 
     if (t->aborted) {
-        printf("[cellHttp] SendRequest(trans=%u) - transaction aborted\n", transId);
+        HTTP_LOG("[cellHttp] SendRequest(trans=%u) - transaction aborted\n", transId);
         return CELL_HTTP_ERROR_ABORTED;
     }
 
-    printf("[cellHttp] SendRequest(trans=%u, %s %s, bodySize=%u)\n",
+    if (http_capture_only()) {
+        /* Fixed slots are NUL-terminated at creation. Query and fragment may
+         * contain credentials; only the route is diagnostic metadata. Do not
+         * print headers or body, and do not rewrite the stored request URI. */
+        int route_len = (int)strcspn(t->path, "?#");
+        printf("[cellHttp] DIAGNOSTIC STOP before network method=%.15s hostname=%.255s port=%u path=%.*s\n",
+               t->method, t->hostname, t->port, route_len, t->path);
+        fflush(NULL);
+        _Exit(85);
+    }
+
+    HTTP_LOG("[cellHttp] SendRequest(trans=%u, %s %s, bodySize=%u)\n",
            transId, t->method, t->url, size);
+
+    const int local_only=http_local_only();
+    if(local_only) {
+        if(local_only<0||!http_local_allowed(t,size))http_local_stop(t);
+        printf("[cellHttp] LOCAL route allowed method=%.15s hostname=%.255s port=%u path=%.511s\n",t->method,t->hostname,t->port,t->path);
+    }
 
     /* Close any previously open socket (re-send scenario) */
     http_close_slot_socket(t);
@@ -493,14 +640,15 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;
+    hints.ai_family   = local_only?AF_INET:AF_UNSPEC;
+    if(local_only)hints.ai_flags=AI_NUMERICHOST|AI_NUMERICSERV;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
     struct addrinfo* result = NULL;
     int gai = getaddrinfo(t->hostname, port_str, &hints, &result);
     if (gai != 0 || !result) {
-        printf("[cellHttp]   getaddrinfo failed for '%s': %d\n", t->hostname, gai);
+        HTTP_LOG("[cellHttp]   getaddrinfo failed for '%s': %d\n", t->hostname, gai);
         if (result) freeaddrinfo(result);
         if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
         return CELL_HTTP_ERROR_CONNECTION_FAILED;
@@ -510,7 +658,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     http_socket_t sock = socket(result->ai_family, result->ai_socktype,
                                 result->ai_protocol);
     if (sock == HTTP_INVALID_SOCKET) {
-        printf("[cellHttp]   socket() failed\n");
+        HTTP_LOG("[cellHttp]   socket() failed\n");
         freeaddrinfo(result);
         if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
         return CELL_HTTP_ERROR_CONNECTION_FAILED;
@@ -522,7 +670,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     http_apply_timeout(sock, 0, c->recv_timeout);
 
     if (connect(sock, result->ai_addr, (int)result->ai_addrlen) != 0) {
-        printf("[cellHttp]   connect() failed to %s:%u\n", t->hostname, t->port);
+        HTTP_LOG("[cellHttp]   connect() failed to %s:%u\n", t->hostname, t->port);
         http_closesocket(sock);
         freeaddrinfo(result);
         if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
@@ -530,10 +678,10 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     }
 
     freeaddrinfo(result);
-    printf("[cellHttp]   Connected to %s:%u\n", t->hostname, t->port);
+    HTTP_LOG("[cellHttp]   Connected to %s:%u\n", t->hostname, t->port);
 
     /* ---- Format HTTP request ---- */
-    char req_buf[4096];
+    char req_buf[HTTP_REQ_BUF_SIZE];
     int req_len = snprintf(req_buf, sizeof(req_buf),
                            "%s %s HTTP/1.1\r\n"
                            "Host: %s\r\n",
@@ -563,7 +711,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
 
     /* ---- Send header ---- */
     if (http_send_all(sock, req_buf, (u32)req_len) != 0) {
-        printf("[cellHttp]   Failed to send request headers\n");
+        HTTP_LOG("[cellHttp]   Failed to send request headers\n");
         http_closesocket(sock);
         if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
         return CELL_HTTP_ERROR_SEND_FAILED;
@@ -572,14 +720,14 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     /* ---- Send body if provided ---- */
     if (buf && size > 0) {
         if (http_send_all(sock, (const char*)buf, size) != 0) {
-            printf("[cellHttp]   Failed to send request body\n");
+            HTTP_LOG("[cellHttp]   Failed to send request body\n");
             http_closesocket(sock);
             if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);
             return CELL_HTTP_ERROR_SEND_FAILED;
         }
     }
 
-    printf("[cellHttp]   Request sent (%d header bytes + %u body bytes)\n",
+    HTTP_LOG("[cellHttp]   Request sent (%d header bytes + %u body bytes)\n",
            req_len, size);
 
     /* Store socket for recv */
@@ -609,13 +757,13 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
     HttpTransSlot* t = &s_transactions[transId];
 
     if (t->aborted) {
-        printf("[cellHttp] RecvResponse(trans=%u) - transaction aborted\n", transId);
+        HTTP_LOG("[cellHttp] RecvResponse(trans=%u) - transaction aborted\n", transId);
         if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
         return CELL_HTTP_ERROR_ABORTED;
     }
 
     if (t->sock == HTTP_INVALID_SOCKET) {
-        printf("[cellHttp] RecvResponse(trans=%u) - no socket (send first)\n",
+        HTTP_LOG("[cellHttp] RecvResponse(trans=%u) - no socket (send first)\n",
                transId);
         if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
         return CELL_HTTP_ERROR_CONNECTION_FAILED;
@@ -623,7 +771,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
 
     /* ---- Parse response headers on first call ---- */
     if (!t->headers_parsed) {
-        printf("[cellHttp] RecvResponse(trans=%u) - reading response headers\n",
+        HTTP_LOG("[cellHttp] RecvResponse(trans=%u) - reading response headers\n",
                transId);
 
         /* Read until we find \r\n\r\n */
@@ -631,7 +779,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
             int n = recv(t->sock, t->hdr_buf + t->hdr_buf_len,
                          (int)(HTTP_HDR_BUF_SIZE - 1 - t->hdr_buf_len), 0);
             if (n <= 0) {
-                printf("[cellHttp]   recv() failed during header read (n=%d)\n", n);
+                HTTP_LOG("[cellHttp]   recv() failed during header read (n=%d)\n", n);
                 http_close_slot_socket(t);
                 if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
                 return (n == 0) ? CELL_HTTP_ERROR_RECV_FAILED
@@ -652,7 +800,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         }
 
         if (!t->headers_parsed) {
-            printf("[cellHttp]   Header buffer overflow, no \\r\\n\\r\\n found\n");
+            HTTP_LOG("[cellHttp]   Header buffer overflow, no \\r\\n\\r\\n found\n");
             http_close_slot_socket(t);
             if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
             return CELL_HTTP_ERROR_RECV_FAILED;
@@ -723,7 +871,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
             /* Error - if we already have some data, return it */
             if (filled > 0)
                 break;
-            printf("[cellHttp]   recv() error during body read\n");
+            HTTP_LOG("[cellHttp]   recv() error during body read\n");
             if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
             return CELL_HTTP_ERROR_RECV_FAILED;
         }
@@ -882,7 +1030,7 @@ s32 cellHttpSetResolveTimeOut(CellHttpTransId transId, u32 usec)
     HttpTransSlot* t = &s_transactions[transId];
     HttpClientSlot* c = &s_clients[t->client];
     c->resolve_timeout = usec;
-    printf("[cellHttp] SetResolveTimeOut(trans=%u, %u us)\n", transId, usec);
+    HTTP_LOG("[cellHttp] SetResolveTimeOut(trans=%u, %u us)\n", transId, usec);
     return CELL_OK;
 }
 
@@ -897,7 +1045,7 @@ s32 cellHttpSetConnectTimeOut(CellHttpTransId transId, u32 usec)
     HttpTransSlot* t = &s_transactions[transId];
     HttpClientSlot* c = &s_clients[t->client];
     c->connect_timeout = usec;
-    printf("[cellHttp] SetConnectTimeOut(trans=%u, %u us)\n", transId, usec);
+    HTTP_LOG("[cellHttp] SetConnectTimeOut(trans=%u, %u us)\n", transId, usec);
     return CELL_OK;
 }
 
@@ -917,7 +1065,7 @@ s32 cellHttpSetSendTimeOut(CellHttpTransId transId, u32 usec)
     if (t->sock != HTTP_INVALID_SOCKET)
         http_apply_timeout(t->sock, 1, usec);
 
-    printf("[cellHttp] SetSendTimeOut(trans=%u, %u us)\n", transId, usec);
+    HTTP_LOG("[cellHttp] SetSendTimeOut(trans=%u, %u us)\n", transId, usec);
     return CELL_OK;
 }
 
@@ -937,7 +1085,7 @@ s32 cellHttpSetRecvTimeOut(CellHttpTransId transId, u32 usec)
     if (t->sock != HTTP_INVALID_SOCKET)
         http_apply_timeout(t->sock, 0, usec);
 
-    printf("[cellHttp] SetRecvTimeOut(trans=%u, %u us)\n", transId, usec);
+    HTTP_LOG("[cellHttp] SetRecvTimeOut(trans=%u, %u us)\n", transId, usec);
     return CELL_OK;
 }
 
@@ -951,8 +1099,107 @@ s32 cellHttpSetRequestContentLength(CellHttpTransId transId, u64 length)
 
     s_transactions[transId].request_content_length     = length;
     s_transactions[transId].request_content_length_set = 1;
-    printf("[cellHttp] SetRequestContentLength(trans=%u, %llu)\n",
+    HTTP_LOG("[cellHttp] SetRequestContentLength(trans=%u, %llu)\n",
            transId, (unsigned long long)length);
+    return CELL_OK;
+}
+
+/* The console SetHeader export is not the three-argument convenience Add
+ * below. Its descriptor is two BE32 guest EAs. Keep console error values
+ * explicit here; historical convenience APIs use a separate legacy range. */
+enum {
+    HTTP_CONSOLE_NOT_INITIALIZED = 0x80710002u,
+    HTTP_CONSOLE_NO_MEMORY = 0x80710003u,
+    HTTP_CONSOLE_NO_BUFFER = 0x80710004u,
+    HTTP_CONSOLE_INVALID_HEADER = 0x80710008u,
+    HTTP_CONSOLE_BAD_TRANS = 0x80710011u,
+    HTTP_CONSOLE_LINE_EXCEEDS_MAX = 0x80710045u
+};
+
+static int http_header_guest_range(uintptr_t ea, u32 length)
+{
+    extern uint32_t ppu_vm_size; /* zero denotes the full 32-bit mapping */
+    const uint64_t end = (uint64_t)ea + length;
+    return vm_base && ea && ea <= UINT32_MAX && end <= 0x100000000ull &&
+           (!ppu_vm_size || end <= ppu_vm_size);
+}
+
+static s32 http_header_copy(u32 ea, char* out, u32 capacity, int name)
+{
+    if (!ea) return (s32)HTTP_CONSOLE_INVALID_HEADER;
+    for (u32 i = 0; i < capacity; ++i) {
+        if (!http_header_guest_range((uintptr_t)ea + i, 1))
+            return (s32)HTTP_CONSOLE_INVALID_HEADER;
+        unsigned char c = vm_base[(size_t)ea + i];
+        if (!c) {
+            if (name && !i) return (s32)HTTP_CONSOLE_INVALID_HEADER;
+            out[i] = 0;
+            return CELL_OK;
+        }
+        if (name) {
+            /* RFC 9110 field-name = token. Never allow delimiters/CRLF. */
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || strchr("!#$%&'*+-.^_`|~", c)))
+                return (s32)HTTP_CONSOLE_INVALID_HEADER;
+        } else if ((c < 0x20 && c != '\t') || c == 0x7f) {
+            return (s32)HTTP_CONSOLE_INVALID_HEADER;
+        }
+        out[i] = (char)c;
+    }
+    return (s32)HTTP_CONSOLE_LINE_EXCEEDS_MAX;
+}
+
+static int http_header_name_equal(const char* a, const char* b)
+{
+    for (u32 i = 0; i < sizeof(((HttpCustomHeader*)0)->name); ++i) {
+        unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+    return 0;
+}
+
+s32 cellHttpRequestSetHeader(CellHttpTransId transId, const CellHttpHeader* header)
+{
+    if (!s_http_initialized) return (s32)HTTP_CONSOLE_NOT_INITIALIZED;
+    if (transId >= CELL_HTTP_MAX_TRANSACTIONS || !s_transactions[transId].in_use)
+        return (s32)HTTP_CONSOLE_BAD_TRANS;
+    if (!header) return (s32)HTTP_CONSOLE_NO_BUFFER;
+    if (!http_header_guest_range((uintptr_t)header, 8))
+        return (s32)HTTP_CONSOLE_INVALID_HEADER;
+
+    const u32 ea = (u32)(uintptr_t)header;
+    HttpCustomHeader pending;
+    memset(&pending, 0, sizeof pending);
+    s32 error = http_header_copy(vm_read32(ea), pending.name, sizeof pending.name, 1);
+    if (error != CELL_OK) return error;
+    error = http_header_copy(vm_read32(ea + 4), pending.value, sizeof pending.value, 0);
+    if (error != CELL_OK) return error;
+
+    HttpTransSlot* t = &s_transactions[transId];
+    if (t->custom_header_count > CELL_HTTP_MAX_CUSTOM_HEADERS)
+        return (s32)HTTP_CONSOLE_INVALID_HEADER;
+    u32 first = t->custom_header_count;
+    for (u32 i = 0; i < t->custom_header_count; ++i)
+        if (http_header_name_equal(t->custom_headers[i].name, pending.name)) { first = i; break; }
+    if (first == t->custom_header_count) {
+        if (first == CELL_HTTP_MAX_CUSTOM_HEADERS) return (s32)HTTP_CONSOLE_NO_MEMORY;
+        t->custom_headers[t->custom_header_count++] = pending;
+    } else {
+        /* Set replaces every case-insensitive match with one stored value.
+         * Validation and complete guest copies precede any transaction write. */
+        u32 write = first + 1;
+        for (u32 i = first + 1; i < t->custom_header_count; ++i)
+            if (!http_header_name_equal(t->custom_headers[i].name, pending.name))
+                t->custom_headers[write++] = t->custom_headers[i];
+        memset(t->custom_headers + write, 0,
+               (t->custom_header_count - write) * sizeof pending);
+        t->custom_headers[first] = pending;
+        t->custom_header_count = write;
+    }
+    /* Never log names or values: these may carry authentication material. */
     return CELL_OK;
 }
 
@@ -970,7 +1217,7 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
 
     HttpTransSlot* t = &s_transactions[transId];
     if (t->custom_header_count >= CELL_HTTP_MAX_CUSTOM_HEADERS) {
-        printf("[cellHttp] AddRequestHeader - too many custom headers\n");
+        HTTP_LOG("[cellHttp] AddRequestHeader - too many custom headers\n");
         return CELL_HTTP_ERROR_NO_BUFFER;
     }
 
@@ -981,8 +1228,9 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
     h->value[sizeof(h->value) - 1] = '\0';
     t->custom_header_count++;
 
-    printf("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
-           transId, name, value);
+    if (!http_restricted_logs())
+        HTTP_LOG("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
+               transId, h->name, h->value);
     return CELL_OK;
 }
 
@@ -997,14 +1245,14 @@ s32 cellHttpAbortTransaction(CellHttpTransId transId)
     HttpTransSlot* t = &s_transactions[transId];
     t->aborted = 1;
     http_close_slot_socket(t);
-    printf("[cellHttp] AbortTransaction(trans=%u)\n", transId);
+    HTTP_LOG("[cellHttp] AbortTransaction(trans=%u)\n", transId);
     return CELL_OK;
 }
 
 /* Aborting a transaction's connection is aborting the transaction here. */
 s32 cellHttpTransactionAbortConnection(CellHttpTransId transId)
 {
-    printf("[cellHttp] TransactionAbortConnection(trans=%u)\n", transId);
+    HTTP_LOG("[cellHttp] TransactionAbortConnection(trans=%u)\n", transId);
     return cellHttpAbortTransaction(transId);
 }
 
@@ -1012,12 +1260,12 @@ s32 cellHttpTransactionAbortConnection(CellHttpTransId transId)
 s32 cellHttpInitCookie(void* pool, u32 poolSize)
 {
     (void)pool;
-    printf("[cellHttp] InitCookie(size=%u) -> no cookie jar\n", poolSize);
+    HTTP_LOG("[cellHttp] InitCookie(size=%u) -> no cookie jar\n", poolSize);
     return s_http_initialized ? CELL_OK : (s32)CELL_HTTP_ERROR_NOT_INITIALIZED;
 }
 
 s32 cellHttpEndCookie(void)
 {
-    printf("[cellHttp] EndCookie()\n");
+    HTTP_LOG("[cellHttp] EndCookie()\n");
     return s_http_initialized ? CELL_OK : (s32)CELL_HTTP_ERROR_NOT_INITIALIZED;
 }

@@ -6,9 +6,11 @@
  */
 
 #include "cellHttpUtil.h"
+#include "cellHttp_local_policy.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdlib.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
 #include <stddef.h>   /* offsetof */
 
@@ -38,7 +40,220 @@ static int is_unreserved(u8 c)
  * URL parsing
  * -----------------------------------------------------------------------*/
 
-s32 cellHttpUtilParseUri(CellHttpUtilUri* uri, const char* url,
+/* Console URI descriptors contain guest EAs, never host-sized pointers.
+ * RFC 3986 hierarchical URI syntax; encoded octets remain encoded. */
+static int http_uri_range(const void* pointer, uint64_t size)
+{
+    extern uint32_t ppu_vm_size; /* zero denotes a full 32-bit mapping */
+    uintptr_t raw = (uintptr_t)pointer;
+    uint64_t end = (uint64_t)raw + size;
+    return vm_base && raw && raw <= UINT32_MAX && end <= 0x100000000ull &&
+           (!ppu_vm_size || end <= ppu_vm_size);
+}
+
+static int http_uri_overlap(u32 a, u32 an, u32 b, u32 bn)
+{
+    return (uint64_t)a < (uint64_t)b + bn && (uint64_t)b < (uint64_t)a + an;
+}
+
+static int http_uri_ipv6(const char* begin, const char* end)
+{
+    int groups = 0, compressed = 0;
+    const char* p = begin;
+    if (p == end) return 0;
+    if (*p == ':') {
+        if (end - p < 2 || p[1] != ':') return 0;
+        compressed = 1; p += 2;
+    }
+    while (p < end) {
+        const char* start = p;
+        while (p < end && isxdigit((unsigned char)*p)) ++p;
+        if (p < end && *p == '.') {
+            /* IPv4 embedded in the final two groups. */
+            p = start;
+            for (int part = 0; part < 4; ++part) {
+                unsigned value = 0, digits = 0;
+                while (p < end && *p >= '0' && *p <= '9') {
+                    value = value * 10 + (unsigned)(*p++ - '0'); ++digits;
+                    if (digits > 3 || value > 255) return 0;
+                }
+                if (!digits) return 0;
+                if (part < 3 && (p == end || *p++ != '.')) return 0;
+            }
+            if (p != end) return 0;
+            groups += 2; break;
+        }
+        if (p == start || p - start > 4) return 0;
+        ++groups;
+        if (p == end) break;
+        if (*p++ != ':') return 0;
+        if (p < end && *p == ':') {
+            if (compressed) return 0;
+            compressed = 1; ++p;
+        } else if (p == end) return 0;
+    }
+    return compressed ? groups < 8 : groups == 8;
+}
+
+s32 cellHttpUtilParseUri(CellHttpUri* uri, const char* url,
+                         void* pool, u32 pool_size, u32* required)
+{
+    if (!url) return (s32)CELL_HTTP_UTIL_ERROR_NO_STRING;
+    if ((!uri || !pool) && !required) return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+    if (!http_uri_range(url, 1) || (required && !http_uri_range(required, 4)) ||
+        (uri && !http_uri_range(uri, 28)) || (pool && !http_uri_range(pool, pool_size)))
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
+    /* Bound both VM reads and host work, including an unterminated URL. */
+    const char* text = GUEST_PTR(url, const char*);
+    u32 length = 0;
+    while (length < 65536) {
+        if (!http_uri_range(url, (uint64_t)length + 1))
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+        if (!text[length]) break;
+        ++length;
+    }
+    if (length == 65536) return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
+    /* Local-route qualification must see the raw fragment before this parser
+     * removes it from the request target. Preserve legacy/capture parsing. */
+    if (memchr(text, '#', length)) {
+        const char* local = getenv(PS3RECOMP_HTTP_LOCAL_MODE_ENV);
+        const char* capture = getenv("PS3RECOMP_HTTP_CAPTURE_ONLY");
+        if (local && strcmp(local, "0") != 0 &&
+            !(capture && strcmp(capture, "1") == 0))
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+    }
+
+    for (u32 i = 0; i < length; ++i) {
+        const unsigned char c = (unsigned char)text[i];
+        if (c == '%') {
+            if (i + 2 >= length || hex_digit(text[i+1]) < 0 || hex_digit(text[i+2]) < 0)
+                return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+            i += 2;
+        } else if (!is_unreserved(c) && !strchr(":/?#[]@!$&'()*+,;=", c)) {
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+        }
+    }
+    const char* end = text + length;
+    const char* colon = memchr(text, ':', length);
+    if (!colon || colon == text || !isalpha((unsigned char)*text) ||
+        end - colon < 3 || colon[1] != '/' || colon[2] != '/')
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+    for (const char* p = text + 1; p < colon; ++p)
+        if (!isalnum((unsigned char)*p) && *p != '+' && *p != '-' && *p != '.')
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+
+    const char* authority = colon + 3;
+    const char* authority_end = authority;
+    while (authority_end < end && !strchr("/?#", *authority_end)) ++authority_end;
+    const char* host = authority;
+    const char* user = "";
+    const char* password = "";
+    u32 user_len = 0, password_len = 0;
+    const char* at = memchr(authority, '@', (size_t)(authority_end - authority));
+    if (at) {
+        for (const char* p = authority; p < at; ++p)
+            if (!is_unreserved((u8)*p) && !strchr("!$&'()*+,;=:%", *p))
+                return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+        user = authority;
+        const char* separator = memchr(user, ':', (size_t)(at - user));
+        user_len = (u32)((separator ? separator : at) - user);
+        if (separator) { password = separator + 1; password_len = (u32)(at - password); }
+        host = at + 1;
+        if (memchr(host, '@', (size_t)(authority_end - host)))
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+    }
+    const char* host_end = host;
+    const char* port_text = NULL;
+    if (host < authority_end && *host == '[') {
+        const char* close = memchr(host, ']', (size_t)(authority_end - host));
+        if (!close || !http_uri_ipv6(host + 1, close))
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+        host_end = close + 1;
+        if (host_end < authority_end) {
+            if (*host_end != ':') return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+            port_text = host_end + 1;
+        }
+    } else {
+        while (host_end < authority_end && *host_end != ':') {
+            unsigned char c = (unsigned char)*host_end;
+            if (!is_unreserved(c) && !strchr("!$&'()*+,;=%", c))
+                return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+            ++host_end;
+        }
+        if (host_end < authority_end) port_text = host_end + 1;
+    }
+    if (host == host_end) return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+    u32 port = 0;
+    u32 scheme_len = (u32)(colon - text);
+    if (scheme_len == 4 && tolower((unsigned char)text[0]) == 'h' &&
+        tolower((unsigned char)text[1]) == 't' && tolower((unsigned char)text[2]) == 't' &&
+        tolower((unsigned char)text[3]) == 'p') port = 80;
+    if (scheme_len == 5 && tolower((unsigned char)text[0]) == 'h' &&
+        tolower((unsigned char)text[1]) == 't' && tolower((unsigned char)text[2]) == 't' &&
+        tolower((unsigned char)text[3]) == 'p' && tolower((unsigned char)text[4]) == 's') port = 443;
+    if (port_text) {
+        if (port_text == authority_end) return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+        port = 0;
+        for (const char* p = port_text; p < authority_end; ++p) {
+            if (*p < '0' || *p > '9') return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+            port = port * 10 + (u32)(*p - '0');
+            if (port > 65535) return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+        }
+    }
+    const char* fragment = memchr(authority_end, '#', (size_t)(end - authority_end));
+    const char* path_end = fragment ? fragment : end;
+    for (const char* p = authority_end; p < end; ++p)
+        if (*p == '[' || *p == ']') return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+    if (fragment && memchr(fragment + 1, '#', (size_t)(end - fragment - 1)))
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+    /* Keep the query with the HTTP request target; never send the fragment.
+     * Missing path becomes '/', including a URI with only a query. */
+    int slash = authority_end == path_end || *authority_end == '?';
+    const char* path = authority_end;
+    u32 path_len = (u32)(path_end - path) + (u32)slash;
+    const char* fields[] = {text, host, user, password, path};
+    u32 sizes[] = {scheme_len, (u32)(host_end - host), user_len, password_len, path_len};
+    u32 needed = 5;
+    for (int i = 0; i < 5; ++i) needed += sizes[i];
+    if (!uri || !pool) {
+        vm_write32((u32)(uintptr_t)required, needed);
+        return CELL_OK;
+    }
+    if (pool_size < needed) return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
+    u32 uri_ea = (u32)(uintptr_t)uri, pool_ea = (u32)(uintptr_t)pool;
+    u32 required_ea = (u32)(uintptr_t)required;
+    if (http_uri_overlap(uri_ea, 28, pool_ea, needed) ||
+        (required && (http_uri_overlap(uri_ea, 28, required_ea, 4) ||
+                      http_uri_overlap(pool_ea, needed, required_ea, 4))))
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+    /* Stage all strings before committing, even if the input aliases output. */
+    char* packed = malloc(needed);
+    if (!packed) return (s32)CELL_HTTP_UTIL_ERROR_NO_MEMORY;
+    u32 offsets[5], offset = 0;
+    for (int i = 0; i < 5; ++i) {
+        offsets[i] = offset;
+        if (i == 4 && slash) {
+            packed[offset++] = '/';
+            memcpy(packed + offset, fields[i], sizes[i] - 1);
+            offset += sizes[i] - 1;
+        } else {
+            memcpy(packed + offset, fields[i], sizes[i]);
+            offset += sizes[i];
+        }
+        packed[offset++] = '\0';
+    }
+    memcpy(GUEST_PTR(pool, void*), packed, needed);
+    free(packed);
+    for (int i = 0; i < 5; ++i) vm_write32(uri_ea + 4*i, pool_ea + offsets[i]);
+    vm_write32(uri_ea + 20, port);
+    vm_write32(uri_ea + 24, 0);
+    if (required) vm_write32(required_ea, needed);
+    return CELL_OK;
+}
+
+s32 ps3_http_util_parse_uri_inline(CellHttpUtilUri* uri, const char* url,
                           void* pool, u32 poolSize, u32* required)
 {
     (void)pool;
@@ -347,6 +562,50 @@ s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
 
 static const char s_b64_table[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* Firmware ABI (NID 0x83FAA354). See RPCS3 cellHttpUtil's three-argument
+ * declaration/error checks; encode bytes per RFC 4648 section 4. No URI or
+ * network state is involved. Unlike the convenience helper below, this
+ * export neither takes a capacity nor appends a NUL. */
+s32 cellHttpUtilBase64Encoder(char* out, const void* input, u32 len)
+{
+    if (!input || !len)
+        return (s32)CELL_HTTP_UTIL_ERROR_NO_STRING;
+    if (!out)
+        return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+
+    /* HLE receives raw register values: reject upper bits before narrowing,
+     * otherwise e.g. 0x100000000 aliases guest EA zero. */
+    if ((uintptr_t)input > UINT32_MAX || (uintptr_t)out > UINT32_MAX)
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
+    extern uint32_t ppu_vm_size; /* zero denotes the full 32-bit mapping */
+    const u32 src_ea = (u32)(uintptr_t)input;
+    const u32 dst_ea = (u32)(uintptr_t)out;
+    const uint64_t needed = (((uint64_t)len + 2) / 3) * 4;
+    const uint64_t src_end = (uint64_t)src_ea + len;
+    const uint64_t dst_end = (uint64_t)dst_ea + needed;
+    /* Reject wrap/invalid ranges before any read or partial output. The
+     * absent capacity argument cannot establish the caller's allocation. */
+    if (!vm_base || src_end > 0x100000000ull || dst_end > 0x100000000ull ||
+        (ppu_vm_size && (src_end > ppu_vm_size || dst_end > ppu_vm_size)))
+        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
+    const u8* data = GUEST_PTR(input, const u8*);
+    char* encoded = GUEST_PTR(out, char*);
+    u32 pos = 0;
+    for (u32 i = 0; i < len;) {
+        const u32 remaining = len - i;
+        u32 n = (u32)data[i++] << 16;
+        if (remaining > 1) n |= (u32)data[i++] << 8;
+        if (remaining > 2) n |= data[i++];
+        encoded[pos++] = s_b64_table[(n >> 18) & 63];
+        encoded[pos++] = s_b64_table[(n >> 12) & 63];
+        encoded[pos++] = remaining > 1 ? s_b64_table[(n >> 6) & 63] : '=';
+        encoded[pos++] = remaining > 2 ? s_b64_table[n & 63] : '=';
+    }
+    return CELL_OK;
+}
 
 s32 cellHttpUtilBase64Encode(char* out, u32 outSize,
                               const u8* data, u32 dataSize, u32* written)

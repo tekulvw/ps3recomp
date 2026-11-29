@@ -31,6 +31,11 @@ void osk_native_confirm(uint64_t token);
 int osk_native_is_open(uint64_t token);
 /* UI thread publishes only host-owned data. Events are emitted by the guest pump. */
 int osk_native_is_pending(uint64_t token);
+/* Read-only current lifecycle snapshot; generation advances on accepted load. */
+int osk_native_input_snapshot(uint64_t* generation);
+#if defined(__APPLE__)
+int osk_native_macos_input_focused(uint64_t* token);
+#endif
 void osk_native_did_open(uint64_t token);
 void osk_native_host_closed(uint64_t token);
 void osk_native_did_finish(uint64_t token,int32_t result,const uint16_t* text,uint32_t length);

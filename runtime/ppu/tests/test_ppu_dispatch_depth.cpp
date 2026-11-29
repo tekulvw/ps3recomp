@@ -31,6 +31,11 @@ void audio_chronology_call_begin(audio_chronology_call_token* t,const void*,uint
 void audio_chronology_call_end(audio_chronology_call_token*,unsigned) {}
 uint8_t* vm_base;
 uint32_t ppu_hle_inject_base = 0x20000000;
+/* No SPU exists in this fixture; marked-copy admission must stay off. */
+static const unsigned char no_mark=0;static const int no_spu=0;
+extern const unsigned char* const g_spu_coh_bitmap=&no_mark;
+extern const int* const g_spu_coh_armed=&no_spu;
+int ps3_spu_ppu_read_copy(uint32_t,const void*,void*,uint32_t){std::abort();}
 int spu_coh_is_reserved(uint32_t) { return 0; }
 void spu_coh_notify_write(uint32_t) { std::abort(); }
 int spu_coh_ppu_store_lock(uint32_t) { std::abort(); }

@@ -1272,6 +1272,7 @@ void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int size, unsign
         { "sys_net_finalize_network", h_finalize },
         { "sys_net_free_thread_context", h_ok },
         { "sys_net_abort_resolver", h_ok },
+        { "sys_net_show_ifconfig", h_ok },   /* a diagnostic print: nothing to show */
     };
     s_alloc = guest_alloc;
     net_startup();

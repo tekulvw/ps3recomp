@@ -470,6 +470,18 @@ s32 sceNpManagerGetEntitlementIdList(void* entIdList, u32 entIdListNum)
     return 0;
 }
 
+/* The same truth as the list above: no entitlement is held, so a lookup by
+ * ID finds nothing and leaves the guest's entitlement record untouched. */
+s32 sceNpManagerGetEntitlementById(const char* entId, void* ent)
+{
+    if (!np_is_initialized())
+        return SCE_NP_ERROR_NOT_INITIALIZED;
+    if (!entId || !ent)
+        return SCE_NP_ERROR_INVALID_ARGUMENT;
+    printf("[sceNp] GetEntitlementById -> ID_NOT_FOUND (no purchased content)\n");
+    return SCE_NP_ERROR_ID_NOT_FOUND;
+}
+
 s32 sceNpManagerGetStatus(s32* status)
 {
     if (!np_is_initialized())

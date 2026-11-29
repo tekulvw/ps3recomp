@@ -21,6 +21,9 @@ void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (vo
 /* No native window keyboard in this fixture: a neutral state, as test_pad_file_reports.c does. */
 PS3RecompMacOSPadState ps3recomp_pad_macos_state(void)
 {PS3RecompMacOSPadState s={0,128,128,128,128};return s;}
+/* This controller-only fixture owns no native window or focused D1 session. */
+PS3RecompMacOSPadFocus ps3recomp_pad_macos_focus(void)
+{PS3RecompMacOSPadFocus s={0};return s;}
 #endif
 int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
 u32 cellGcm_flip_request_count(void) { return 0; }   /* PAD_CLOCK=flips (#344) */

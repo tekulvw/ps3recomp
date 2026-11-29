@@ -132,6 +132,8 @@ typedef void (*SceNpManagerCallback)(s32 event, s32 result, void* arg);
 typedef struct SceNpTicketVersion { u16 major, minor; } SceNpTicketVersion;
 
 s32 sceNpManagerGetEntitlementIdList(void* entIdList, u32 entIdListNum);
+/* No entitlement is ever held: ID_NOT_FOUND, nothing written. */
+s32 sceNpManagerGetEntitlementById(const char* entId, void* ent);
 s32 sceNpManagerGetStatus(s32* status);
 s32 sceNpManagerRegisterCallback(SceNpManagerCallback callback, void* arg);
 s32 sceNpManagerUnregisterCallback(void);

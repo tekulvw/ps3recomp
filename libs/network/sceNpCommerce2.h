@@ -26,6 +26,9 @@ typedef u32 SceNpCommerce2Context;
 /* Functions */
 s32 sceNpCommerce2Init(void);
 s32 sceNpCommerce2Term(void);
+/* The firmware leaves the title for the store. No store: SERVER_ERROR, as the
+ * other store requests here answer. */
+s32 sceNpCommerce2ExecuteStoreBrowse(s32 targetType, const char* targetId, s32 userdata);
 s32 sceNpCommerce2CreateCtx(u32 version, const void* npId, u32 handler, u32 arg,
                               SceNpCommerce2Context* ctx);
 s32 sceNpCommerce2DestroyCtx(SceNpCommerce2Context ctx);

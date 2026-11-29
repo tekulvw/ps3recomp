@@ -3,18 +3,40 @@
 #include <stdatomic.h>
 /* All AppKit objects remain on the main thread. The guest reads only this bit. */
 static _Atomic(int) s_available;
+static _Atomic(int) s_input_focused;
+static _Atomic(uint64_t) s_input_token,s_input_serial;
+static id s_input_focus_observers[4];
+static void update_input_focus(void);
+int osk_native_macos_input_focused(uint64_t* token){
+ uint64_t before,after,current;int focused;unsigned attempts=0;
+ do{if(++attempts>8){if(token)*token=0;return 0;}before=atomic_load(&s_input_serial);if(before&1)continue;
+  focused=atomic_load(&s_input_focused);current=atomic_load(&s_input_token);after=atomic_load(&s_input_serial);
+ }while((before&1)||before!=after);
+ if(token)*token=current;return focused;
+}
 static __weak NSWindow* s_parent;
 static NSAlert* s_alert;
 static NSTextField* s_field;
 static uint64_t s_ui_token;
 static id s_close_observer;
+static void update_input_focus(void){
+ atomic_fetch_add(&s_input_serial,1);
+ atomic_store(&s_input_token,s_ui_token);
+ atomic_store(&s_input_focused,NSApp.isActive && s_alert && s_parent
+  && s_alert.window.sheetParent==s_parent && NSApp.keyWindow==s_alert.window
+  && atomic_load(&s_available));
+ atomic_fetch_add(&s_input_serial,1);
+}
 void osk_native_macos_set_window(void* window){
  NSCAssert([NSThread isMainThread],@"OSK window registration must be on main thread");
  if(s_close_observer)[[NSNotificationCenter defaultCenter] removeObserver:s_close_observer];
+ for(unsigned i=0;i<4;i++)if(s_input_focus_observers[i])[[NSNotificationCenter defaultCenter] removeObserver:s_input_focus_observers[i]];
+ NSArray* names=@[NSApplicationDidBecomeActiveNotification,NSApplicationDidResignActiveNotification,NSWindowDidBecomeKeyNotification,NSWindowDidResignKeyNotification];
+ for(unsigned i=0;i<4;i++)s_input_focus_observers[i]=[[NSNotificationCenter defaultCenter] addObserverForName:names[i] object:nil queue:nil usingBlock:^(NSNotification*n){(void)n;update_input_focus();}];
  s_parent=(__bridge NSWindow*)window;
- atomic_store(&s_available,s_parent!=nil);
+ atomic_store(&s_available,s_parent!=nil);update_input_focus();
  if(s_parent)s_close_observer=[[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:s_parent queue:nil usingBlock:^(NSNotification* n){
-  (void)n;atomic_store(&s_available,0);s_parent=nil;
+  (void)n;atomic_store(&s_available,0);s_parent=nil;update_input_focus();
   if(s_alert)[NSApp endSheet:s_alert.window returnCode:NSModalResponseCancel];
  }];
 }
@@ -54,7 +76,7 @@ void osk_native_open(const OskNativeRequest* request){
    uint16_t units[513]={0};[text getCharacters:units range:NSMakeRange(0,n)];
    osk_native_did_finish(copy.token,response==NSAlertFirstButtonReturn?0:1,units,(uint32_t)n);
    if(s_ui_token==copy.token){
-    s_alert=nil;s_field=nil;s_ui_token=0;
+    s_alert=nil;s_field=nil;s_ui_token=0;update_input_focus();
     /* AppKit still attaches the finishing sheet during its completion block;
      * makeKeyWindow is ineffective until that sheet has detached. */
     dispatch_async(dispatch_get_main_queue(),^{
@@ -69,7 +91,7 @@ void osk_native_open(const OskNativeRequest* request){
    }else{[nc removeObserver:app_focus];[nc removeObserver:window_focus];}
   }];
   [alert.window makeFirstResponder:field];
-  osk_native_did_open(copy.token);
+  osk_native_did_open(copy.token);update_input_focus();
  });
 }
 void osk_native_close(uint64_t token){

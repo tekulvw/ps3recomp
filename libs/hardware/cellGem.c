@@ -130,6 +130,55 @@ s32 cellGemEnableCameraPitchAngleCorrection(s32 enable)
     return CELL_OK;
 }
 
+/* Imported by MAG 2.12, whose Training load asks for the tracker hue. Every
+ * per-controller answer matches its neighbours above: no Move is connected,
+ * so nothing is written and the query says so. */
+s32 cellGemGetTrackerHue(u32 gemNum, u32* hue)
+{
+    (void)gemNum;
+    if (!s_initialized) return (s32)CELL_GEM_ERROR_NOT_INITIALIZED;
+    if (!hue) return (s32)CELL_GEM_ERROR_INVALID_ARGUMENT;
+    return (s32)CELL_GEM_ERROR_NOT_CONNECTED;
+}
+
+s32 cellGemGetInertialState(u32 gemNum, u32 state_flag, u64 timestamp, void* inertial_state)
+{
+    (void)gemNum; (void)state_flag; (void)timestamp;
+    if (!s_initialized) return (s32)CELL_GEM_ERROR_NOT_INITIALIZED;
+    if (!inertial_state) return (s32)CELL_GEM_ERROR_INVALID_ARGUMENT;
+    return (s32)CELL_GEM_ERROR_NOT_CONNECTED;
+}
+
+s32 cellGemInvalidateCalibration(s32 gemNum)
+{
+    (void)gemNum;
+    if (!s_initialized) return (s32)CELL_GEM_ERROR_NOT_INITIALIZED;
+    return (s32)CELL_GEM_ERROR_NOT_CONNECTED;
+}
+
+s32 cellGemSetRumble(u32 gemNum, u8 rumble)
+{
+    (void)gemNum; (void)rumble;
+    if (!s_initialized) return (s32)CELL_GEM_ERROR_NOT_INITIALIZED;
+    return (s32)CELL_GEM_ERROR_NOT_CONNECTED;
+}
+
+/* Settings that apply to the tracking of whatever is connected: accepted, as
+ * cellGemReset and cellGemEnableMagnetometer are. No camera is driven. */
+s32 cellGemFilterState(u32 gemNum, u32 enable)
+{
+    (void)gemNum; (void)enable;
+    if (!s_initialized) return (s32)CELL_GEM_ERROR_NOT_INITIALIZED;
+    return CELL_OK;
+}
+
+s32 cellGemPrepareCamera(s32 max_exposure, float image_quality)
+{
+    (void)max_exposure; (void)image_quality;
+    if (!s_initialized) return (s32)CELL_GEM_ERROR_NOT_INITIALIZED;
+    return CELL_OK;
+}
+
 /* cellGemGetMemorySize(s32 max_connect): the memory cellGemInit wants for that
  * many controllers (RPCS3 cellGem.cpp: 0x120000 for up to two, 0x140000
  * beyond; more than CELL_GEM_MAX_NUM is an error). inFAMOUS 2 asks before

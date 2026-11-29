@@ -30,6 +30,9 @@ void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (vo
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
 PS3RecompMacOSPadState ps3recomp_pad_macos_state(void)
 {PS3RecompMacOSPadState s={0,128,128,128,128};return s;}
+/* This controller-only fixture owns no native window or focused D1 session. */
+PS3RecompMacOSPadFocus ps3recomp_pad_macos_focus(void)
+{PS3RecompMacOSPadFocus s={0};return s;}
 #endif
 #ifdef OSK_NATIVE_HAS_WIN32_HOST
 int osk_native_win32_input_active(void) { return 0; }

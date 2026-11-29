@@ -178,6 +178,10 @@ int32_t osk_native_load(uint32_t param,uint32_t input){
   (unsigned long long)request.token,request.limit,request.panels);
  osk_native_open(&request);return 0;
 }
+int osk_native_input_snapshot(uint64_t* generation){
+ lock();if(generation)*generation=s.token;
+ int active=s.state==LOADING || s.state==OPEN;unlock();return active;
+}
 int osk_native_is_pending(uint64_t token){
  lock();int yes=token==s.token && s.state==LOADING;unlock();return yes;
 }
@@ -267,5 +271,6 @@ void cellOskDialog_tick(void){
  }
 }
 #else
+int osk_native_input_snapshot(uint64_t* generation){if(generation)*generation=0;return 0;}
 void cellOskDialog_tick(void){}
 #endif
