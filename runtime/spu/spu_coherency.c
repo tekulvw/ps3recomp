@@ -22,6 +22,8 @@ uint64_t g_spu_atomic_observe_state;
 #include "spu_coh_version.h"
 #include "spu_coh_ops.h"
 #include "spu_line_store.h"
+#include "spu_ppu_read.h"
+#include <errno.h>
 
 /* PS3RECOMP_COH_VERSIONS: the version counter scheme's side of the entry points
  * below (defined at the end of this file). */
@@ -42,6 +44,7 @@ extern "C" {
  * exclusion semantics, now shared. MSVC uses a bounded polite spin loop;
  * POSIX uses a mutex so a descheduled owner does not make every waiter spin.
  * ===========================================================================*/
+static SPU_THREAD_LOCAL int t_lockline_owned;
 #if defined(_MSC_VER)
 #include <intrin.h>
 #include <windows.h>   /* SwitchToThread */
@@ -59,14 +62,15 @@ void spu_lockline_lock(void)
             if (++spins >= 4096) { spins = 0; SwitchToThread(); }
         } while (g_lockline);
     }
+    t_lockline_owned=1;
 }
-void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+void spu_lockline_unlock(void) { t_lockline_owned=0; _InterlockedExchange(&g_lockline, 0); }
 #elif defined(_WIN32)
 /* Retain the existing non-MSVC Windows path without a pthread dependency. */
 #include <stdatomic.h>
 static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
-void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
-void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
+void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } t_lockline_owned=1; }
+void spu_lockline_unlock(void) { t_lockline_owned=0; atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
 #else
 #include <pthread.h>
 #include <time.h>
@@ -205,10 +209,11 @@ void spu_lockline_lock(void)
     __asm__ __volatile__("" : "+r"(site));
     if (__builtin_expect(s_llp_on != 0, 0)) {
         if (s_llp_on < 0) s_llp_on = spu_lockline_config();
-        if (s_llp_on & 1) { spu_lockline_lock_profiled(site); return; }
-        if (s_llp_on & 2) { spu_lockline_lock_experiment(); return; }
+        if (s_llp_on & 1) { spu_lockline_lock_profiled(site); t_lockline_owned=1; return; }
+        if (s_llp_on & 2) { spu_lockline_lock_experiment(); t_lockline_owned=1; return; }
     }
     spu_lockline_lock_hybrid();
+    t_lockline_owned=1;
 }
 static void spu_lockline_lock_hybrid(void)
 {
@@ -227,6 +232,7 @@ static void spu_lockline_lock_hybrid(void)
 }
 void spu_lockline_unlock(void)
 {
+    t_lockline_owned=0;
     if (__builtin_expect(s_llp_on > 1, 0) && !(s_llp_on & 1)) {
         if (s_llx_hist) atomic_fetch_add_explicit(&s_llx_hold[llx_bucket(llp_now() - t_llx_t)], 1, memory_order_relaxed);
         if (pthread_mutex_unlock(&g_lockline)) abort();
@@ -495,7 +501,7 @@ uint64_t spu_coh_line_epoch(uint32_t ea)
     __atomic_store_n(bucket, p, __ATOMIC_RELEASE);
     /* Marks the line for the PPU only: no SPU holder or watch exists on it. */
     { uint32_t l = line >> SPU_COH_LINE_SHIFT;
-      s_coh_bitmap[l >> 3] |= (unsigned char)(1u << (l & 7)); s_coh_armed = 1; }
+      __atomic_fetch_or(&s_coh_bitmap[l >> 3],(unsigned char)(1u << (l & 7)),__ATOMIC_RELEASE); __atomic_store_n(&s_coh_armed,1,__ATOMIC_RELEASE); }
     return 0;
 }
 static void epoch_written(uint32_t line)
@@ -518,8 +524,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         __atomic_fetch_or(&s_spu_bitmap[line >> 3], (unsigned char)(1u << (line & 7)), __ATOMIC_RELEASE);
         spu_coh_line_shard_unlock(ea);
     }
-    s_coh_bitmap[line >> 3] |= (unsigned char)(1u << (line & 7));
-    s_coh_armed = 1;
+    __atomic_fetch_or(&s_coh_bitmap[line >> 3],(unsigned char)(1u << (line & 7)),__ATOMIC_RELEASE);
+    __atomic_store_n(&s_coh_armed,1,__ATOMIC_RELEASE);
 
     if (!ctx) {   /* context-less interest (a watch, an HLE line): never idle */
         __atomic_fetch_or(&s_watch_bitmap[line >> 3], (unsigned char)(1u << (line & 7)), __ATOMIC_RELEASE);
@@ -641,9 +647,9 @@ const int* const g_spu_coh_armed = &s_coh_armed;
 
 int spu_coh_is_reserved(uint32_t addr)
 {
-    if (!s_coh_armed) return 0;
+    if (!__atomic_load_n(&s_coh_armed,__ATOMIC_ACQUIRE)) return 0;
     uint32_t line = addr >> SPU_COH_LINE_SHIFT;
-    return (s_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
+    return (__atomic_load_n(&s_coh_bitmap[line >> 3],__ATOMIC_ACQUIRE) >> (line & 7)) & 1u;
 }
 
 /* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own
@@ -1207,6 +1213,33 @@ static const spu_coh_ops s_cohv_ops = {
     cohv_write, cohv_load_reserve, cohv_store_conditional, cohv_cas,
     cohv_section_begin, cohv_section_end,
 };
+
+/* No locks are held across line pieces. A host section may own one of them;
+ * reacquiring that nonrecursive ownership would deadlock. Naturally aligned loads up to16 bytes
+ * never cross a line, while unaligned loads promise only per-line observation. */
+int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size)
+{
+    if(!src||!dst||!size||size>16u||(uint64_t)ea+size>0x100000000ull)return -1;
+    const int saved_errno=errno;
+    if(!cohv_on()) {
+        const int acquire=ps3_spu_ppu_read_marked(ea,size)&&!t_lockline_owned;
+        if(acquire)spu_lockline_lock();
+        memcpy(dst,src,size);
+        if(acquire)spu_lockline_unlock();
+    } else {
+        for(uint32_t off=0;off<size;) {
+            const uint32_t a=ea+off,line=a&~127u;
+            uint32_t n=128u-(a&127u),index;
+            if(n>size-off)n=size-off;
+            const int acquire=spu_coh_is_reserved(a)&&!cohv_section_index(line,&index);
+            if(acquire)spu_cohv_lock(line);
+            memcpy((uint8_t*)dst+off,(const uint8_t*)src+off,n);
+            if(acquire)spu_cohv_unlock_unchanged(line);
+            off+=n;
+        }
+    }
+    errno=saved_errno;return 0;
+}
 
 int spu_coh_versions_on(void) { return cohv_on(); }
 
