@@ -1,4 +1,5 @@
 #include "spu_atomic_observe.h"
+#include "spu_atomic_record.h"
 /*
  * ps3recomp - SPU channel + indirect-branch runtime glue
  *
@@ -90,6 +91,137 @@ static uint64_t spu_host_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 #endif
+}
+
+/* Immutable before guest threads; no environment or hot output path. */
+typedef struct {
+    _Atomic uint32_t busy;
+    _Atomic uint64_t sequence;
+    ps3_spu_atomic_record_entry entry;
+} spu_ar_slot;
+static _Atomic uint32_t s_spu_ar_state; /*0 off,1 configuring,2 published */
+static uint32_t s_spu_ar_word, s_spu_ar_ids[PS3_SPU_ATOMIC_RECORD_MAX_IMAGES], s_spu_ar_count, s_spu_ar_flags;
+static spu_ar_slot s_spu_ar_slots[PS3_SPU_ATOMIC_RECORD_CAPACITY];
+static _Atomic uint64_t s_spu_ar_next, s_spu_ar_published, s_spu_ar_dropped, s_spu_ar_overwritten;
+
+int ps3_spu_atomic_record_configure(uint32_t word_ea,const uint32_t* ids,uint32_t count)
+{ return ps3_spu_atomic_record_configure_ex(word_ea,ids,count,0); }
+
+int ps3_spu_atomic_record_configure_ex(uint32_t word_ea,const uint32_t* ids,uint32_t count,uint32_t flags)
+{
+    const int saved_errno=errno;
+    if ((flags&~PS3_SPU_ATOMIC_RECORD_INCLUDE_OTHER_PUT_WORD_CHANGES)||
+            (word_ea&3u)||!ids||!count||count>PS3_SPU_ATOMIC_RECORD_MAX_IMAGES ||
+            !atomic_is_lock_free(&s_spu_ar_state)||!atomic_is_lock_free(&s_spu_ar_next))
+        return -1;
+    for(uint32_t i=0;i<count;i++) {
+        if(!ids[i])return -1;
+        for(uint32_t j=0;j<i;j++)if(ids[i]==ids[j])return -1;
+    }
+    uint32_t expected=0;
+    if(!atomic_compare_exchange_strong_explicit(&s_spu_ar_state,&expected,1,
+            memory_order_acq_rel,memory_order_relaxed))return -2;
+    s_spu_ar_word=word_ea;s_spu_ar_count=count;s_spu_ar_flags=flags;
+    for(uint32_t i=0;i<count;i++)s_spu_ar_ids[i]=ids[i];
+    /* Prime the existing common diagnostic clock outside guest execution. */
+    (void)spu_host_ns();
+    atomic_store_explicit(&s_spu_ar_state,2,memory_order_release);
+    errno=saved_errno;return 0;
+}
+
+int ps3_spu_atomic_record_snapshot(ps3_spu_atomic_record_snapshot_data* out)
+{
+    if(!out)return -1;
+    const int saved_errno=errno;
+    memset(out,0,sizeof(*out));out->version=PS3_SPU_ATOMIC_RECORD_VERSION;
+    if(atomic_load_explicit(&s_spu_ar_state,memory_order_acquire)!=2) {
+        errno=saved_errno;return 0;
+    }
+    out->configured=1;out->word_ea=s_spu_ar_word;out->code_image_count=s_spu_ar_count;
+    memcpy(out->code_image_ids,s_spu_ar_ids,sizeof s_spu_ar_ids);
+    const uint64_t last=atomic_load_explicit(&s_spu_ar_next,memory_order_acquire);
+    const uint32_t window=last<PS3_SPU_ATOMIC_RECORD_CAPACITY?(uint32_t)last:PS3_SPU_ATOMIC_RECORD_CAPACITY;
+    const uint64_t first=window?last-window+1:0;
+    out->first_sequence=first;out->last_sequence=last;
+    for(uint32_t i=0;i<window;i++) {
+        const uint64_t wanted=first+i;
+        spu_ar_slot* slot=&s_spu_ar_slots[(wanted-1)%PS3_SPU_ATOMIC_RECORD_CAPACITY];
+        uint32_t free_slot=0;
+        if(!atomic_compare_exchange_strong_explicit(&slot->busy,&free_slot,1,
+                memory_order_acquire,memory_order_relaxed)) {out->skipped++;continue;}
+        if(atomic_load_explicit(&slot->sequence,memory_order_acquire)==wanted)
+            out->records[out->count++]=slot->entry;
+        else out->skipped++;
+        atomic_store_explicit(&slot->busy,0,memory_order_release);
+    }
+    out->published=atomic_load_explicit(&s_spu_ar_published,memory_order_relaxed);
+    out->dropped=atomic_load_explicit(&s_spu_ar_dropped,memory_order_relaxed);
+    out->overwritten=atomic_load_explicit(&s_spu_ar_overwritten,memory_order_relaxed);
+    errno=saved_errno;return 0;
+}
+
+/* Ticket order is publication order, not an atomic-operation linearization. */
+static void spu_ar_publish_ticket(ps3_spu_atomic_record_entry* entry,uint64_t ticket)
+{
+    spu_ar_slot* slot=&s_spu_ar_slots[(ticket-1)%PS3_SPU_ATOMIC_RECORD_CAPACITY];
+    uint32_t free_slot=0;
+    if(!atomic_compare_exchange_strong_explicit(&slot->busy,&free_slot,1,
+            memory_order_acquire,memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&s_spu_ar_dropped,1,memory_order_relaxed);return;
+    }
+    const uint64_t previous=atomic_load_explicit(&slot->sequence,memory_order_relaxed);
+    if(previous>ticket) {
+        atomic_fetch_add_explicit(&s_spu_ar_dropped,1,memory_order_relaxed);
+        atomic_store_explicit(&slot->busy,0,memory_order_release);return;
+    }
+    entry->sequence=ticket;slot->entry=*entry;
+    atomic_store_explicit(&slot->sequence,ticket,memory_order_release);
+    atomic_fetch_add_explicit(&s_spu_ar_published,1,memory_order_relaxed);
+    if(previous)atomic_fetch_add_explicit(&s_spu_ar_overwritten,1,memory_order_relaxed);
+    atomic_store_explicit(&slot->busy,0,memory_order_release);
+}
+
+static uint32_t spu_ar_read_be32(const uint8_t* p)
+{ return (uint32_t)p[0]<<24 | (uint32_t)p[1]<<16 | (uint32_t)p[2]<<8 | p[3]; }
+
+static int spu_ar_begin(const spu_context* ctx,uint32_t cmd,ps3_spu_atomic_record_entry* entry)
+{
+    if(cmd!=MFC_GETLLAR_CMD&&cmd!=MFC_PUTLLC_CMD&&cmd!=MFC_PUTLLUC_CMD&&cmd!=MFC_PUTQLLUC_CMD)
+        return 0;
+    if(ctx->mfc_eah!=0)return 0; /* this recorder's watched-EA contract is32-bit */
+    const uint32_t line=ctx->mfc_eal&~127u;
+    if(line!=(s_spu_ar_word&~127u))return 0;
+    const uint32_t pc=ctx->pc&SPU_LS_MASK;
+    uint32_t code=0;
+    for(unsigned i=0;i<4;i++) {
+        if(ctx->resident_code[i].image_id&&pc>=ctx->resident_code[i].lsa&&
+                pc-ctx->resident_code[i].lsa<ctx->resident_code[i].size) {
+            code=(uint32_t)ctx->resident_code[i].image_id;break;
+        }
+    }
+    int selected=0;
+    for(uint32_t i=0;i<s_spu_ar_count;i++)if(code==s_spu_ar_ids[i])selected=1;
+    const uint32_t lsa=ctx->mfc_lsa&SPU_LS_MASK;
+    if(!ctx->ls||lsa>SPU_LS_SIZE-128u)return 0;
+    if(!selected) {
+        if(!(s_spu_ar_flags&PS3_SPU_ATOMIC_RECORD_INCLUDE_OTHER_PUT_WORD_CHANGES)||
+                cmd!=MFC_PUTLLC_CMD||ctx->resv_ea!=line)return 0;
+        const uint32_t offset=s_spu_ar_word&127u;
+        if(spu_ar_read_be32(ctx->ls+lsa+offset)==spu_ar_read_be32(ctx->resv_line+offset))
+            return 0;
+    }
+    memset(entry,0,sizeof(*entry));entry->begin_qpc_ns=spu_host_ns();
+    entry->context=(uint64_t)(uintptr_t)ctx;entry->cmd=cmd;entry->line_ea=line;entry->lsa=lsa;
+    entry->word_ea=s_spu_ar_word;entry->spu_id=ctx->spu_id;
+    entry->context_image_id=(uint32_t)ctx->image_id;entry->code_image_id=code;
+    entry->ctx_pc=pc;entry->r0_link=ctx->gpr[0]._u32[0];
+    entry->wid=spu_ar_read_be32(ctx->ls+0x1DC);
+    entry->gpr3=ctx->gpr[3]._u32[0];entry->gpr4=ctx->gpr[4]._u32[0];
+    entry->gpr6=ctx->gpr[6]._u32[0];entry->gpr7=ctx->gpr[7]._u32[0];
+    entry->gpr8=ctx->gpr[8]._u32[0];entry->gpr9=ctx->gpr[9]._u32[0];
+    entry->gpr13=ctx->gpr[13]._u32[0];entry->gpr80=ctx->gpr[80]._u32[0];
+    if(cmd!=MFC_GETLLAR_CMD)entry->word_value=spu_ar_read_be32(ctx->ls+lsa+(s_spu_ar_word&127u));
+    return 1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1225,6 +1357,27 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
     }
 }
 
+/* Enabled-only stack record, so the default path gains no record-sized frame.
+ * No ring slot is locked while the original atomic operation runs. */
+static SPU_DMA_NOINLINE int spu_mfc_atomic_recorded(spu_context* ctx,uint32_t cmd)
+{
+    ps3_spu_atomic_record_entry entry;
+    int saved_errno=errno;
+    const int recording=spu_ar_begin(ctx,cmd,&entry);
+    errno=saved_errno;
+    const int handled=spu_mfc_atomic(ctx,cmd);
+    saved_errno=errno;
+    if(recording&&handled) {
+        if(cmd==MFC_GETLLAR_CMD)
+            entry.word_value=spu_ar_read_be32(ctx->ls+entry.lsa+(entry.word_ea&127u));
+        entry.atomic_status=ctx->atomic_stat;entry.end_qpc_ns=spu_host_ns();
+        const uint64_t ticket=atomic_fetch_add_explicit(&s_spu_ar_next,1,memory_order_relaxed)+1;
+        if(ticket)spu_ar_publish_ticket(&entry,ticket);
+        else atomic_fetch_add_explicit(&s_spu_ar_dropped,1,memory_order_relaxed);
+    }
+    errno=saved_errno;return handled;
+}
+
 static int channel_is_mfc(uint32_t ch)
 {
     switch (ch) {
@@ -1290,7 +1443,8 @@ static SPU_DMA_NOINLINE void spu_wrch_full(spu_context* ctx, uint32_t channel, u
              * operation, and with the outcome afterwards. */
             uint8_t jobio_line[MFC_ATOMIC_LINE];
             if ((jobio || pm_observer) && v != MFC_GETLLAR_CMD) memcpy(jobio_line, &ctx->ls[jobio_lsa], MFC_ATOMIC_LINE);
-            if (spu_mfc_atomic(ctx, v)) {
+            if (atomic_load_explicit(&s_spu_ar_state,memory_order_acquire)==2
+                    ? spu_mfc_atomic_recorded(ctx,v) : spu_mfc_atomic(ctx,v)) {
                 if (jobio) {
                     if (v == MFC_GETLLAR_CMD)
                         ps3_jobio_event(ctx, PS3_JOBIO_GETLLAR, v, jobio_lsa, jobio_ea, MFC_ATOMIC_LINE, &ctx->ls[jobio_lsa], 0);
