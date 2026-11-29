@@ -26,6 +26,7 @@ static int policy_connect(int fd,const struct sockaddr* a,socklen_t n)
 #define socket policy_socket
 #define connect policy_connect
 #include "../cellHttp.c"
+#include "../cellHttpUtil.c"
 #include "../../../runtime/memory/vm_watch.c"
 #undef getaddrinfo
 #undef socket
@@ -46,7 +47,7 @@ int main(int argc,char** argv)
     strcpy((char*)vm_base+0x180,"/news/index.xml");strcpy((char*)vm_base+0x380,"GET");
     strcpy((char*)vm_base+0x400,"BODY_SECRET_CANARY");
     int listener=-1;unsigned port=8080;
-    if(!strcmp(mode,"allow")||!strcmp(mode,"allow-framing")||!strcmp(mode,"redirect")){
+    if(!strcmp(mode,"allow")||!strcmp(mode,"allow-framing")||!strcmp(mode,"parse-allow")||!strcmp(mode,"redirect")){
         listener=socket(AF_INET,SOCK_STREAM,0);assert(listener>=0);
         struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
         socklen_t n=sizeof a;assert(!bind(listener,(struct sockaddr*)&a,n)&&!listen(listener,1));
@@ -66,6 +67,21 @@ int main(int argc,char** argv)
     vm_write32(0x200,0x100);vm_write32(0x204,0x120);vm_write32(0x208,0);vm_write32(0x20C,0);
     if(!strcmp(mode,"credentials"))vm_write32(0x208,0x400);
     vm_write32(0x210,!strcmp(mode,"long-path")?0x1800:0x180);vm_write32(0x214,port);vm_write32(0x218,0);
+    if(!strncmp(mode,"parse-",6)) {
+        snprintf((char*)vm_base+0x2000,256,"http://127.0.0.1:%u/news/index.xml%s",port,
+            !strcmp(mode,"parse-fragment")?"#FRAGMENT_SECRET_CANARY":"");
+        vm_write32(0x320,0xA5A5A5A5);unsigned char saved[28];memcpy(saved,vm_base+0x200,28);
+        s32 parsed=cellHttpUtilParseUri(NULL,(void*)(uintptr_t)0x2000,NULL,0,(void*)(uintptr_t)0x320);
+        if(parsed==(s32)CELL_HTTP_UTIL_ERROR_INVALID_URI) {
+            assert(!strcmp(mode,"parse-fragment")&&vm_read32(0x320)==0xA5A5A5A5);
+            assert(cellHttpUtilParseUri((void*)(uintptr_t)0x200,(void*)(uintptr_t)0x2000,
+                (void*)(uintptr_t)0x2800,512,(void*)(uintptr_t)0x320)==parsed);
+            assert(!memcmp(saved,vm_base+0x200,28));puts("LOCAL_URI_REJECT");return 0;
+        }
+        assert(parsed==CELL_OK);
+        assert(cellHttpUtilParseUri((void*)(uintptr_t)0x200,(void*)(uintptr_t)0x2000,
+            (void*)(uintptr_t)0x2800,vm_read32(0x320),NULL)==CELL_OK);
+    }
     assert(cellHttpInit(NULL,0)==CELL_OK&&cellHttpCreateClient((void*)(uintptr_t)0x300)==CELL_OK);
     CellHttpClientId c=*(CellHttpClientId*)(vm_base+0x300);
     assert(cellHttpCreateTransaction((void*)(uintptr_t)0x304,c,(void*)(uintptr_t)0x380,(void*)(uintptr_t)0x200)==CELL_OK);

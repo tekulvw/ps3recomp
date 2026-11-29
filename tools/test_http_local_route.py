@@ -18,6 +18,7 @@ def main():
    p=subprocess.run([str(exe),mode],env=env,capture_output=True,text=True,timeout=5);out=p.stdout+p.stderr
    if 'SKIP:' in out:return False
    assert p.returncode==code,(mode,p.returncode,out)
+   if mode=='parse-fragment'and code==0:assert 'LOCAL_URI_REJECT'in out and 'NETWORK_TRIPWIRE'not in out,out
    if code==85:assert PREFIX in out and 'NETWORK_TRIPWIRE' not in out,out
    if ('PS3RECOMP_HTTP_LOCAL_ONLY' in env and env['PS3RECOMP_HTTP_LOCAL_ONLY']!='0') or env.get('PS3RECOMP_HTTP_CAPTURE_ONLY')=='1':assert 'SECRET_CANARY' not in out,out
    if 'PS3RECOMP_HTTP_LOCAL_ONLY' in env and env['PS3RECOMP_HTTP_LOCAL_ONLY']!='0':
@@ -46,6 +47,12 @@ def main():
    run('normal',dict(configured,PS3RECOMP_HTTP_LOCAL_ONLY=selected),85)
 
   run('normal',dict(configured,PS3RECOMP_HTTP_LOCAL_ONLY='true',PS3RECOMP_HTTP_CAPTURE_ONLY='1'),85)
+  run('parse-normal',configured,91)
+  run('parse-fragment',configured,0)
+  run('parse-fragment',dict(configured,PS3RECOMP_HTTP_CAPTURE_ONLY='1'),85)
+  run('parse-fragment',base,91)
+  run('parse-fragment',dict(configured,PS3RECOMP_HTTP_LOCAL_ONLY='0'),91)
+  run('parse-allow',configured,0)
   run('allow',dict(configured,PS3RECOMP_HTTP_CAPTURE_ONLY='0'),0);run('allow-framing',configured,0);run('redirect',configured,0)
   print(f'PASS {len(cases)} actual local-route cases; numeric transport, denial, capture priority and log redaction')
  return 0

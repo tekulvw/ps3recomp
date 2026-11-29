@@ -20,3 +20,11 @@ Local-mode logs contain bounded method/host/port/route and status/length only;
 legacy raw URL/header logging is suppressed. Scheme/length/credential metadata
 at transaction creation prevents accepting a truncated or incompatible URI.
 No actual deployment endpoint or account data is part of this source change.
+
+
+The console URI parser also rejects raw fragments in selected local mode before
+normalization can discard them. It returns the normal invalid-URI error without
+writing outputs or logging the raw URL. Default/explicit0 and capture1 preserve
+legacy fragment parsing. An absent credential is NULL or a pointer to an empty
+string (the latter is what console ParseUri emits); nonempty credentials reject.
+Source qualification binds cellHttp.c, cellHttpUtil.c and the policy header.

@@ -6,6 +6,7 @@
  */
 
 #include "cellHttpUtil.h"
+#include "cellHttp_local_policy.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -113,6 +114,17 @@ s32 cellHttpUtilParseUri(CellHttpUri* uri, const char* url,
         ++length;
     }
     if (length == 65536) return (s32)CELL_HTTP_UTIL_ERROR_INVALID_LENGTH;
+
+    /* Local-route qualification must see the raw fragment before this parser
+     * removes it from the request target. Preserve legacy/capture parsing. */
+    if (memchr(text, '#', length)) {
+        const char* local = getenv(PS3RECOMP_HTTP_LOCAL_MODE_ENV);
+        const char* capture = getenv("PS3RECOMP_HTTP_CAPTURE_ONLY");
+        if (local && strcmp(local, "0") != 0 &&
+            !(capture && strcmp(capture, "1") == 0))
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_URI;
+    }
+
     for (u32 i = 0; i < length; ++i) {
         const unsigned char c = (unsigned char)text[i];
         if (c == '%') {

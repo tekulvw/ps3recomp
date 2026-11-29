@@ -9,6 +9,9 @@
 #define PS3RECOMP_HTTP_LOCAL_PATH_ENV "PS3RECOMP_HTTP_LOCAL_PATH"
 /* Unset/exact0 is legacy OFF; exact1 selects policy. Any other explicit
  * value (including empty) restricts logs and stops85 before network.
+ * Console ParseUri rejects a raw fragment before descriptor normalization in
+ * selected local mode; legacy/capture parsing is preserved. Semantic source
+ * qualification includes cellHttp.c, this header and cellHttpUtil.c.
  * Capture-only1 always takes priority. Tuple must be GET, canonical
  * RFC1918/127 IPv4, decimal port1..65535, printable slash path without query,
  * fragment, whitespace/control or backslash. Explicit http URI, no credentials,

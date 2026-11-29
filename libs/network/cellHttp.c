@@ -187,6 +187,12 @@ static int http_local_headers(const HttpTransSlot* t)
     }
     return bytes<HTTP_REQ_BUF_SIZE;
 }
+/* Console ParseUri represents absent credentials with EAs of empty strings. */
+static int http_local_empty_credential(u32 ea)
+{
+    extern uint32_t ppu_vm_size;
+    return !ea||(vm_base&&(!ppu_vm_size||ea<ppu_vm_size)&&vm_base[ea]==0);
+}
 static int http_local_allowed(const HttpTransSlot* t,u32 body_size)
 {
     const char* method=getenv(PS3RECOMP_HTTP_LOCAL_METHOD_ENV);
@@ -555,7 +561,8 @@ s32 cellHttpCreateTransaction(CellHttpTransId* transId, CellHttpClientId clientI
                     http_local_length(method,sizeof t->method)<sizeof t->method&&
                     http_local_length(uri_hostname,sizeof t->hostname)<sizeof t->hostname&&
                     http_local_length(uri_path,sizeof t->path)<sizeof t->path&&
-                    vm_read32(uri_ea+8)==0&&vm_read32(uri_ea+12)==0;
+                    http_local_empty_credential(vm_read32(uri_ea+8))&&
+                    http_local_empty_credential(vm_read32(uri_ea+12));
             }
 
             /* Build URL string for logging */
