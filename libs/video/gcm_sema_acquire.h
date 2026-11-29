@@ -58,6 +58,8 @@ typedef struct {
     uint64_t wait_t0_ms;
     uint64_t count[GCM_SEMA_WHY_COUNT];
     uint64_t satisfied;                       /* waits that ended on a match */
+    uint64_t waits;                           /* waits started               */
+    uint64_t wait_ms;                         /* time held, ended waits only */
 } gcm_sema_acquire_state;
 
 static inline void gcm_sema_acquire_reset(gcm_sema_acquire_state* s)
@@ -88,6 +90,7 @@ static inline int gcm_sema_acquire_decide(gcm_sema_acquire_state* s, int mode,
     if (now_value == wanted) {
         if (this_wait) {
             s->satisfied++;
+            s->wait_ms += now_ms - s->wait_t0_ms;
             s->produced[i] = 1;
             s->timeouts[i] = 0;
         }
@@ -101,10 +104,12 @@ static inline int gcm_sema_acquire_decide(gcm_sema_acquire_state* s, int mode,
         if (!s->produced[i]) { w = GCM_SEMA_WHY_NO_PRODUCER; goto pass; }
     }
     if (!this_wait) {
+        s->waits++;
         s->waiting = 1; s->wait_label = i; s->wait_value = wanted; s->wait_t0_ms = now_ms;
     }
     if (bound_ms && now_ms - s->wait_t0_ms >= bound_ms) {
         s->waiting = 0;
+        s->wait_ms += now_ms - s->wait_t0_ms;
         if (mode != GCM_SEMA_MODE_ALL && ++s->timeouts[i] >= GCM_SEMA_DEMOTE_AFTER)
             s->demoted[i] = 1;
         w = GCM_SEMA_WHY_TIMEOUT;

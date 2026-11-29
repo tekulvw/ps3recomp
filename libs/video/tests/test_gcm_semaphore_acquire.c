@@ -94,7 +94,7 @@ static void policy_only(void)
     assert(gcm_sema_acquire_decide(&s, 2, 0x10, 1, 2, 109, 100, &why) == GCM_SEMA_WAIT);
     /* ...until the producer writes the value. */
     assert(gcm_sema_acquire_decide(&s, 2, 0x10, 2, 2, 110, 100, &why) == GCM_SEMA_PASS && why == GCM_SEMA_WHY_MATCH);
-    assert(s.satisfied == 1 && !s.waiting);
+    assert(s.satisfied == 1 && !s.waiting && s.waits == 1 && s.wait_ms == 100);
     /* Labels are 16 bytes apart: another label is its own state. */
     assert(gcm_sema_acquire_decide(&s, 2, 0x20, 7, 8, 120, 100, &why) == GCM_SEMA_PASS && why == GCM_SEMA_WHY_NO_PRODUCER);
     /* Three timeouts in a row demote the label; a satisfied wait resets the run. */

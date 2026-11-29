@@ -2260,8 +2260,29 @@ static int gcm_sema_acquire(u32 offset, u32 now_value, u32 wanted)
     const u32 i = gcm_sema_label_index(offset);
     const u8 was_demoted = s_sema.demoted[i];
     int why = 0;
+    const unsigned long long now = s_sema_now();
     const int r = gcm_sema_acquire_decide(&s_sema, s_sema_mode, offset, now_value, wanted,
-                                          s_sema_now(), s_sema_bound_ms, &why);
+                                          now, s_sema_bound_ms, &why);
+    /* GCM_SEMA_STATS=1: every 5 s, how many acquires passed, by which rule,
+     * how many held the walker and for how long in all. */
+    { static int stats = -1; static unsigned long long t0;
+      if (stats < 0) stats = getenv("GCM_SEMA_STATS") != NULL;
+      if (stats && why != GCM_SEMA_WHY_WAITING) {
+          if (!t0) t0 = now;
+          if (now - t0 >= 5000ull) {
+              const uint64_t* c = s_sema.count;
+              fprintf(stderr, "[SEMA stats] %.1f s: matched %llu, no producer %llu, demoted %llu,"
+                              " off %llu; waits %llu (satisfied %llu, timed out %llu), held %llu ms\n",
+                      (double)(now - t0) / 1000.0,
+                      (unsigned long long)c[GCM_SEMA_WHY_MATCH], (unsigned long long)c[GCM_SEMA_WHY_NO_PRODUCER],
+                      (unsigned long long)c[GCM_SEMA_WHY_DEMOTED], (unsigned long long)c[GCM_SEMA_WHY_OFF],
+                      (unsigned long long)s_sema.waits, (unsigned long long)s_sema.satisfied,
+                      (unsigned long long)c[GCM_SEMA_WHY_TIMEOUT], (unsigned long long)s_sema.wait_ms);
+              for (int k = 0; k < GCM_SEMA_WHY_COUNT; k++) s_sema.count[k] = 0;
+              s_sema.waits = s_sema.satisfied = s_sema.wait_ms = 0;
+              t0 = now;
+          }
+      } }
     if (why == GCM_SEMA_WHY_TIMEOUT) {
         static int tn;
         if (PS3_LOG_FIRST(tn, 12))

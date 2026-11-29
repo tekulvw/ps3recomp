@@ -38,7 +38,16 @@ While the walker waits it holds `get` at the acquire. This is the same stop
 | `1` | waits on every acquire, never demotes (the old opt-in) | none, unless `GCM_SEMA_ACQUIRE_MS` is set |
 | `0` | never waits (the old default) | none |
 
-The walker prints the mode and the bound once, at the first acquire.
+The walker prints the mode and the bound once, at the first acquire. `GCM_SEMA_STATS=1` adds a
+line every 5 s (`[SEMA stats]`) with these counts:
+
+- acquires that matched at once;
+- acquires passed for want of a producer, by demotion, or because the mode is off;
+- waits started, and how many of them were satisfied or timed out;
+- the total time the walker was held.
+
+Use it to see what the default costs a title. `GCM_RECDBG` logs only the first 12 semaphore
+methods after boot, so it cannot show this.
 
 ## Tests
 
