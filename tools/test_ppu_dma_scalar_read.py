@@ -97,7 +97,7 @@ env={k:v for k,v in os.environ.items() if not k.startswith(('PPU_','SPU_','SPURS
 with tempfile.TemporaryDirectory(prefix='ppu-dma-read-') as td:
  p=Path(td);l=L.PPULifter();l.lift_function([Instruction(0x1000,0,'blr','')],0x1000,0x1004)
  (p/'ppu_recomp.h').write_text(l.emit_header());(p/'lifted.cpp').write_text(l.emit_source());(p/'driver.cpp').write_text(driver)
- flags=['-O1','-UNDEBUG','-ffunction-sections','-fdata-sections','-pthread']
+ flags=['-O1','-fno-common','-UNDEBUG','-ffunction-sections','-fdata-sections','-pthread']
  if args.ubsan:flags+=['-fsanitize=undefined','-fno-sanitize-recover=all']
  inc=['-I'+str(root/'include'),'-I'+str(spu),'-I'+str(root/'runtime/ppu'),'-I'+str(root/'runtime/platform'),'-I'+str(p)]
  units=[spu/'tests/test_ppu_dma_scalar_read.c',*[spu/(u+'.c') for u in common],root/'runtime/platform/win32_compat.c']
