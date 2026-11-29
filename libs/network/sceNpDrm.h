@@ -1,4 +1,5 @@
-/* NP DRM upgrade-license queries. These never fabricate an entitlement. */
+/* NP DRM upgrade-license queries. These never fabricate an entitlement; an ID
+ * granted by PS3RECOMP_NP_ENTITLEMENTS (np_entitlement_policy.h) answers OK. */
 #ifndef PS3RECOMP_SCE_NP_DRM_H
 #define PS3RECOMP_SCE_NP_DRM_H
 #include "ps3emu/ps3types.h"

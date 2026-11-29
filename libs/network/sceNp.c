@@ -17,6 +17,7 @@
 #include "np_psnr.h"
 #include "../system/cellSysutil.h"
 #include "../filesystem/edat.h"
+#include "np_entitlement_policy.h"
 
 
 /* ---------------------------------------------------------------------------
@@ -457,29 +458,67 @@ s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
  * Imported by most online-capable titles.
  * -----------------------------------------------------------------------*/
 
-/* No purchased content is provisioned by the local NP implementation.
- * The API returns the number of IDs, so an empty list requires no guest write.
- * In particular, (NULL, 0) is a valid count query. */
+/* No purchased content is provisioned by the local NP implementation unless
+ * the explicit grant policy (np_entitlement_policy.h,
+ * PS3RECOMP_NP_ENTITLEMENTS) names some. The API returns the number of IDs,
+ * so (NULL, 0) is a valid count query. Only IDs the policy names are listed:
+ * "*" answers lookups by name but cannot invent IDs to enumerate. */
+#define NP_ENTITLEMENT_ID_SIZE 32u
+#define NP_ENTITLEMENT_RECORD_SIZE 64u
+#define NP_ENTITLEMENT_TYPE_NON_CONSUMABLE 0u
+
 s32 sceNpManagerGetEntitlementIdList(void* entIdList, u32 entIdListNum)
 {
-    (void)entIdList;
-    (void)entIdListNum;
     if (!np_is_initialized())
         return SCE_NP_ERROR_NOT_INITIALIZED;
-    printf("[sceNp] GetEntitlementIdList -> 0 (no purchased content)\n");
-    return 0;
+    NpEntPolicy policy;
+    u32 listed = 0;
+    if (np_ent_policy_load(&policy)) {
+        const u32 out = (u32)(uintptr_t)entIdList;
+        for (unsigned i = 0; i < policy.count; i++) {
+            size_t n = strlen(policy.ids[i]);
+            if (n > NP_ENTITLEMENT_ID_SIZE) continue;  /* not an entitlement ID */
+            if (out) {
+                if (listed >= entIdListNum) break;
+                char id[NP_ENTITLEMENT_ID_SIZE] = {0};
+                memcpy(id, policy.ids[i], n);
+                vm_memcpy_to(out + listed * NP_ENTITLEMENT_ID_SIZE, id, sizeof id);
+            }
+            listed++;
+        }
+    }
+    printf("[sceNp] GetEntitlementIdList -> %u (%s)\n", (unsigned)listed,
+           listed ? "granted by " NP_ENT_POLICY_ENV : "no purchased content");
+    return (s32)listed;
 }
 
-/* The same truth as the list above: no entitlement is held, so a lookup by
- * ID finds nothing and leaves the guest's entitlement record untouched. */
+/* The same truth as the list above. Without a grant, a lookup by ID finds
+ * nothing and leaves the guest's entitlement record untouched. A granted ID
+ * is reported as a non-consumable entitlement with no expiry and nothing left
+ * to consume, so a grant never starts a title's consumption flow. */
 s32 sceNpManagerGetEntitlementById(const char* entId, void* ent)
 {
     if (!np_is_initialized())
         return SCE_NP_ERROR_NOT_INITIALIZED;
     if (!entId || !ent)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
-    printf("[sceNp] GetEntitlementById -> ID_NOT_FOUND (no purchased content)\n");
-    return SCE_NP_ERROR_ID_NOT_FOUND;
+    char id[NP_ENTITLEMENT_ID_SIZE + 1] = {0};
+    vm_memcpy_from(id, (u32)(uintptr_t)entId, NP_ENTITLEMENT_ID_SIZE);
+    if (!np_ent_policy_grants(id)) {
+        printf("[sceNp] GetEntitlementById -> ID_NOT_FOUND (no purchased content)\n");
+        return SCE_NP_ERROR_ID_NOT_FOUND;
+    }
+    /* SceNpEntitlement: id[32], createdDate, expireDate (0: none), type,
+     * remainingCount, consumedCount, padding. */
+    unsigned char record[NP_ENTITLEMENT_RECORD_SIZE] = {0};
+    memcpy(record, id, strlen(id));
+    const u32 out = (u32)(uintptr_t)ent;
+    vm_memcpy_to(out, record, sizeof record);
+    vm_write32(out + 48, NP_ENTITLEMENT_TYPE_NON_CONSUMABLE);
+    vm_write32(out + 52, 0);
+    vm_write32(out + 56, 0);
+    printf("[sceNp] GetEntitlementById(%s) -> owned (granted by " NP_ENT_POLICY_ENV ")\n", id);
+    return CELL_OK;
 }
 
 s32 sceNpManagerGetStatus(s32* status)

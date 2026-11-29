@@ -5,6 +5,13 @@
 #include <stdio.h>
 #include "../libs/network/sceNp.h"
 static void* handler;
+/* Guest-write hooks the list writer links against; this fixture grants
+ * nothing, so the list never writes guest memory. */
+uint8_t* vm_base;
+int spu_coh_is_reserved(uint32_t a){(void)a;return 0;}
+void spu_coh_notify_write(uint32_t a){(void)a;}
+void spu_lockline_lock(void){}
+void spu_lockline_unlock(void){}
 void ppu_hle_register_all(void);
 const char* np_psnr_online_id(void){return "PlayerRetail";}
 void ps3_hle_register(unsigned nid,const char* name,void* fn){(void)name;if(nid==0xB66D1C46)handler=fn;}

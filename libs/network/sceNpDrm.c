@@ -1,4 +1,5 @@
-/* NP DRM upgrade-license lookup, with no entitlement-success shortcut.
+/* NP DRM upgrade-license lookup. Success only through the explicit, off-by-
+ * default grant policy (np_entitlement_policy.h), never by accepting a file.
  *
  * Primary behavioral reference: RPCS3 sceNp.cpp npDrmVerifyUpgradeLicense and
  * Emu/system_utils.cpp get_c00_unlock_edat_path/verify_c00_unlock_edat:
@@ -11,6 +12,7 @@
  */
 #include "sceNpDrm.h"
 #include "../filesystem/cellFs.h"
+#include "np_entitlement_policy.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -86,6 +88,12 @@ static s32 verify_upgrade_license(const char* content_id)
     if (read_content_id(content_id, id) != 0) return SCE_NP_DRM_ERROR_INVALID_PARAM;
     /* RPCS3's invalid content-ID lookup cannot produce a license path. */
     if (!safe_content_id(id)) return SCE_NP_DRM_ERROR_LICENSE_NOT_FOUND;
+    /* An upgrade license is a key, not content: an explicit grant answers it
+     * without looking for, or pretending to verify, a license file. */
+    if (np_ent_policy_grants(id)) {
+        fprintf(stderr, "[sceNpDrm] upgrade license %s granted by " NP_ENT_POLICY_ENV "\n", id);
+        return CELL_OK;
+    }
     if (cellfs_translate_path("/dev_hdd0/home", home, sizeof home) != 0)
         return SCE_NP_DRM_ERROR_IO;
 #ifdef _WIN32
