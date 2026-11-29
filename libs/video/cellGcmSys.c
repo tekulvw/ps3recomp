@@ -13,6 +13,7 @@
 #include "rsx_draw_engine.h"
 #include "gcm_checked_completion.h"
 #include "gcm_read_snapshot.h"
+#include "gcm_sema_acquire.h"
 #include <errno.h>
 #include "rsx_deferred_reports.h"
 #include "rsx_ring_progress_observer.h"
@@ -2231,6 +2232,45 @@ unsigned long long ps3_ms_now(void)
 
 static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
 static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
+
+/* NV406E ACQUIRE policy (gcm_sema_acquire.h). GCM_SEMA_ACQUIRE picks the mode
+ * (0 never waits, 1 waits on every acquire, 2 -- the default -- waits on labels
+ * a producer has been seen writing); GCM_SEMA_ACQUIRE_MS bounds one wait (mode
+ * 2 defaults to GCM_SEMA_DEFAULT_MS, mode 1 to no bound, as it always had).
+ * Read once. Tests set the mode, bound and clock directly. */
+static gcm_sema_acquire_state s_sema;
+static int s_sema_mode = -1;
+static u32 s_sema_bound_ms;
+static unsigned long long (*s_sema_now)(void) = ps3_ms_now;
+static int gcm_sema_acquire(u32 offset, u32 now_value, u32 wanted)
+{
+    if (s_sema_mode < 0) {
+        const char* e = getenv("GCM_SEMA_ACQUIRE");
+        const char* t = getenv("GCM_SEMA_ACQUIRE_MS");
+        s_sema_mode = e ? atoi(e) : GCM_SEMA_MODE_PRODUCED;
+        if (s_sema_mode < GCM_SEMA_MODE_OFF || s_sema_mode > GCM_SEMA_MODE_PRODUCED)
+            s_sema_mode = GCM_SEMA_MODE_PRODUCED;
+        s_sema_bound_ms = t ? (u32)atoi(t)
+                            : (s_sema_mode == GCM_SEMA_MODE_PRODUCED ? GCM_SEMA_DEFAULT_MS : 0u);
+        fprintf(stderr, "[SEMA] acquire: %s, bound %u ms\n",
+                s_sema_mode == GCM_SEMA_MODE_OFF ? "never waits (GCM_SEMA_ACQUIRE=0)"
+                : s_sema_mode == GCM_SEMA_MODE_ALL ? "waits on every label (GCM_SEMA_ACQUIRE=1)"
+                : "waits on labels a producer writes", s_sema_bound_ms);
+    }
+    const u32 i = gcm_sema_label_index(offset);
+    const u8 was_demoted = s_sema.demoted[i];
+    int why = 0;
+    const int r = gcm_sema_acquire_decide(&s_sema, s_sema_mode, offset, now_value, wanted,
+                                          s_sema_now(), s_sema_bound_ms, &why);
+    if (why == GCM_SEMA_WHY_TIMEOUT) {
+        static int tn;
+        if (PS3_LOG_FIRST(tn, 12))
+            fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X gave up after %u ms (label 0x%08X)%s\n",
+                    offset, wanted, s_sema_bound_ms, now_value,
+                    !was_demoted && s_sema.demoted[i] ? "; later acquires on it no longer wait" : "");
+    }
+    return r;
+}
 static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
 /* Backlog past which the drain stops honouring one-flip-per-tick and
  * catches up instead. Sized well above a frame's command list so a
@@ -4300,35 +4340,16 @@ static void gcm_rsx_process_fifo_pass(void)
                         { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                             fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                     }
-                    else if (m == 0x68u && vm_read32(la) != v) {
-            /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
-             * the hardware does. Off by default: a title whose label nothing
-             * ever writes would wedge the drain permanently, and RELEASE on
-             * its own is the half that unblocks a waiting guest. */
-            static int blk = -1; static unsigned blk_ms;
-            if (blk < 0) { const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 0;
-                           const char* t = getenv("GCM_SEMA_ACQUIRE_MS"); blk_ms = t ? (unsigned)atoi(t) : 0; }
-            if (blk) {
-                /* GCM_SEMA_ACQUIRE_MS=<ms>: a bounded wait. The hardware waits
-                 * for ever; an emulated producer that never comes (a boot-time
-                 * label nobody services yet) would wedge the drain, so after
-                 * <ms> on the same acquire it is consumed and said so. inFAMOUS 2
-                 * acquires a label its SPU lighting writes each frame: waiting
-                 * here is what orders the RSX's sampling after that write. */
-                static u32 b_off, b_val; static unsigned long long b_t0;
-                extern unsigned long long ps3_ms_now(void);
-                const unsigned long long now = ps3_ms_now();
-                if (!b_t0 || b_off != s_sema_offset || b_val != v) { b_off = s_sema_offset; b_val = v; b_t0 = now; }
-                if (!blk_ms || now - b_t0 < blk_ms) {
-                    if (PS3_FT_ON() && !s_ft_sema_t0) s_ft_sema_t0 = ps3_ft_now();
-                    sem_blocked = 1; break;
-                }
-                { static int tn; if (PS3_LOG_FIRST(tn, 12))
-                    fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X gave up after %u ms (label 0x%08X)\n",
-                            s_sema_offset, v, blk_ms, vm_read32(la)); }
-                b_t0 = 0;
-            }
-        }
+                    else if (m == 0x68u) {
+                        /* Hold the walker on an acquire whose label a producer
+                         * writes (gcm_sema_acquire.h, docs/GCM_SEMAPHORE_ACQUIRE.md).
+                         * inFAMOUS 2's SPU lighting and MAG 2.12's SPU MLAA are
+                         * read by the draws right after their acquire. */
+                        if (gcm_sema_acquire(s_sema_offset, vm_read32(la), v) == GCM_SEMA_WAIT) {
+                            if (PS3_FT_ON() && !s_ft_sema_t0) s_ft_sema_t0 = ps3_ft_now();
+                            sem_blocked = 1; break;
+                        }
+                    }
                 }
                 if (sem_blocked) { s_sema_blocked_pass = 1; break; }
                 s_fifo_getoff += 4 + count * 4;
