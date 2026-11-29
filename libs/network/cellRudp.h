@@ -2,7 +2,9 @@
  * ps3recomp - cellRudp HLE
  *
  * Sony's reliable UDP protocol for game networking.
- * Offline stub — context management works, operations return errors.
+ * This runtime has no RUDP transport. The library-wide calls (init, the
+ * event handler, the internal I/O thread) keep their state; creating a
+ * context is refused, so nothing is ever sent or received.
  */
 
 #ifndef PS3RECOMP_CELL_RUDP_H
@@ -24,6 +26,8 @@ extern "C" {
 #define CELL_RUDP_ERROR_CTX_NOT_FOUND         0x80770006
 #define CELL_RUDP_ERROR_TIMEOUT               0x80770007
 #define CELL_RUDP_ERROR_WOULDBLOCK            0x80770008
+/* Runtime-defined: there is no RUDP transport to carry a context. */
+#define CELL_RUDP_ERROR_NO_TRANSPORT          0x8077000A
 
 /* Constants */
 #define CELL_RUDP_CTX_MAX           8
@@ -49,12 +53,22 @@ typedef void (*CellRudpEventHandler)(CellRudpCtxId ctxId, u32 event,
                                        s32 errorCode, void* arg);
 
 /* Functions */
-s32 cellRudpInit(u32 maxContexts);
+/* The guest passes its allocator; the runtime allocates nothing for it. */
+s32 cellRudpInit(void* allocator);
 s32 cellRudpEnd(void);
 
-s32 cellRudpCreateContext(const CellRudpOption* option,
-                            CellRudpEventHandler handler,
-                            void* arg, CellRudpCtxId* ctxId);
+/* The library-wide event handler (a guest function descriptor) and its
+ * argument, kept until cellRudpEnd. No transport exists, so no event is ever
+ * raised and the handler is never called. */
+s32 cellRudpSetEventHandler(u32 handler, u32 arg);
+/* Accepts the internal I/O thread's stack size and priority once per
+ * initialization. With no transport there is no I/O for a thread to process,
+ * so none is started; a second call answers ALREADY_INITIALIZED. */
+s32 cellRudpEnableInternalIOThread(u32 stackSize, u32 priority);
+
+/* Guest ABI: (context event handler, arg, option pointer). Refused with
+ * NO_TRANSPORT before touching guest memory. */
+s32 cellRudpCreateContext(u32 handler, u32 arg, u32 option);
 s32 cellRudpDestroyContext(CellRudpCtxId ctxId);
 
 s32 cellRudpBind(CellRudpCtxId ctxId, u16 port);
