@@ -10,6 +10,9 @@ static void* fixture_copy(void*,const void*,size_t);
 void fixture_after_store(void*,size_t);
 #define memcpy fixture_copy
 #define main unused_atomic_publication_main
+/* The real PPU loader owns ppu_vm_size. Keep the reused standalone MFC
+ * fixture's zero/unbounded size independent, not a second link definition. */
+#define ppu_vm_size unused_fixture_ppu_vm_size
 /* This reused fixture's PPU-side stubs must not replace the real loader. */
 #define ppu_resv_break_store unused_ppu_resv_break_store
 #define ps3_ww_report_inline unused_ps3_ww_report_inline
@@ -20,6 +23,7 @@ void fixture_after_store(void*,size_t);
 #include "test_spu_dma_atomic_publication.c"
 #undef g_barrier_sync_watch
 #undef main
+#undef ppu_vm_size
 #undef memcpy
 
 enum { LINE=0x20000, COUNT=20, HELD=32, LSA=0x2000 };
