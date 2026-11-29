@@ -30,3 +30,7 @@ with tempfile.TemporaryDirectory(prefix="gcm-report-") as tmp:
 
     for mode in ("live_data_ea","park_patch","park_branch","park_wrap","park_invalid","circling","invalid_jump","held","repeat_wrap","unknown_word","malformed","incomplete","success","failure","rescue","overflow","external_success","external_failure","external_notready","external_report_success","external_report_failure","external_held"):
         subprocess.run([str(out),mode],check=True,timeout=10)
+
+# The optional reader must not advance the REF state this suite exercises.
+subprocess.run([sys.executable, str(ROOT / "tools/test_gcm_read_snapshot.py")],
+               check=True, timeout=320)

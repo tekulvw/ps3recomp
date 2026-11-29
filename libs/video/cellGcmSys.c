@@ -12,6 +12,8 @@
 #include "rsx_live_draw.h"
 #include "rsx_draw_engine.h"
 #include "gcm_checked_completion.h"
+#include "gcm_read_snapshot.h"
+#include <errno.h>
 #include "rsx_deferred_reports.h"
 #include "rsx_ring_progress_observer.h"
 #include "cellGcmSys.h"
@@ -3256,6 +3258,83 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
  * long lock hold with the number of paced fence publications inside it (the
  * 200us pacing x hundreds of one-ahead fences = the ~156ms holds). */
 volatile long long g_gcm_ref_pub_count = 0;
+
+/* Optional diagnostic reader. Keep this separate from the VM read hook: a
+ * query must never publish the very REF progress it is trying to observe. */
+int ps3_gcm_read_snapshot(ps3_gcm_read_snapshot_data* out, uint32_t out_size)
+{
+    const int saved_errno = errno;
+    int result = PS3_GCM_READ_SNAPSHOT_INVALID;
+    if (!out) goto done;
+    memset(out, 0, out_size < sizeof(*out) ? out_size : sizeof(*out));
+    if (out_size < sizeof(*out)) goto done;
+    out->version = PS3_GCM_READ_SNAPSHOT_VERSION;
+    out->struct_size = sizeof(*out);
+    out->current_racy = 1;
+    if (!TryAcquireSRWLockExclusive(&s_gcm_fifo_lock)) {
+        result = PS3_GCM_READ_SNAPSHOT_FIFO_BUSY;
+        goto done;
+    }
+    if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock)) {
+        result = PS3_GCM_READ_SNAPSHOT_REF_BUSY;
+        ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+        goto done;
+    }
+    /* Widen BEFORE addition: the public control macro is a 32-bit expression.
+     * Initialization sets its flag only after writing these three words. */
+    const uint64_t control = (uint64_t)VM_HLE_INJECT_BASE + 0x2000u;
+    const uint64_t limit = ppu_vm_size ? ppu_vm_size : UINT64_C(0x100000000);
+    const uint32_t head = s_ref_qhead, tail = s_ref_qtail;
+    const uint32_t pending_count = tail - head;
+    result = PS3_GCM_READ_SNAPSHOT_UNAVAILABLE;
+    if (s_gcm_initialized && vm_base && control + 12u <= limit &&
+        pending_count <= GCM_REF_QLEN) {
+        ps3_gcm_read_snapshot_data value = {0};
+        value.version = PS3_GCM_READ_SNAPSHOT_VERSION;
+        value.struct_size = sizeof(value);
+        value.current_racy = 1;
+        value.validity = PS3_GCM_READ_SNAPSHOT_VALID_CONTROL |
+            PS3_GCM_READ_SNAPSHOT_VALID_FIFO | PS3_GCM_READ_SNAPSHOT_VALID_REF |
+            PS3_GCM_READ_SNAPSHOT_VALID_TRACE;
+        value.control_ea = (uint32_t)control;
+        /* Raw host loads intentionally bypass vm_read32 and its REF hook. */
+        uint32_t words[3];
+        memcpy(words, vm_base + control, sizeof(words));
+        value.control_put = ps3_bswap32(words[0]);
+        value.control_get = ps3_bswap32(words[1]);
+        value.control_ref = ps3_bswap32(words[2]);
+        value.internal_get = s_fifo_getoff;
+        value.calloff = s_fifo_calloff;
+        value.context_ea = s_gcm_context_ea;
+        value.checked_failed = (uint32_t)atomic_load_explicit(&s_checked_ref_failed, memory_order_relaxed);
+        value.deferred_reports = s_reports.count;
+        value.ref_qhead = head;
+        value.ref_qtail = tail;
+        value.ref_pending = pending_count;
+        if (pending_count) {
+            value.ref_next = s_ref_q[head % GCM_REF_QLEN];
+            value.ref_last = s_ref_q[(tail - 1u) % GCM_REF_QLEN];
+            value.validity |= PS3_GCM_READ_SNAPSHOT_VALID_REF_NEXT | PS3_GCM_READ_SNAPSHOT_VALID_REF_LAST;
+        }
+        value.ref_pub_count = (uint64_t)g_gcm_ref_pub_count;
+        value.checked_receipt = s_checked_ref_receipt;
+        value.trace_count = s_tr_i < PS3_GCM_READ_SNAPSHOT_TRACE_CAPACITY ?
+            s_tr_i : PS3_GCM_READ_SNAPSHOT_TRACE_CAPACITY;
+        for (uint32_t i = 0; i < value.trace_count; ++i) {
+            const uint32_t slot = (s_tr_i - value.trace_count + i) % GCM_TRACE_N;
+            value.trace[i].io = s_tr_off[slot];
+            value.trace[i].header = s_tr_w[slot];
+        }
+        *out = value;
+        result = PS3_GCM_READ_SNAPSHOT_OK;
+    }
+    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+done:
+    errno = saved_errno;
+    return result;
+}
+
 /* Absolute microseconds from the QPC hardware counter -- the SAME origin in every
  * translation unit, so two probes in different files can be compared directly.
  * That is the whole point: every wrong conclusion about this stall came from
