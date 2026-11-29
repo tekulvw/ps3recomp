@@ -41,3 +41,25 @@ The public contract is `runtime/spu/spu_atomic_record.h`. Configuration is immut
 and the caller owns lifecycle admission. Synthetic fixtures use the real channel
 and coherent atomic implementation; they cover default equivalence, filtering,
 success/failure, proposed versus returned data, wrap, bounds and contention.
+
+
+## Explicit reservation-word-change extension
+
+`PS3_SPU_ATOMIC_RECORD_HAS_CONFIGURE_EX` advertises `configure_ex`, with the same
+once-before-threads lifecycle. Flags zero and the original `configure` retain the
+strict resident-only filter. The only accepted bit is
+`PS3_SPU_ATOMIC_RECORD_INCLUDE_OTHER_PUT_WORD_CHANGES`; unknown bits reject before
+configuration. VERSION1 and record/snapshot struct layouts are unchanged.
+
+With that bit, an unselected PUTLLC is additionally eligible when its proposed
+watched BE32 word differs from the saved `ctx->resv_line` word and `resv_ea` matches
+the requested aligned line. Reservation validity is not required, so a failed
+attempt after a peer invalidation remains visible. This does not admit unselected
+GETLLAR or unconditional stores. An actual resident code ID remains in the record;
+zero means no resident range matched the context PC, not an inferred policy ID.
+
+The comparison is against the saved reservation snapshot, not guest memory
+immediately before the PUT. It cannot establish all-writer coverage or a committed
+word change: the proposed value and resulting status must be read together. The
+completed-operation publication, ring loss and timing limitations above still
+apply. No reservation, context or guest state is modified by this extension.

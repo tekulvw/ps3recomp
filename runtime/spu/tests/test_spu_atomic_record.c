@@ -90,6 +90,8 @@ static void ar_filter(void)
     ar_command(&ar_a,MFC_GETLLAR_CMD,AR_EA,AR_LSA);
     ar_a.resident_code[0].image_id=0;ar_a.image_id=17;
     ar_command(&ar_a,MFC_GETLLAR_CMD,AR_EA,AR_LSA); /* context image alone is insufficient */
+    ar_write(ar_a.ls+AR_LSA+4,0xFFFF);
+    ar_command(&ar_a,MFC_PUTLLC_CMD,AR_EA,AR_LSA); /* old API remains strict */
     ar_a.resident_code[0].image_id=55;
     ar_command(&ar_a,MFC_GETLLAR_CMD,AR_EA,AR_LSA);
     ar_a.resident_code[0].image_id=17;ar_a.pc=0x16000;
@@ -101,6 +103,53 @@ static void ar_filter(void)
     ar_a.mfc_size=4;ar_command(&ar_a,MFC_GET_CMD,AR_EA,AR_LSA+4);
     ar_snapshot();CHECK(ar_snap.count==1&&ar_snap.published==1&&ar_snap.last_sequence==1);
     spu_coh_unregister(&ar_a);
+}
+/* The extended filter must not turn a policy's unchanged polling into noise. */
+static void ar_other_put(int extended)
+{
+#if defined(PS3_SPU_ATOMIC_RECORD_HAS_CONFIGURE_EX)
+    CHECK(PS3_SPU_ATOMIC_RECORD_HAS_CONFIGURE_EX==1u);
+    CHECK(ps3_spu_atomic_record_configure_ex(AR_EA,ar_ids,2,2u)==-1);
+    errno=ENOSPC;
+    CHECK(!ps3_spu_atomic_record_configure_ex(AR_EA,ar_ids,2,
+        extended?PS3_SPU_ATOMIC_RECORD_INCLUDE_OTHER_PUT_WORD_CHANGES:0));
+    CHECK(errno==ENOSPC);
+#else
+    CHECK(0); /* capability missing: expected RED before the extension */
+    return;
+#endif
+    ar_init(&ar_a,7,0);ar_init(&ar_b,8,0);ar_a.image_id=77;
+    ar_write(guest_memory+AR_EA,0);
+    ar_a.resv_ea=AR_EA+128;ar_write(ar_a.ls+AR_LSA+4,0xFFFF);
+    ar_command(&ar_a,MFC_PUTLLC_CMD,AR_EA,AR_LSA); /* unrelated snapshot: exclude */
+    ar_command(&ar_a,MFC_GETLLAR_CMD,AR_EA,AR_LSA);
+    ar_command(&ar_a,MFC_PUTLLC_CMD,AR_EA,AR_LSA); /* unchanged: exclude */
+    CHECK(ar_a.atomic_stat==0);
+    ar_command(&ar_a,MFC_GETLLAR_CMD,AR_EA,AR_LSA);
+    ar_write(ar_a.ls+AR_LSA+4,0xFFFF);
+    ar_command(&ar_a,MFC_PUTLLC_CMD,AR_EA,AR_LSA);
+    CHECK(ar_a.atomic_stat==0&&ar_read(guest_memory+AR_EA)==0xFFFF);
+    ar_command(&ar_a,MFC_GETLLAR_CMD,AR_EA,AR_LSA);
+    ar_write(ar_b.ls+AR_LSA+4,55);
+    ar_command(&ar_b,MFC_PUTLLUC_CMD,AR_EA,AR_LSA); /* unselected UC excluded */
+    CHECK(ar_a.resv_valid==0); /* peer invalidation must not hide a failed attempt */
+    ar_write(ar_a.ls+AR_LSA+4,0x1234);
+    ar_command(&ar_a,MFC_PUTLLC_CMD,AR_EA,AR_LSA);
+    CHECK(ar_a.atomic_stat==1&&ar_read(guest_memory+AR_EA)==55);
+    ar_a.resident_code[0].image_id=17;
+    ar_command(&ar_a,MFC_GETLLAR_CMD,AR_EA,AR_LSA);
+    ar_command(&ar_a,MFC_PUTLLC_CMD,AR_EA,AR_LSA); /* selected unchanged retained */
+    ar_snapshot();CHECK(ar_snap.count==(extended?4u:2u));
+    if(extended) {
+        CHECK(ar_snap.records[0].cmd==MFC_PUTLLC_CMD&&ar_snap.records[0].word_value==0xFFFF);
+        CHECK(ar_snap.records[0].atomic_status==0&&ar_snap.records[0].code_image_id==0);
+        CHECK(ar_snap.records[0].context_image_id==77&&ar_snap.records[0].gpr9==9);
+        CHECK(ar_snap.records[1].word_value==0x1234&&ar_snap.records[1].atomic_status==1);
+        CHECK(ar_snap.records[1].code_image_id==0);
+    }
+    CHECK(ar_snap.records[ar_snap.count-2].cmd==MFC_GETLLAR_CMD);
+    CHECK(ar_snap.records[ar_snap.count-1].cmd==MFC_PUTLLC_CMD);
+    spu_coh_unregister(&ar_a);spu_coh_unregister(&ar_b);
 }
 static void ar_bounds(void)
 {
@@ -212,6 +261,8 @@ int main(int argc,char** argv)
     else if(!strcmp(argv[1],"basic"))ar_basic(1);
     else if(!strcmp(argv[1],"filter"))ar_filter();
     else if(!strcmp(argv[1],"bounds"))ar_bounds();
+    else if(!strcmp(argv[1],"other-put"))ar_other_put(1);
+    else if(!strcmp(argv[1],"ex-zero"))ar_other_put(0);
     else if(!strcmp(argv[1],"wrap"))ar_wrap();
     else if(!strcmp(argv[1],"concurrent"))ar_concurrent();
     else if(!strcmp(argv[1],"drop"))ar_drop();

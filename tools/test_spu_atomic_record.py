@@ -10,7 +10,7 @@ def main():
     if os.name=='nt':
         print('SKIP: POSIX pthread fixture');return 0
     parser=argparse.ArgumentParser();parser.add_argument('--ubsan',action='store_true')
-    parser.add_argument('--mode',choices=['off','basic','filter','bounds','wrap','concurrent','drop','stale'])
+    parser.add_argument('--mode',choices=['off','basic','filter','bounds','wrap','concurrent','drop','stale','other-put','ex-zero'])
     args=parser.parse_args();root=Path(__file__).resolve().parents[1];spu=root/'runtime/spu'
     units=['spu_drain','spu_lockstep','spu_coherency','spu_workload','spurs_policy','spurs_job',
            'spu_tsp_weak','spu_vm_pagemap','spurs_policy_blob_weak','spu_interp']
@@ -27,7 +27,7 @@ def main():
         build=subprocess.run(cmd,capture_output=True,text=True,timeout=180)
         assert build.returncode==0,build.stdout+build.stderr
         signatures=[]
-        for mode in ([args.mode] if args.mode else ['off','basic','filter','bounds','wrap','concurrent','drop','stale']):
+        for mode in ([args.mode] if args.mode else ['off','basic','filter','bounds','wrap','concurrent','drop','stale','other-put','ex-zero']):
             run=subprocess.run([str(exe),mode],env=env,capture_output=True,text=True,timeout=30)
             print(run.stdout, end='',flush=True)
             assert run.returncode==0,run.stdout+run.stderr

@@ -100,14 +100,18 @@ typedef struct {
     ps3_spu_atomic_record_entry entry;
 } spu_ar_slot;
 static _Atomic uint32_t s_spu_ar_state; /*0 off,1 configuring,2 published */
-static uint32_t s_spu_ar_word, s_spu_ar_ids[PS3_SPU_ATOMIC_RECORD_MAX_IMAGES], s_spu_ar_count;
+static uint32_t s_spu_ar_word, s_spu_ar_ids[PS3_SPU_ATOMIC_RECORD_MAX_IMAGES], s_spu_ar_count, s_spu_ar_flags;
 static spu_ar_slot s_spu_ar_slots[PS3_SPU_ATOMIC_RECORD_CAPACITY];
 static _Atomic uint64_t s_spu_ar_next, s_spu_ar_published, s_spu_ar_dropped, s_spu_ar_overwritten;
 
 int ps3_spu_atomic_record_configure(uint32_t word_ea,const uint32_t* ids,uint32_t count)
+{ return ps3_spu_atomic_record_configure_ex(word_ea,ids,count,0); }
+
+int ps3_spu_atomic_record_configure_ex(uint32_t word_ea,const uint32_t* ids,uint32_t count,uint32_t flags)
 {
     const int saved_errno=errno;
-    if ((word_ea&3u)||!ids||!count||count>PS3_SPU_ATOMIC_RECORD_MAX_IMAGES ||
+    if ((flags&~PS3_SPU_ATOMIC_RECORD_INCLUDE_OTHER_PUT_WORD_CHANGES)||
+            (word_ea&3u)||!ids||!count||count>PS3_SPU_ATOMIC_RECORD_MAX_IMAGES ||
             !atomic_is_lock_free(&s_spu_ar_state)||!atomic_is_lock_free(&s_spu_ar_next))
         return -1;
     for(uint32_t i=0;i<count;i++) {
@@ -117,7 +121,7 @@ int ps3_spu_atomic_record_configure(uint32_t word_ea,const uint32_t* ids,uint32_
     uint32_t expected=0;
     if(!atomic_compare_exchange_strong_explicit(&s_spu_ar_state,&expected,1,
             memory_order_acq_rel,memory_order_relaxed))return -2;
-    s_spu_ar_word=word_ea;s_spu_ar_count=count;
+    s_spu_ar_word=word_ea;s_spu_ar_count=count;s_spu_ar_flags=flags;
     for(uint32_t i=0;i<count;i++)s_spu_ar_ids[i]=ids[i];
     /* Prime the existing common diagnostic clock outside guest execution. */
     (void)spu_host_ns();
@@ -198,7 +202,14 @@ static int spu_ar_begin(const spu_context* ctx,uint32_t cmd,ps3_spu_atomic_recor
     int selected=0;
     for(uint32_t i=0;i<s_spu_ar_count;i++)if(code==s_spu_ar_ids[i])selected=1;
     const uint32_t lsa=ctx->mfc_lsa&SPU_LS_MASK;
-    if(!selected||!ctx->ls||lsa>SPU_LS_SIZE-128u)return 0;
+    if(!ctx->ls||lsa>SPU_LS_SIZE-128u)return 0;
+    if(!selected) {
+        if(!(s_spu_ar_flags&PS3_SPU_ATOMIC_RECORD_INCLUDE_OTHER_PUT_WORD_CHANGES)||
+                cmd!=MFC_PUTLLC_CMD||ctx->resv_ea!=line)return 0;
+        const uint32_t offset=s_spu_ar_word&127u;
+        if(spu_ar_read_be32(ctx->ls+lsa+offset)==spu_ar_read_be32(ctx->resv_line+offset))
+            return 0;
+    }
     memset(entry,0,sizeof(*entry));entry->begin_qpc_ns=spu_host_ns();
     entry->context=(uint64_t)(uintptr_t)ctx;entry->cmd=cmd;entry->line_ea=line;entry->lsa=lsa;
     entry->word_ea=s_spu_ar_word;entry->spu_id=ctx->spu_id;

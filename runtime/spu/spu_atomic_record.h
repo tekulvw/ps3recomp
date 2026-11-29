@@ -3,6 +3,8 @@
 #define PS3_SPU_ATOMIC_RECORD_H
 #include <stdint.h>
 #define PS3_SPU_ATOMIC_RECORD_VERSION 1u
+#define PS3_SPU_ATOMIC_RECORD_HAS_CONFIGURE_EX 1u
+#define PS3_SPU_ATOMIC_RECORD_INCLUDE_OTHER_PUT_WORD_CHANGES 1u
 #define PS3_SPU_ATOMIC_RECORD_CAPACITY 256u
 #define PS3_SPU_ATOMIC_RECORD_MAX_IMAGES 4u
 #ifdef __cplusplus
@@ -35,6 +37,19 @@ typedef struct ps3_spu_atomic_record_snapshot_data {
  * This API does not discover guest-thread lifecycle or enable itself. */
 int ps3_spu_atomic_record_configure(uint32_t word_ea,
                                   const uint32_t* code_image_ids, uint32_t count);
+
+/* Same immutable configuration/lifecycle as configure; flags=0 is identical.
+ * Only INCLUDE_OTHER_PUT_WORD_CHANGES is supported; unknown bits reject.
+ * Also captures unselected PUTLLC attempts when the proposed watched BE32 word
+ * differs from ctx->resv_line's saved GETLLAR word for the same aligned EA line.
+ * resv_valid is not required: failed attempts after invalidation remain useful.
+ * This is a reservation-snapshot comparison, NOT live memory before the PUT or
+ * proof of all writers. Unselected GET/UC operations remain excluded. Actual
+ * resident code ID is retained, or zero if no resident range matches ctx PC.
+ * Record/snapshot struct ABIs, completion publication and loss rules unchanged. */
+int ps3_spu_atomic_record_configure_ex(uint32_t word_ea,
+                                     const uint32_t* code_image_ids, uint32_t count,
+                                     uint32_t flags);
 
 /* Never waits: at most 256 slot trylocks, copied in publication-ticket order.
  * Only completed operations are published; in-flight operations are not counted.
