@@ -151,6 +151,8 @@ s32 cellSysCacheClear(void);
 s32 cellDiscGameGetBootDiscInfo(void* getParam);
 s32 cellDiscGameRegisterDiscChangeCallback(void (*callback)(void*), void* arg);
 s32 cellDiscGameUnregisterDiscChangeCallback(void);
+/* cellGame's disc eject/insert callbacks: accepted; the disc never changes. */
+s32 cellGameRegisterDiscChangeCallback(void (*funcEject)(void), void (*funcInsert)(void));
 
 /* ---------------------------------------------------------------------------
  * Misc utilities

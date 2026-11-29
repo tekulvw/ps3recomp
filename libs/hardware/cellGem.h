@@ -107,6 +107,15 @@ s32 cellGemReset(u32 gemNum);
 s32 cellGemEnableMagnetometer(u32 gemNum, s32 enable);
 s32 cellGemEnableCameraPitchAngleCorrection(s32 enable);
 
+/* No Move is ever connected: the per-controller queries below answer
+ * CELL_GEM_ERROR_NOT_CONNECTED and the settings are accepted (cellGem.c). */
+s32 cellGemGetTrackerHue(u32 gemNum, u32* hue);
+s32 cellGemGetInertialState(u32 gemNum, u32 state_flag, u64 timestamp, void* inertial_state);
+s32 cellGemInvalidateCalibration(s32 gemNum);
+s32 cellGemSetRumble(u32 gemNum, u8 rumble);
+s32 cellGemFilterState(u32 gemNum, u32 enable);
+s32 cellGemPrepareCamera(s32 max_exposure, float image_quality);
+
 #ifdef __cplusplus
 }
 #endif

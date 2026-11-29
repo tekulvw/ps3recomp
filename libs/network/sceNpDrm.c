@@ -145,3 +145,8 @@ s32 sceNpDrmVerifyUpgradeLicense2(const char* content_id)
 {
     return verify_upgrade_license(content_id);
 }
+s32 sceNpDrmExecuteGamePurchase(void)
+{
+    printf("[sceNpDrm] ExecuteGamePurchase: no store in this runtime -> INTERNAL\n");
+    return SCE_NP_DRM_ERROR_INTERNAL;
+}

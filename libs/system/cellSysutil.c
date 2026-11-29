@@ -662,6 +662,16 @@ s32 cellDiscGameRegisterDiscChangeCallback(void (*callback)(void*), void* arg)
     return CELL_OK;
 }
 
+/* A title registers these to pause on disc eject and resume on insert. The
+ * disc tree here never changes, so neither callback is ever due: accepted,
+ * not stored. */
+s32 cellGameRegisterDiscChangeCallback(void (*funcEject)(void), void (*funcInsert)(void))
+{
+    (void)funcEject; (void)funcInsert;
+    printf("[cellSysutil] GameRegisterDiscChangeCallback() (the disc never changes)\n");
+    return CELL_OK;
+}
+
 s32 cellDiscGameUnregisterDiscChangeCallback(void)
 {
     printf("[cellSysutil] DiscGameUnregisterDiscChangeCallback()\n");

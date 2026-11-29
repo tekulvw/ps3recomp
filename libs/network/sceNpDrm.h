@@ -14,6 +14,9 @@ extern "C" {
  * implemented. Missing licenses return LICENSE_NOT_FOUND. */
 s32 sceNpDrmVerifyUpgradeLicense(const char* content_id);
 s32 sceNpDrmVerifyUpgradeLicense2(const char* content_id);
+/* The firmware leaves the title for the store's purchase flow. There is no
+ * store here: INTERNAL, and the title keeps running. */
+s32 sceNpDrmExecuteGamePurchase(void);
 #ifdef __cplusplus
 }
 #endif

@@ -138,3 +138,10 @@ s32 sceNpCommerce2DoCheckoutFinishAsync(SceNpCommerce2Context ctx)
     (void)ctx;
     return SCE_NP_COMMERCE2_ERROR_SERVER_ERROR;
 }
+
+s32 sceNpCommerce2ExecuteStoreBrowse(s32 targetType, const char* targetId, s32 userdata)
+{
+    (void)targetId; (void)userdata;
+    printf("[sceNpCommerce2] ExecuteStoreBrowse(type=%d): no store in this runtime -> SERVER_ERROR\n", (int)targetType);
+    return SCE_NP_COMMERCE2_ERROR_SERVER_ERROR;
+}
