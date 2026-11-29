@@ -226,6 +226,18 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_commerce2 libs/network/tests/test_np_commerce2.c
           /tmp/test_np_commerce2
 
+      # No Move, no store, no purchased content: the cellGem, store and
+      # entitlement imports answer "not available" instead of being unresolved.
+      - name: Run the absent-device and absent-store tests
+        run: |
+          CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
+          $CC -std=gnu17 -I include -o /tmp/test_gem_no_device libs/hardware/tests/test_gem_no_device.c
+          /tmp/test_gem_no_device
+          $CC -std=gnu17 -I include -o /tmp/test_np_store_absent libs/network/tests/test_np_store_absent.c
+          /tmp/test_np_store_absent
+          $CC -std=gnu17 -I include -o /tmp/test_np_entitlement libs/network/tests/test_np_entitlement.c
+          /tmp/test_np_entitlement
+
       # cellPadSetActDirect: the small motor is on/off at full strength, and
       # a rumble lasts until the title changes it (renewed from the pad poll).
       - name: Run the pad rumble test
