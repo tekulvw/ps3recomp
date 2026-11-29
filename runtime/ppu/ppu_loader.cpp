@@ -1,4 +1,5 @@
 #include "../diagnostics/critical_write_trace.h"
+#include "../spu/spu_ppu_read.h"
 #include "../diagnostics/original_work_observer.h"
 /*
  * ps3recomp - PPU runtime loader
@@ -2037,6 +2038,15 @@ __attribute__((noinline)) void vm_write64_slow(uint64_t a, uint64_t v);
 }
 #endif
 
+/* Ordinary unmarked loads stay direct. Marked scalar observations share the
+ * MFC writer ownership; no store/watch/coherence mode is changed by a load. */
+static inline void vm_scalar_read_copy(uint32_t ea,void* dst,uint32_t size)
+{
+    if(__builtin_expect(ps3_spu_ppu_read_marked(ea,size),0))
+        (void)ps3_spu_ppu_read_copy(ea,vm_base+ea,dst,size);
+    else memcpy(dst,vm_base+ea,size);
+}
+
 uint8_t  vm_read8 (uint64_t a) { if (vm_oob((uint32_t)a,1)) return 0; vm_hotmap((uint32_t)a,1);
     if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 1, __builtin_return_address(0));
 #ifdef VM_SAMPLE_READS
@@ -2072,8 +2082,8 @@ uint8_t  vm_read8 (uint64_t a) { if (vm_oob((uint32_t)a,1)) return 0; vm_hotmap(
                   ppu_prof_resolve_host(__builtin_return_address(0)));
           n=0; } }
       else { last=(uint32_t)a; n=0; } }
-    return vm_base[(uint32_t)a]; }
-uint16_t vm_read16(uint64_t a) { if (vm_oob((uint32_t)a,2)) return 0; ppu_rwatch_hit((uint32_t)a, 2, __builtin_return_address(0)); vm_hotmap((uint32_t)a,2); uint16_t v; memcpy(&v, vm_base + (uint32_t)a, 2);
+    uint8_t v;vm_scalar_read_copy((uint32_t)a,&v,1);return v; }
+uint16_t vm_read16(uint64_t a) { if (vm_oob((uint32_t)a,2)) return 0; ppu_rwatch_hit((uint32_t)a, 2, __builtin_return_address(0)); vm_hotmap((uint32_t)a,2); uint16_t v; vm_scalar_read_copy((uint32_t)a,&v,2);
     { static PPU_THREAD_LOCAL uint32_t last=0xFFFFFFFFu; static PPU_THREAD_LOCAL uint32_t n=0;
       if ((uint32_t)a==last) { if (++n==200000) { fprintf(stderr, "[HOTREAD16] spinning on 0x%08X\n", (uint32_t)a); n=0; } } else { last=(uint32_t)a; n=0; } }
     return __builtin_bswap16(v); }
@@ -2103,7 +2113,7 @@ uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0; ppu_rwatch
     if ((uint32_t)a == (VM_HLE_INJECT_BASE + 0x2008u)) { static int _rp=-1;
         if(_rp<0){ const char* e=getenv("GCM_REFPOLL"); _rp=(e&&*e=='0')?0:1; }
         if(_rp){ extern void cellGcm_ref_on_poll(void); cellGcm_ref_on_poll(); } }
-    uint32_t v; memcpy(&v, vm_base + (uint32_t)a, 4);
+    uint32_t v; vm_scalar_read_copy((uint32_t)a,&v,4);
     g_last_rd_addr = (uint32_t)a; g_last_rd_val = __builtin_bswap32(v);
 #ifdef _WIN32
     /* PT report: the hunted truncated value is being READ BACK from a slot we saw
@@ -2191,7 +2201,7 @@ uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0; ppu_rwatch
       else { last=(uint32_t)a; n=0; } }
     return __builtin_bswap32(v); }
 uint64_t vm_read64(uint64_t a) { if (vm_oob((uint32_t)a,8)) return 0; vm_hotmap((uint32_t)a,8);
-    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 8, __builtin_return_address(0)); uint64_t v; memcpy(&v, vm_base + (uint32_t)a, 8);
+    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 8, __builtin_return_address(0)); uint64_t v; vm_scalar_read_copy((uint32_t)a,&v,8);
 #ifdef VM_SAMPLE_READS
     { static uint64_t c=0; if ((++c % 2000000ull)==0) fprintf(stderr, "[sample] read64 0x%08X\n", (uint32_t)a); }
 #endif
@@ -2459,7 +2469,7 @@ void vm_write64(uint64_t a, uint64_t v) {
 #undef vm_write32
 #undef vm_write64
 #define VM_FAST_LOAD_FN(T, name, swap, n) T name(uint64_t a) { const uint32_t ea = (uint32_t)a; \
-    if (__builtin_expect(vm_fast_read(ea, n), 1)) { T v; memcpy(&v, vm_base + ea, n); return swap(v); } \
+    if (__builtin_expect(vm_fast_read(ea, n), 1)) { T v; vm_scalar_read_copy(ea,&v,n); return swap(v); } \
     return name##_slow(a); }
 #define VM_FAST_STORE_FN(T, name, swap, n) void name(uint64_t a, T v) { const uint32_t ea = (uint32_t)a; \
     if (__builtin_expect(vm_fast_store(ea, n), 1)) { const T w = swap(v); memcpy(vm_base + ea, &w, n); return; } \

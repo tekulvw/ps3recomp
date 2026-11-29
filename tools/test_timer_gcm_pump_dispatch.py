@@ -29,6 +29,12 @@ void cellGcm_ref_on_poll(){std::abort();}
 void cellGcm_fifo_kick_notify(){std::abort();}
 int spu_raw_reg_load(uint32_t,uint32_t*){std::abort();}
 void spu_raw_reg_store(uint32_t,uint32_t,unsigned){std::abort();}
+/* This timer-only fixture has no SPU or marked memory. Keep its read-side
+ * coherence stub explicitly disarmed; a marked-copy call is unexpected. */
+static const unsigned char no_mark=0;static const int no_spu=0;
+extern const unsigned char* const g_spu_coh_bitmap=&no_mark;
+extern const int* const g_spu_coh_armed=&no_spu;
+int ps3_spu_ppu_read_copy(uint32_t,const void*,void*,uint32_t){std::abort();}
 int spu_coh_is_reserved(uint32_t){return 0;}
 void spu_coh_notify_write(uint32_t){std::abort();}
 int spu_coh_ppu_store_lock(uint32_t){std::abort();}
