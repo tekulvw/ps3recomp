@@ -21,6 +21,10 @@ int cellfs_translate_path(const char* guest, char* host, size_t cap)
 static unsigned registered;
 void ps3_hle_register(uint32_t nid,const char* name,void* handler)
 {
+    if (nid==0xF283C143u) {   /* no store: the purchase flow answers INTERNAL */
+        assert(handler==(void*)sceNpDrmExecuteGamePurchase);
+        assert(strcmp(name,"sceNpDrmExecuteGamePurchase")==0); registered++; return;
+    }
     if (nid==0xBE0E3EE2u) assert(handler==(void*)sceNpDrmVerifyUpgradeLicense2);
     else { assert(nid==0x2ECD48EDu); assert(handler==(void*)sceNpDrmVerifyUpgradeLicense); }
     assert(strstr(name,"sceNpDrmVerifyUpgradeLicense")); registered++;
@@ -35,7 +39,8 @@ static s32 query(const char* id)
 int main(int argc,char** argv)
 {
     assert(argc==3);root=argv[1]; int mode=atoi(argv[2]);
-    ppu_hle_register_all();assert(registered==2);
+    ppu_hle_register_all();assert(registered==3);
+    assert(sceNpDrmExecuteGamePurchase()==SCE_NP_DRM_ERROR_INTERNAL);
     assert(sceNpDrmVerifyUpgradeLicense2(NULL)==SCE_NP_DRM_ERROR_INVALID_PARAM);
     assert(sceNpDrmVerifyUpgradeLicense2((void*)(uintptr_t)256)==SCE_NP_DRM_ERROR_INVALID_PARAM);
 #if UINTPTR_MAX > UINT32_MAX
