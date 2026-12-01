@@ -32,6 +32,7 @@
  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
 static u32 s_gcm_context_ea = 0;
 static u32 s_fifo_getoff = 0;
+static void gcm_sema_wait_clear(void);
 static void* s_checked_completion_user;
 static int (*s_checked_completion_ready)(void*);
 static int (*s_checked_completion_flush)(void*);
@@ -1171,6 +1172,7 @@ static s32 cellGcmInit_consumer_body(u32 cmdSize, u32 ioSize, u32 ioAddress)
         return CELL_GCM_ERROR_FAILURE;
     }
 
+    gcm_sema_wait_clear();
     memset(s_display_buffers, 0, sizeof(s_display_buffers));
     memset(s_display_buffer_set, 0, sizeof(s_display_buffer_set));
     memset(&s_config, 0, sizeof(s_config));
@@ -2230,6 +2232,19 @@ unsigned long long ps3_ms_now(void)
 }
 
 static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
+/* A timeout belongs to one pending FIFO argument, not to its label/value:
+ * titles reuse both on every frame. Keep retries on the original deadline,
+ * and retire it when the command is consumed or the FIFO/context is reset. */
+static struct {
+    int active;
+    u32 packet_io, argument_ea, offset, value;
+    unsigned long long started_ms;
+} s_sema_wait;
+static uint64_t s_ft_sema_t0;  /* PS3_FTRACE: start of the current acquire wait */
+static void gcm_sema_wait_clear(void) {
+    s_sema_wait.active = 0;
+    s_ft_sema_t0 = 0;
+}
 static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
 static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
 /* Backlog past which the drain stops honouring one-flip-per-tick and
@@ -3543,8 +3558,6 @@ void cellGcm_ref_on_poll(void)
         SetEvent(ev);       /* dry: ask the present thread to walk */
 }
 
-static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
-
 /* RSX_WALKER_PROF=<file>: an in-process sampling profile of the FIFO walker
  * thread, for hosts where an external sampler cannot attach. Once
  * RSX_WALKER_PROF_TRIGGER=<file> exists (immediately when unset), a sampler
@@ -3891,6 +3904,8 @@ static void gcm_rsx_process_fifo_pass(void)
     }
 
     u32 start_off = s_fifo_getoff;
+    if (s_sema_wait.active && s_sema_wait.packet_io != s_fifo_getoff)
+        gcm_sema_wait_clear();
     /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
     static int s_drain_every = -1;
     if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
@@ -4278,6 +4293,9 @@ static void gcm_rsx_process_fifo_pass(void)
                         ps3_ft_span(PS3_FT_SEMA, 0, s_sema_offset, v, s_ft_sema_t0, ps3_ft_now());
                         s_ft_sema_t0 = 0;
                     }
+                    if (m == 0x68u && vm_read32(la) == v && s_sema_wait.active &&
+                        s_sema_wait.packet_io == s_fifo_getoff && s_sema_wait.argument_ea == dea)
+                        gcm_sema_wait_clear();
                     if (m == 0x64u)      s_sema_offset = v;
                     else if(m==0x6cu && gcm_reports_can_defer()){
                         if(!gcm_defer_label_get(la,v,m,dea,gcm_get_eq_put()?0:s_fifo_getoff+4+count*4)){sem_blocked=1;break;}
@@ -4315,22 +4333,29 @@ static void gcm_rsx_process_fifo_pass(void)
                  * <ms> on the same acquire it is consumed and said so. inFAMOUS 2
                  * acquires a label its SPU lighting writes each frame: waiting
                  * here is what orders the RSX's sampling after that write. */
-                static u32 b_off, b_val; static unsigned long long b_t0;
                 extern unsigned long long ps3_ms_now(void);
                 const unsigned long long now = ps3_ms_now();
-                if (!b_t0 || b_off != s_sema_offset || b_val != v) { b_off = s_sema_offset; b_val = v; b_t0 = now; }
-                if (!blk_ms || now - b_t0 < blk_ms) {
+                if (!s_sema_wait.active || s_sema_wait.packet_io != s_fifo_getoff ||
+                    s_sema_wait.argument_ea != dea || s_sema_wait.offset != s_sema_offset || s_sema_wait.value != v) {
+                    gcm_sema_wait_clear();
+                    s_sema_wait.active = 1;
+                    s_sema_wait.packet_io = s_fifo_getoff; s_sema_wait.argument_ea = dea;
+                    s_sema_wait.offset = s_sema_offset; s_sema_wait.value = v;
+                    s_sema_wait.started_ms = now;
+                }
+                if (!blk_ms || now - s_sema_wait.started_ms < blk_ms) {
                     if (PS3_FT_ON() && !s_ft_sema_t0) s_ft_sema_t0 = ps3_ft_now();
                     sem_blocked = 1; break;
                 }
                 { static int tn; if (PS3_LOG_FIRST(tn, 12))
                     fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X gave up after %u ms (label 0x%08X)\n",
                             s_sema_offset, v, blk_ms, vm_read32(la)); }
-                b_t0 = 0;
+                gcm_sema_wait_clear();
             }
         }
                 }
                 if (sem_blocked) { s_sema_blocked_pass = 1; break; }
+                gcm_sema_wait_clear();
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
@@ -6104,6 +6129,7 @@ static void cellGcmTerminate_consumer_body(void)
     printf("[cellGcmSys] Terminate\n");
 
     s_gcm_initialized = 0;
+    gcm_sema_wait_clear();
     s_flip_mode   = CELL_GCM_DISPLAY_VSYNC;
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
     s_debug_level = CELL_GCM_DEBUG_LEVEL0;
@@ -6525,6 +6551,7 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get)
 }
 static void cellGcm_syscall_set_fifo_consumer_body(u32 put, u32 get)
 {
+    gcm_sema_wait_clear();
     vm_write32(GCM_CONTROL_GUEST_ADDR + 0, put);
     vm_write32(GCM_CONTROL_GUEST_ADDR + 4, get);
     s_fifo_getoff  = get;

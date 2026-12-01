@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and run the release-after-fetch regression on the real GCM FIFO walker."""
+"""Run release-after-fetch and semaphore acquire regressions on the real FIFO walker."""
 import os
 from pathlib import Path
 import subprocess
@@ -12,14 +12,17 @@ if os.name == "nt":
 
 ROOT = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="gcm-release-fetch-") as tmp:
-    out = Path(tmp) / "test"
-    cmd = [os.environ.get("CC", "cc"), "-std=gnu17", "-O1", "-UNDEBUG",
-           "-ffunction-sections", "-fdata-sections", "-I", str(ROOT / "include"),
-           str(ROOT / "libs/video/tests/test_gcm_release_after_fetch.c"),
-           "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
-           str(ROOT / "libs/video/tests/gcm_deferred_fixture_stubs.c"), str(ROOT / "libs/video/rsx_fifo_busy.c"),
-           "-pthread", "-lm", "-o", str(out)]
-    subprocess.run(cmd, check=True, timeout=300)
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("PS3RECOMP_", "GCM_", "MAG_"))}
-    subprocess.run([str(out)], check=True, timeout=60, env=env)
+    for fixture, cases in (("test_gcm_release_after_fetch", [()]),
+                           ("test_gcm_sema_acquire_lifetime", [(), ("disabled",), ("unbounded",)])):
+        out = Path(tmp) / fixture
+        cmd = [os.environ.get("CC", "cc"), "-std=gnu17", "-O1", "-UNDEBUG",
+               "-ffunction-sections", "-fdata-sections", "-I", str(ROOT / "include"),
+               str(ROOT / f"libs/video/tests/{fixture}.c"),
+               "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
+               str(ROOT / "libs/video/tests/gcm_deferred_fixture_stubs.c"), str(ROOT / "libs/video/rsx_fifo_busy.c"),
+               "-pthread", "-lm", "-o", str(out)]
+        subprocess.run(cmd, check=True, timeout=300)
+        for args in cases:
+            subprocess.run([str(out), *args], check=True, timeout=60, env=env)

@@ -232,4 +232,5 @@ int main(void) {
     s_deferred_reports=0;s_early_release=s_early_fifo_sync=0;
     munmap(vm_base,0x100000000ULL);
     puts("PASS release after fetch: segment-tail JUMP, CALL and RET recycled on their release, cleared segment, thousands of releases before a branch, stream order, acquire, fetch window, switch off");
+    return 0;
 }
