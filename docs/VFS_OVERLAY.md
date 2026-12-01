@@ -1,20 +1,29 @@
-# File overlay over the VFS root (`PS3_VFS_OVERLAY`)
+# File overlays for disc and HDD mounts
 
 A port sometimes needs the game to see a few of its files changed, for example one settings
 archive rewritten for a different server, while every other file stays the original. Without
 runtime help the only way is a second view of the whole game tree (copies, or links that archive
-tools still count at full size). `PS3_VFS_OVERLAY` lets a port keep just the changed files.
+tools still count at full size). The runtime can use separate directories holding just the changed
+files for the disc mount (`PS3_VFS_OVERLAY`) and HDD mount (`PS3_HDD0_OVERLAY`). Both are optional.
 
 ## Behaviour
 
-- **Off by default.** With `PS3_VFS_OVERLAY` unset or empty, path translation is unchanged.
-- **Where it applies.** It applies to host paths the runtime's path translators (`sys_fs`, `cellFs`
-  and the PPU `cellFs` HLE) resolve under `PS3_VFS_ROOT`, the directory that holds `PS3_GAME`. It
-  needs `PS3_VFS_ROOT`; without it, the runtime says so once on stderr and uses no overlay. Paths
-  the translators send elsewhere (`PS3_HDD0_ROOT`, `PS3_HDD1_ROOT`, `PS3_DEV_FLASH`,
-  `PS3_USRDIR_BASE`) never use the overlay.
-- **Layout.** The overlay directory has the root's layout: `<overlay>/PS3_GAME/USRDIR/a/b.bin`
-  replaces `<root>/PS3_GAME/USRDIR/a/b.bin`.
+- **Off by default.** An unset or empty overlay variable leaves that mount's files unchanged.
+- **Where each applies.** `PS3_VFS_OVERLAY` applies to translated host paths under `PS3_VFS_ROOT`,
+  the directory that holds `PS3_GAME`. `PS3_HDD0_OVERLAY` applies to translated host paths under
+  `PS3_HDD0_ROOT`, the directory that holds `game/<title>/`. Each overlay requires its matching
+  root to be explicitly set to an existing directory. A missing, empty or invalid root is reported
+  once on stderr and uses the original path. All three file layers (`sys_fs`, library `cellFs`
+  and the PPU `cellFs` HLE) support HDD replacements. The library's default HDD mapping adopts
+  `PS3_HDD0_ROOT`; an explicit `cellfs_add_path_mapping` still takes precedence.
+- **Layout.** Each overlay directory mirrors its own root. For the disc mount,
+  `<overlay>/PS3_GAME/USRDIR/a/b.bin` replaces `<root>/PS3_GAME/USRDIR/a/b.bin`. For the HDD mount,
+  `<hdd-overlay>/game/<title>/USRDIR/a/b.bin` replaces
+  `<hdd-root>/game/<title>/USRDIR/a/b.bin`. Paths outside the matching root, including sibling
+  directories that merely share its prefix, are unchanged.
+- **Both together.** The two overlays can be enabled together. HDD replacement is selected before
+  the disc overlay and is final: even if the HDD replacement directory lies inside `PS3_VFS_ROOT`,
+  the selected replacement is not mapped again through `PS3_VFS_OVERLAY`.
 - **Only ordinary files.** A path is redirected when the overlay has an ordinary file (or a link to
   one) at the same relative path. Directories in the overlay are never used, so opening, listing
   or checking a directory always uses the root's own directory, and a listing shows the root's
@@ -29,16 +38,33 @@ tools still count at full size). `PS3_VFS_OVERLAY` lets a port keep just the cha
   component is never redirected, so a path cannot leave the overlay directory.
 - **Looked up on use.** The overlay's file is looked up each time a path is translated; nothing is
   cached, so a port may create the overlay before boot and needs no restart rule beyond that.
-- **Visible.** The first use prints the overlay and root on stderr, and the first redirects name
-  the files they redirect. A missing overlay directory or a redirected path too long for the
-  caller's buffer is reported and that path keeps the root's file.
+- **Visible.** Each mount independently announces its overlay and root on stderr, and its first
+  redirects name the files they redirect. A missing or invalid overlay directory, or a redirected
+  path too long for the caller's buffer, is reported and that path keeps the root's file. Existing
+  disc diagnostics retain the `[vfs] overlay` prefix; HDD diagnostics use `[vfs] hdd0 overlay`.
+
+For example, keep a separate HDD file replacement without modifying the installed tree:
+
+```sh
+export PS3_HDD0_ROOT=/path/to/dev_hdd0
+export PS3_HDD0_OVERLAY=/path/to/hdd-file-replacements
+# A replacement at hdd-file-replacements/game/TITLE/USRDIR/settings.bin
+# supplies the corresponding /dev_hdd0/game/TITLE/USRDIR/settings.bin.
+```
 
 ## Where it lives
 
-`runtime/syscalls/sys_fs.c`: the three translators already end in the shared
-`ps3_vfs_ps3game_fallback`, which applies the disc-layout fallback and then the overlay. The PPU
+`runtime/syscalls/sys_fs.c` shares the normalization and ordinary-file logic between both mounts.
+The shared `ps3_vfs_ps3game_fallback` selects an HDD replacement first, then applies the existing
+disc-layout fallback and disc overlay when no HDD replacement was selected. PPU and raw-syscall
+HDD early-return paths call `ps3_vfs_hdd0_overlay_apply` directly, preserving their existing HDD
+layout behavior when the overlay is off or no replacement matches. The PPU
 `cellFsGetDirectoryEntries` passes each entry's path through the same function before reading its
 size, so a listing agrees with `stat`.
+
+Ports that require this HDD support can include `include/ps3emu/vfs_overlay.h` and require
+`PS3RECOMP_HDD0_OVERLAY_VERSION >= 1` during configuration or compilation. An older SDK without
+that capability should be rejected explicitly instead of silently ignoring its overlay setting.
 
 ## Tests
 
@@ -48,3 +74,7 @@ without the switch; the overridden file through all three translators, PPU `cell
 `cellFsStat`, `cellFsFstat` and a directory listing's entry size; every other file, directories
 and new files from the root; writes reaching the overlay's copy and never the root's file; `..`,
 sibling-prefix and directory-in-overlay cases; and the warnings for a missing root or overlay.
+The HDD cases also exercise real open/read/stat/fstat/write operations through all three file
+layers, absent/empty/missing/invalid mount and overlay configuration, directory listings without
+an overlay union, trailing separators and a concurrently enabled disc overlay with a bait file
+that would expose accidental remapping of the selected HDD replacement.

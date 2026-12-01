@@ -3,6 +3,7 @@
  */
 
 #include "sys_fs.h"
+#include "../../include/ps3emu/vfs_overlay.h"
 #include "../../libs/filesystem/edat.h"
 #include "../../include/ps3emu/fs_host_observer.h"
 #include "../memory/vm.h"
@@ -152,10 +153,8 @@ static void vfs_ps3game_layout_fallback(char* path, size_t cap)
     snprintf(path, cap, "%s", alt);
 }
 
-/* Optional file overlay over the VFS root (PS3_VFS_OVERLAY; docs/VFS_OVERLAY.md).
- * Off unless PS3_VFS_OVERLAY names a directory. A translated path under
- * PS3_VFS_ROOT becomes <overlay>/<same relative path> when the overlay holds an
- * ordinary file there; directories and every other path keep the root's own. */
+/* Optional file overlays for the disc and HDD roots (docs/VFS_OVERLAY.md).
+ * Both mounts share normalization, ordinary-file checks and buffer bounds. */
 #ifdef _WIN32
 #define VFS_OVERLAY_SEP(c) ((c) == '/' || (c) == '\\')
 #else
@@ -188,33 +187,43 @@ static int vfs_overlay_normalize(const char* src, char* dst, size_t cap)
     return (int)n;
 }
 
-static void vfs_overlay_apply(char* path, size_t cap)
+typedef struct vfs_overlay_diagnostics {
+    int announced, logged;
+} vfs_overlay_diagnostics;
+
+static int vfs_overlay_apply(char* path, size_t cap, const char* root_env,
+                             const char* overlay_env, const char* label,
+                             vfs_overlay_diagnostics* diagnostics)
 {
-    const char* overlay = getenv("PS3_VFS_OVERLAY");
-    if (!overlay || !*overlay || !path || !*path) return;
-    static int s_announced = 0;
-    const char* root = getenv("PS3_VFS_ROOT");
+    const char* overlay = getenv(overlay_env);
+    if (!overlay || !*overlay || !path || !*path) return 0;
+    const char* root = getenv(root_env);
     if (!root || !*root) {
-        if (!__atomic_exchange_n(&s_announced, 1, __ATOMIC_RELAXED))
-            fprintf(stderr, "[vfs] PS3_VFS_OVERLAY is set without PS3_VFS_ROOT; no overlay is used\n");
-        return;
+        if (!__atomic_exchange_n(&diagnostics->announced, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "[vfs] %s is set without %s; no overlay is used\n", overlay_env, root_env);
+        return 0;
     }
-    if (!__atomic_exchange_n(&s_announced, 1, __ATOMIC_RELAXED)) {
-        struct stat dir;
-        if (stat(overlay, &dir) != 0 || !S_ISDIR(dir.st_mode))
-            fprintf(stderr, "[vfs] PS3_VFS_OVERLAY %s is not a directory; the root's files are used\n", overlay);
+    struct stat root_dir, overlay_dir;
+    const int root_valid = stat(root, &root_dir) == 0 && S_ISDIR(root_dir.st_mode);
+    const int overlay_valid = stat(overlay, &overlay_dir) == 0 && S_ISDIR(overlay_dir.st_mode);
+    if (!__atomic_exchange_n(&diagnostics->announced, 1, __ATOMIC_RELAXED)) {
+        if (!root_valid)
+            fprintf(stderr, "[vfs] %s %s is not a directory; the root's files are used\n", root_env, root);
+        else if (!overlay_valid)
+            fprintf(stderr, "[vfs] %s %s is not a directory; the root's files are used\n", overlay_env, overlay);
         else
-            fprintf(stderr, "[vfs] overlay: files in %s replace the same paths under %s\n", overlay, root);
+            fprintf(stderr, "[vfs] %s: files in %s replace the same paths under %s\n", label, overlay, root);
     }
+    if (!root_valid || !overlay_valid) return 0;
 
     char norm_root[1024], norm_path[2048];
     const int root_len = vfs_overlay_normalize(root, norm_root, sizeof norm_root);
-    if (root_len <= 0 || vfs_overlay_normalize(path, norm_path, sizeof norm_path) < 0) return;
+    if (root_len <= 0 || vfs_overlay_normalize(path, norm_path, sizeof norm_path) < 0) return 0;
     for (int i = 0; i < root_len; i++)
-        if (!vfs_overlay_same_char(norm_path[i], norm_root[i])) return;
+        if (!vfs_overlay_same_char(norm_path[i], norm_root[i])) return 0;
     const char* rest = norm_path + root_len;
     if (norm_root[root_len - 1] != '/') {
-        if (*rest != '/') return;          /* "<root>2/..." is not under <root> */
+        if (*rest != '/') return 0;          /* "<root>2/..." is not under <root> */
         rest++;
     }
 
@@ -224,9 +233,9 @@ static void vfs_overlay_apply(char* path, size_t cap)
     while (*rest) {
         const char* end = strchr(rest, '/');
         const size_t n = end ? (size_t)(end - rest) : strlen(rest);
-        if (n == 2 && rest[0] == '.' && rest[1] == '.') return;
+        if (n == 2 && rest[0] == '.' && rest[1] == '.') return 0;
         if (n && !(n == 1 && rest[0] == '.')) {
-            if (rel_len + n + 2 > sizeof rel) return;
+            if (rel_len + n + 2 > sizeof rel) return 0;
             if (rel_len) rel[rel_len++] = '/';
             memcpy(rel + rel_len, rest, n);
             rel_len += n;
@@ -234,7 +243,7 @@ static void vfs_overlay_apply(char* path, size_t cap)
         rest += n;
         if (*rest == '/') rest++;
     }
-    if (!rel_len) return;
+    if (!rel_len) return 0;
     rel[rel_len] = 0;
 
     /* Built from the overlay as given (a UNC prefix keeps its two separators),
@@ -247,30 +256,42 @@ static void vfs_overlay_apply(char* path, size_t cap)
     char candidate[2048];
     size_t base = strlen(overlay);
     while (base > 1 && VFS_OVERLAY_SEP(overlay[base - 1])) base--;
-    if (base + 1 + rel_len + 1 > sizeof candidate) return;
+    if (base + 1 + rel_len + 1 > sizeof candidate) return 0;
     memcpy(candidate, overlay, base);
     candidate[base] = sep;
     for (size_t i = 0; i <= rel_len; i++)
         candidate[base + 1 + i] = rel[i] == '/' ? sep : rel[i];
 
     struct stat st;
-    if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    if (stat(candidate, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
     if (strlen(candidate) + 1 > cap) {
         fprintf(stderr, "[vfs] overlay path for %s is too long; the root's file is used\n", rel);
-        return;
+        return 0;
     }
-    static int s_logged = 0;
-    if (__atomic_fetch_add(&s_logged, 1, __ATOMIC_RELAXED) < 16)
-        fprintf(stderr, "[vfs] overlay file: %s\n", rel);
+    if (__atomic_fetch_add(&diagnostics->logged, 1, __ATOMIC_RELAXED) < 16)
+        fprintf(stderr, "[vfs] %s file: %s\n", label, rel);
     snprintf(path, cap, "%s", candidate);
+    return 1;
 }
 
-/* The shared tail of all three path translators: the disc-layout fallback, then
- * the optional file overlay. */
+/* HDD early-return translators use only this mount's overlay, preserving their
+ * existing HDD layout semantics when the option is off or no file matches. */
+int ps3_vfs_hdd0_overlay_apply(char* path, size_t cap)
+{
+    static vfs_overlay_diagnostics diagnostics;
+    return vfs_overlay_apply(path, cap, "PS3_HDD0_ROOT", "PS3_HDD0_OVERLAY",
+                             "hdd0 overlay", &diagnostics);
+}
+
+/* The shared tail of all three path translators. A selected HDD replacement
+ * is final, including when its host path happens to lie under the disc root. */
 void ps3_vfs_ps3game_fallback(char* path, size_t cap)
 {
+    if (ps3_vfs_hdd0_overlay_apply(path, cap)) return;
     vfs_ps3game_layout_fallback(path, cap);
-    vfs_overlay_apply(path, cap);
+    static vfs_overlay_diagnostics diagnostics;
+    vfs_overlay_apply(path, cap, "PS3_VFS_ROOT", "PS3_VFS_OVERLAY",
+                      "overlay", &diagnostics);
 }
 
 void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
@@ -288,9 +309,10 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
     {
         static const char* hdd0_root = NULL; static int hdd0_init = 0;
         if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
-        if (hdd0_root && strncmp(ps3_path, "/dev_hdd0/", 10) == 0) {
+        if (hdd0_root && *hdd0_root && strncmp(ps3_path, "/dev_hdd0/", 10) == 0) {
             snprintf(host_path, (size_t)host_path_size, "%s/%s", hdd0_root, ps3_path + 10);
             fs_normalize_sep(host_path);
+            ps3_vfs_hdd0_overlay_apply(host_path, (size_t)host_path_size);
             return;
         }
     }
