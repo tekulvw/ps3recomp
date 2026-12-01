@@ -18,6 +18,7 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 #include "ps3emu/log_first.h"
 #include "ps3emu/fs_host_observer.h"
+#include "ps3emu/vfs_overlay.h"
 
 /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros that expand
  * to st_atim.tv_sec etc.  They collide with the identically named members of the
@@ -73,7 +74,9 @@ static void init_default_mappings(void)
         return;
     s_initialized = 1;
 
-    cellfs_add_path_mapping("/dev_hdd0/",  "gamedata/dev_hdd0/");
+    const char* hdd0_root = getenv("PS3_HDD0_ROOT");
+    cellfs_add_path_mapping("/dev_hdd0/",
+                           hdd0_root && *hdd0_root ? hdd0_root : "gamedata/dev_hdd0/");
     const char* disc_root = getenv("PS3_VFS_ROOT");
     cellfs_add_path_mapping("/dev_bdvd/",
                            disc_root && *disc_root ? disc_root : "gamedata/dev_bdvd/");
@@ -206,7 +209,6 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
 #endif
     }
 
-    extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
     ps3_vfs_ps3game_fallback(translated, sizeof(translated));
     const size_t final_size = strlen(translated) + 1;
     if (final_size > buf_size) {

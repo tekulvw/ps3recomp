@@ -21,6 +21,7 @@
 #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
 #include "ps3emu/fs_host_observer.h" /* the guest file-open observer */
+#include "ps3emu/vfs_overlay.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -126,10 +127,6 @@ static void guest_strcpy(char* dst, uint32_t gaddr, size_t cap)
     dst[i] = 0;
 }
 
-/* Defined in runtime/syscalls/sys_fs.c -- shared by all three path
- * translators. (extern "C" is ill-formed at block scope.) */
-extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
-
 /* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
  * prefixes are stripped; the rest is appended to the root. */
 static void host_path(char* out, size_t cap, const char* guest)
@@ -142,9 +139,10 @@ static void host_path(char* out, size_t cap, const char* guest)
      * dir that /dev_hdd0 maps into (the one containing game/<title>/). */
     static const char* hdd0_root = nullptr; static int hdd0_init = 0;
     if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
-    if (hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
+    if (hdd0_root && *hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
         snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
         for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+        ps3_vfs_hdd0_overlay_apply(out, cap);
         return;
     }
 
