@@ -28,10 +28,13 @@ files for the disc mount (`PS3_VFS_OVERLAY`) and HDD mount (`PS3_HDD0_OVERLAY`).
   one) at the same relative path. Directories in the overlay are never used, so opening, listing
   or checking a directory always uses the root's own directory, and a listing shows the root's
   entries.
-- **Whole-file replacement.** A redirected path is the overlay's file for every operation: open,
-  read, write, stat, fstat, the per-entry size in a directory listing, rename and delete. The
-  root's file is never read or changed through that path. Files that are not in the overlay,
-  including new files the game creates, behave as without an overlay.
+- **Whole-file replacement.** A redirected path supplies the overlay's file for open, read,
+  stat, fstat and the per-entry size in a directory listing. The disc guest mount
+  `/dev_bdvd` remains read-only, even if the underlying host directory or private overlay is
+  writable: write/create/truncate opens, path truncation, rename (either endpoint), deletion
+  and directory creation/removal return `CELL_EROFS` before host I/O. HDD files remain writable;
+  HDD replacements receive writes instead of the root's files. Files that are not in an HDD
+  overlay, including new files the game creates, behave as without that overlay.
 - **Matching.** Separators may be `/` or `\`, repeated separators and `.` components are ignored,
   and on Windows the root prefix is compared without regard to letter case (the rest of the path
   follows the file system's own rules, since it is looked up there). A path with a `..`
@@ -72,9 +75,14 @@ that capability should be rejected explicitly instead of silently ignoring its o
 synthetic game tree and overlay (no game data) and checks, in separate processes: no change
 without the switch; the overridden file through all three translators, PPU `cellFsOpen`/`Read`,
 `cellFsStat`, `cellFsFstat` and a directory listing's entry size; every other file, directories
-and new files from the root; writes reaching the overlay's copy and never the root's file; `..`,
+and non-overlaid files from the root; refused disc writes preserving both trees; `..`,
 sibling-prefix and directory-in-overlay cases; and the warnings for a missing root or overlay.
 The HDD cases also exercise real open/read/stat/fstat/write operations through all three file
 layers, absent/empty/missing/invalid mount and overlay configuration, directory listings without
 an overlay union, trailing separators and a concurrently enabled disc overlay with a bait file
 that would expose accidental remapping of the selected HDD replacement.
+
+`python3 tools/test_disc_read_only.py` checks real library, PPU and syscall write/create/truncate
+opens, library path truncation to 500 bytes, library/syscall rename in both directions, unlink,
+mkdir and syscall rmdir. It verifies exact disc bytes with and without a private overlay and
+retains successful HDD writes through all three layers. All inputs are invented temporary files.

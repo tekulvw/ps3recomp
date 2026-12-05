@@ -22,6 +22,7 @@
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
 #include "ps3emu/fs_host_observer.h" /* the guest file-open observer */
 #include "ps3emu/vfs_overlay.h"
+#include "ps3emu/fs_mount.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -92,6 +93,7 @@ extern "C" const char* ppu_vfs_root = ".";
 #define CELL_FS_EISDIR       (-2147418094)   /* 0x80010012 */
 #define CELL_FS_EIO          (-2147418111)
 #define CELL_FS_ENOSYS       (-2147418109)   /* 0x80010003 */
+#define CELL_FS_EROFS        (-2147418074)   /* 0x80010026 */
 #define CELL_FS_S_IFDIR      0x4000u
 #define CELL_FS_S_IFREG      0x8000u
 #define CELL_FS_O_RDONLY     0
@@ -250,6 +252,10 @@ static void cellFsOpen_body(ppu_context* ctx, char* gpath, size_t gpath_size, in
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], gpath_size);
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+    if (ps3_fs_path_read_only(gpath) && ps3_fs_open_mutates(flags)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EROFS;
+        return;
+    }
     host_path(hpath, sizeof hpath, gpath);
 
     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
@@ -871,6 +877,10 @@ static void cellFsMkdir(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    if (ps3_fs_path_read_only(gpath)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EROFS;
+        return;
+    }
     host_path(hpath, sizeof hpath, gpath);
     int r = host_mkdir_p(hpath);
     if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] mkdir '%s' -> '%s' (%s)\n", gpath, hpath, r == 0 ? "OK" : "FAIL");

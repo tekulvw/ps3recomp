@@ -330,20 +330,20 @@ int main(int argc, char** argv)
               "an overlay path longer than the caller's buffer keeps the root's path");
     }
 
-    /* Writes reach the overlay's copy; new files land in the root. */
+    /* An overlay changes the bytes read, not the disc mount's permissions. */
     if (on) {
         int fd = ppu_open(kSettings, CELL_FS_O_RDWR);
         strcpy(reinterpret_cast<char*>(vm_base + BUF), "W");
         ppu_context w = {}; w.gpr[3] = uint32_t(fd); w.gpr[4] = BUF; w.gpr[5] = 1; w.gpr[6] = NREAD;
         if (fd >= 0) { cellFsWrite(&w); ppu_close(fd); }
-        CHECK(fd >= 0 && file_bytes(overlay_settings) == "W" + kReplaced.substr(1),
-              "a write to settings.bin changes the overlay's copy");
+        CHECK(fd < 0 && file_bytes(overlay_settings) == kReplaced,
+              "a disc write cannot change the overlay's copy");
         CHECK(file_bytes(root_settings) == kOriginal, "the root's settings.bin is never changed");
         fd = ppu_open("/dev_bdvd/PS3_GAME/USRDIR/run/created.bin", CELL_FS_O_WRONLY | CELL_FS_O_CREAT);
         if (fd >= 0) ppu_close(fd);
-        CHECK(fd >= 0 && file_bytes(root + "/PS3_GAME/USRDIR/run/created.bin") == "" &&
+        CHECK(fd < 0 && file_bytes(root + "/PS3_GAME/USRDIR/run/created.bin") == "<missing>" &&
               file_bytes(overlay + "/PS3_GAME/USRDIR/run/created.bin") == "<missing>",
-              "a new file is created in the root, as without an overlay");
+              "a new disc file is refused without changing either tree");
     }
 
     if (argc == 6) test_hdd(mode, argv[4], argv[5]);

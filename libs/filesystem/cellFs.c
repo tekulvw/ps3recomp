@@ -19,6 +19,7 @@
 #include "ps3emu/log_first.h"
 #include "ps3emu/fs_host_observer.h"
 #include "ps3emu/vfs_overlay.h"
+#include "ps3emu/fs_mount.h"
 
 /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros that expand
  * to st_atim.tv_sec etc.  They collide with the identically named members of the
@@ -460,6 +461,9 @@ static s32 cellFsOpen_body(const char* path, s32 flags, CellFsFd* fd, CellFsFd* 
     if (!path || !fd)
         return CELL_EFAULT;
 
+    if (ps3_fs_path_read_only(gpath(path)) && ps3_fs_open_mutates((u32)flags))
+        return (s32)CELL_EROFS;
+
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0) {
         /* gpath(), not the raw parameter: `path` is a GUEST address, and
@@ -701,6 +705,9 @@ s32 cellFsTruncate(const char* path, u64 size)
 
     if (!path)
         return CELL_EFAULT;
+
+    if (ps3_fs_path_read_only(gpath(path)))
+        return (s32)CELL_EROFS;
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
@@ -947,6 +954,9 @@ s32 cellFsMkdir(const char* path, s32 mode)
     if (!path)
         return CELL_EFAULT;
 
+    if (ps3_fs_path_read_only(gpath(path)))
+        return (s32)CELL_EROFS;
+
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
         return (s32)CELL_ENOENT;
@@ -974,6 +984,9 @@ s32 cellFsRename(const char* from, const char* to)
     if (!from || !to)
         return CELL_EFAULT;
 
+    if (ps3_fs_path_read_only(gpath(from)) || ps3_fs_path_read_only(gpath(to)))
+        return (s32)CELL_EROFS;
+
     char host_from[CELL_FS_MAX_FS_PATH_LENGTH];
     char host_to[CELL_FS_MAX_FS_PATH_LENGTH];
 
@@ -1000,6 +1013,9 @@ s32 cellFsUnlink(const char* path)
 
     if (!path)
         return CELL_EFAULT;
+
+    if (ps3_fs_path_read_only(gpath(path)))
+        return (s32)CELL_EROFS;
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
