@@ -324,6 +324,20 @@ uint32_t spu_cohv_lock(uint32_t ea)
     return cur & ~SPU_COHV_FLAGS;
 }
 
+int spu_cohv_try_lock(uint32_t ea)
+{
+    uint32_t* t = __atomic_load_n(&s_table, __ATOMIC_ACQUIRE);
+    if (!t) return 0;
+    uint32_t* w = t + cohv_slot(ea);
+    uint32_t cur = __atomic_load_n(w, __ATOMIC_RELAXED);
+    if (cur & SPU_COHV_WRITING) return 0;
+    if (!__atomic_compare_exchange_n(w, &cur, cur | SPU_COHV_WRITING, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE);   /* as spu_cohv_lock */
+    return 1;
+}
+
 int spu_cohv_lock_if(uint32_t ea, uint32_t count)
 {
     uint32_t* w = spu_cohv_word(ea);

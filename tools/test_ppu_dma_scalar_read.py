@@ -15,6 +15,7 @@ driver=r'''
 #include "spu_coherency.h"
 #include "spu_coh_section.h"
 #include "spu_ppu_read.h"
+#include "spu_coh_version.h"
 #include <cerrno>
 #include <atomic>
 #include <cassert>
@@ -88,6 +89,15 @@ int main(int argc,char**argv){
  if(!g_spu_coh_ops){spu_lockline_lock();assert(spu_coh_line_epoch(base)==before_epoch);spu_lockline_unlock();}
  spu_lockline_lock();spu_coh_watch_remove(&watch);spu_lockline_unlock();
  errno=EDOM;(void)vm_read64(base+16);assert(errno==EDOM);
+ /* A read of a line a writer holds waits for it, and still keeps errno. */
+ {const bool versions=g_spu_coh_ops!=nullptr;
+  if(versions)spu_cohv_lock(base);else spu_lockline_lock();
+  std::atomic<bool> got{false};unsigned char held[4]={};int seen_errno=0;
+  std::thread r([&]{errno=EDOM;assert(ps3_spu_ppu_read_copy(base+20,vm_base+base+20,held,4)==0);seen_errno=errno;got=true;});
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));assert(!got);
+  if(versions)spu_cohv_unlock_unchanged(base);else spu_lockline_unlock();
+  r.join();assert(got&&seen_errno==EDOM&&!std::memcmp(held,vm_base+base+20,4));
+  if(versions){assert(spu_cohv_try_lock(base));assert(!spu_cohv_try_lock(base));spu_cohv_unlock_unchanged(base);}}
  std::printf("PASS scalar width=%u: actual PUTLLC publication, read-only reservation state, owned section\n",width);
 }
 '''
