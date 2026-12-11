@@ -97,6 +97,12 @@ counters against what the fixture's device and guest saw in every mode, and
 | Variable | Values | Effect |
 |---|---|---|
 | `PS3RECOMP_AUDIO_PACING` | unset (default): clock pacing; `queue`: the previous queue-gated pacing | Selects how guest block reads are paced. `queue` is kept for A/B comparisons |
+| `PS3RECOMP_AUDIO_BUFFER_MS` | unset (default); `20` to `200` | Clock pacing only. The device cushion in milliseconds, half of it primed as silence. Windows requests an endpoint buffer of that length instead of 40 ms. SDL primes half of it in whole blocks instead of 4 blocks, and raises the high-water mark to three times the prime when that is above 12 blocks. A larger cushion rides out longer late wake-ups of the mixing thread on a loaded host, at the cost of half of it in output latency. Other values are ignored, with a log line. |
+| `PS3RECOMP_AUDIO_THREAD_PRIORITY` | unset (default); `1` | Raises the mixing thread at start. Windows registers it with MMCSS as "Pro Audio" and falls back to time-critical priority; macOS gives it the user-interactive QoS class; other hosts log that it is unavailable. The thread sleeps between reads, so the raise takes little from other threads. The log names the outcome. |
+
+Both are opt-in for A/B runs: a busy game can wake the mixing thread late, and every wake later than
+the primed cushion is an underrun (`underruns`), or, after four periods, a dropped backlog
+(`dropped_periods`).
 
 ## Diagnostics
 

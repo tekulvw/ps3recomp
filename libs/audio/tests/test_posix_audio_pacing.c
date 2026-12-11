@@ -179,6 +179,9 @@ int main(int argc,char** argv) {
     if(queue_pacing)setenv("PS3RECOMP_AUDIO_PACING","queue",1);else unsetenv("PS3RECOMP_AUDIO_PACING");
     if(mode==11)return queue_pacing?0:pacer_wasapi_shape();
     if(mode==12)return queue_pacing?0:pacer_late_wakeups();
+    /* 13: PS3RECOMP_AUDIO_BUFFER_MS=80 primes 40 ms (8 blocks) instead of 4 blocks; the
+     * priority request must not disturb the schedule. Clock pacing only. */
+    if(mode==13){if(queue_pacing)return 0;setenv("PS3RECOMP_AUDIO_BUFFER_MS","80",1);setenv("PS3RECOMP_AUDIO_THREAD_PRIORITY","1",1);}
     end_ns=start_ns+(mode==4?3000000000ull:(mode==7?10000000000ull:1000000000ull));
     s_audio_initialized=1;mutex_init(&s_audio_mutex);audio_diagnostics_init();
     AudioPortSlot* p=&s_ports[0];p->in_use=p->running=1;p->param.nChannel=2;p->param.nBlock=8;p->param.level=1;
@@ -226,6 +229,7 @@ int main(int argc,char** argv) {
         if(mode==8)assert(submit_count+30<notifications);
         if(mode!=6)assert(peak_queue<12*256+256);   /* a read is refused at 12 blocks queued */
         if(mode==0 || mode==10)assert(peak_queue<=6*256);
+        if(mode==13)assert(peak_queue>=8*256 && peak_queue<=10*256);
         assert(max_batch==1);
         if(mode!=4)assert(min_gap>=4000000ull);
         if(mode==10){assert(pulls>=90 && !starved_pulls && silence_submits<=8);}
@@ -253,7 +257,7 @@ int main(int argc,char** argv) {
          * its three-block lead at once, so it runs those 768 frames ahead. */
         if((mode==0 || mode==7) && !queue_pacing) assert(drift>-256 && drift<256);
         if((mode==0 || mode==7) && queue_pacing) assert(drift>512 && drift<1024);
-        if(mode==0 || mode==7) assert(!st.dropped_periods && !st.late_periods && !st.underruns);
+        if(mode==0 || mode==7 || mode==13) assert(!st.dropped_periods && !st.late_periods && !st.underruns);
         /* A two-second suspension drops about 375 periods of backlog, not reads them. */
         if(mode==4) assert(st.dropped_periods>=360 && st.dropped_periods<=380);
         /* The queue pacing also drops the backlog its frozen device built up (mode 3). */

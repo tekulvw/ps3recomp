@@ -382,6 +382,66 @@ static u64 audio_diagnostics_now(void)
 
 static int audio_pacing_queue_gated(void);
 
+/* PS3RECOMP_AUDIO_BUFFER_MS=N (opt-in, clock pacing only): the device cushion in
+ * milliseconds, 20 to 200. Half of it is primed as silence, as with the defaults.
+ * Windows asks WASAPI for an N ms endpoint buffer (default 40). POSIX primes
+ * N/2 ms in whole blocks (default 4 blocks, about 21 ms) and moves the high-water
+ * mark to three times the prime when that is above its default 12 blocks. A larger
+ * cushion rides out longer late wake-ups of the mixing thread, for example on a
+ * loaded host, at the cost of N/2 ms more output latency. 0: unset or invalid. */
+static unsigned audio_buffer_ms(void)
+{
+    static int ms = -1;
+    if (ms < 0) {
+        const char* e = getenv("PS3RECOMP_AUDIO_BUFFER_MS");
+        char* end = NULL;
+        const long v = e ? strtol(e, &end, 10) : 0;
+        ms = (e && end != e && !*end && v >= 20 && v <= 200) ? (int)v : 0;
+        if (e && !ms) printf("[cellAudio] PS3RECOMP_AUDIO_BUFFER_MS=%s ignored (20 to 200)\n", e);
+        else if (ms) printf("[cellAudio] device cushion %d ms (PS3RECOMP_AUDIO_BUFFER_MS)\n", ms);
+    }
+    return (unsigned)ms;
+}
+
+/* Blocks of silence to prime for a cushion of ms: half of it, rounded up. */
+static unsigned audio_buffer_prime_blocks(unsigned ms)
+{
+    const unsigned frames = ms * CELL_AUDIO_SAMPLE_RATE / 2000;
+    const unsigned blocks = (frames + CELL_AUDIO_BLOCK_SAMPLES - 1) / CELL_AUDIO_BLOCK_SAMPLES;
+    return blocks ? blocks : 1;
+}
+
+/* PS3RECOMP_AUDIO_THREAD_PRIORITY=1 (opt-in): raise the mixing thread so a busy
+ * host does not wake it late. It sleeps between reads and works for a few
+ * microseconds a period, so the raise takes little from other threads. Windows
+ * registers it with MMCSS as "Pro Audio" (falling back to time-critical
+ * priority), macOS gives it the user-interactive QoS class. Elsewhere the
+ * request is logged as unavailable. */
+static void audio_mix_thread_raise_priority(void)
+{
+    const char* e = getenv("PS3RECOMP_AUDIO_THREAD_PRIORITY");
+    if (!e || strcmp(e, "1")) return;
+#ifdef _WIN32
+    typedef HANDLE (WINAPI *AvSetMmThreadCharacteristicsW_fn)(LPCWSTR, LPDWORD);
+    HMODULE avrt = LoadLibraryW(L"avrt.dll");
+    AvSetMmThreadCharacteristicsW_fn set_task = avrt ?
+        (AvSetMmThreadCharacteristicsW_fn)(void*)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW") : NULL;
+    DWORD task_index = 0;
+    if (set_task && set_task(L"Pro Audio", &task_index)) {
+        printf("[cellAudio] mixing thread registered with MMCSS (Pro Audio)\n");
+        return;   /* the registration lasts as long as the thread; avrt stays loaded */
+    }
+    if (avrt) FreeLibrary(avrt);
+    printf("[cellAudio] mixing thread %s time-critical priority (MMCSS unavailable)\n",
+           SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) ? "raised to" : "could not take");
+#elif defined(__APPLE__)
+    printf("[cellAudio] mixing thread %s the user-interactive QoS class\n",
+           pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0 ? "raised to" : "could not take");
+#else
+    printf("[cellAudio] PS3RECOMP_AUDIO_THREAD_PRIORITY=1 is not available on this host\n");
+#endif
+}
+
 #if AUDIO_BACKEND_SDL2
 
 static SDL_AudioDeviceID s_sdl_audio_dev = 0;
@@ -543,6 +603,8 @@ static int audio_backend_init(void)
     /* 20 ms; 40 ms with clock pacing, which keeps half of it queued as the
      * cushion for the device's period-sized pulls (see audio_pace). */
     REFERENCE_TIME buf_duration = audio_pacing_queue_gated() ? 200000 : 400000; /* 100 ns units */
+    if (!audio_pacing_queue_gated() && audio_buffer_ms())   /* PS3RECOMP_AUDIO_BUFFER_MS */
+        buf_duration = (REFERENCE_TIME)audio_buffer_ms() * 10000;
     s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     /* Shared mode only takes the device's own mix format unless the stream
@@ -784,6 +846,20 @@ static int audio_pacing_queue_gated(void)
         if (on) printf("[cellAudio] PS3RECOMP_AUDIO_PACING=queue: queue-gated block reads\n");
     }
     return on;
+}
+
+/* The SDL pacer's cushion: 4 blocks primed and a 12-block high-water mark, or
+ * PS3RECOMP_AUDIO_BUFFER_MS's (see audio_buffer_ms). */
+static void audio_pacer_sdl_cushion(AudioPacer* p)
+{
+    unsigned prime = 4, high = 12;
+    const unsigned ms = audio_buffer_ms();
+    if (ms) {
+        prime = audio_buffer_prime_blocks(ms);
+        if (3 * prime > high) high = 3 * prime;
+    }
+    p->prime_frames = CELL_AUDIO_BLOCK_SAMPLES * prime;
+    p->high_frames = CELL_AUDIO_BLOCK_SAMPLES * high;
 }
 
 static const float s_silence_block[CELL_AUDIO_BLOCK_SAMPLES * 2];
@@ -1029,6 +1105,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
     printf("[cellAudio] Mixing thread started\n");
+    audio_mix_thread_raise_priority();
 
     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     if (!audio_pacing_queue_gated()) {
@@ -1054,8 +1131,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                     /* A block needs 256 frames of room. */
                     pacer.high_frames = buf > CELL_AUDIO_BLOCK_SAMPLES ? buf - CELL_AUDIO_BLOCK_SAMPLES + 1 : 1;
                 } else { /* SDL (PS3RECOMP_AUDIO_USE_SDL2): as on POSIX */
-                    pacer.prime_frames = CELL_AUDIO_BLOCK_SAMPLES * 4;
-                    pacer.high_frames = CELL_AUDIO_BLOCK_SAMPLES * 12;
+                    audio_pacer_sdl_cushion(&pacer);
                 }
                 pacer.low_frames = CELL_AUDIO_BLOCK_SAMPLES;
             }
@@ -1143,6 +1219,7 @@ static void* audio_mix_thread_func(void* arg)
 {
     (void)arg;
     printf("[cellAudio] Mixing thread started\n");
+    audio_mix_thread_raise_priority();
 
     /* Default: clock-paced guest reads (audio_pace above). Waiting must not
      * consume a guest slot or send its period notification, and the guest
@@ -1163,9 +1240,8 @@ static void* audio_mix_thread_func(void* arg)
         /* About 21 ms of silence absorbs the device's two-block pulls; the queue
          * then holds 3-5 blocks (16-27 ms) and never grows past 12 (64 ms). */
         AudioPacer pacer = { 0 };
-        pacer.prime_frames = CELL_AUDIO_BLOCK_SAMPLES * 4;
+        audio_pacer_sdl_cushion(&pacer);
         pacer.low_frames = CELL_AUDIO_BLOCK_SAMPLES;
-        pacer.high_frames = CELL_AUDIO_BLOCK_SAMPLES * 12;
         audio_pace_restart(&pacer, epoch_ns);
         int had = s_sdl_audio_dev != 0 && !pace_clock;
         while (s_mix_thread_running) {
