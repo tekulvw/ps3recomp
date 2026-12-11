@@ -2459,6 +2459,26 @@ void vm_write64(uint64_t a, uint64_t v) {
     barrier_watch_hit((uint32_t)a + 4, (uint32_t)v,         4, __builtin_return_address(0));
     if (vm_oob((uint32_t)a,8) || vm_null_store((uint32_t)a, (uint32_t)(v >> 32), 8, __builtin_return_address(0))) return;
     v = __builtin_bswap64(v); VM_WRITE_COH(a, &v, 8); }
+/* The lifted raw stores (ppu_recomp.h: byte-reversed, vector, vector element,
+ * stvlx/stvrx, dcbz) call this when their span touches a line the coherency
+ * bitmap marks. n bytes in guest byte order from src (NULL: zeros), committed
+ * one 128-byte line piece at a time through VM_WRITE_COH: each piece ends the
+ * reservations on its line and raises SPU_EVENT_LR, or advances its version
+ * count, exactly as an ordinary guest store into that line does. */
+void vm_write_raw(uint64_t a, const void* src, uint32_t n)
+{
+    static const uint8_t zeros[128] = {0};
+    uint32_t ea = (uint32_t)a;
+    const uint8_t* s = (const uint8_t*)src;
+    if (!n || vm_oob(ea, n)) return;
+    while (n) {
+        uint32_t c = 128u - (ea & 127u);
+        if (c > n) c = n;
+        VM_WRITE_COH(ea, s ? s : zeros, c);
+        ea += c; n -= c;
+        if (s) s += c;
+    }
+}
 #ifdef VM_FAST_ACCESSORS
 #undef vm_read8
 #undef vm_read16
