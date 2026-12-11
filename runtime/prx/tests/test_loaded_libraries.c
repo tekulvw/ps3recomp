@@ -114,6 +114,53 @@ static void guest_descriptors(void){
     assert(sys_prx_unregister_library((void*)(uintptr_t)0x1000)==0);
     assert(!prx_resolve_export(0x101));assert(prx_export_registry_count()==0);
 }
+/* prx_resolve_export keeps per-thread answers: a cached hit or miss must give
+ * way to every registration and unregistration, on this thread and others. */
+static void cached_answers(void){
+    const prx_loaded_export a={0x4401,0x8000,PRX_EXPORT_FUNCTION},b={0x4401,0x8020,PRX_EXPORT_FUNCTION};
+    for(unsigned i=0;i<4;i++)assert(!prx_resolve_export(a.nid));          /* cached miss */
+    assert(prx_register_loaded_library(21,"cache-a",&a,1,sizeof(memory))==PRX_REG_OK);
+    for(unsigned i=0;i<4;i++)assert(prx_resolve_export(a.nid)==0x8000);   /* miss replaced */
+    assert(prx_register_loaded_library(21,"cache-a",&a,1,sizeof(memory))==PRX_REG_OK); /* no change */
+    assert(prx_resolve_export(a.nid)==0x8000);
+    assert(prx_register_loaded_library(22,"cache-b",&b,1,sizeof(memory))==PRX_REG_OK);
+    assert(prx_resolve_export(a.nid)==0x8020);                              /* shadowed */
+    assert(prx_register_loaded_library(23,"cache-b",&a,1,sizeof(memory))==PRX_REG_CONFLICT);
+    assert(prx_resolve_export(a.nid)==0x8020);
+    assert(prx_unregister_loaded_library(22)==PRX_REG_OK && prx_resolve_export(a.nid)==0x8000);
+    /* NIDs sharing one cache entry evict each other and still answer right. */
+    uint32_t other=0;
+    for(uint32_t n=a.nid+1;!other;n++)if((((n*0x9E3779B1u)>>24)&255u)==(((a.nid*0x9E3779B1u)>>24)&255u))other=n;
+    for(unsigned i=0;i<4;i++)assert(prx_resolve_export(a.nid)==0x8000 && !prx_resolve_export(other));
+    assert(prx_unregister_loaded_library(21)==PRX_REG_OK);
+    assert(!prx_resolve_export(a.nid) && !prx_resolve_export(other));
+}
+#ifndef _WIN32
+static volatile int s_stage;
+static void* cached_reader(void* arg){
+    (void)arg;
+    for(unsigned i=0;i<8;i++)assert(prx_resolve_export(0x4501)==0x8000);
+    __atomic_store_n(&s_stage,1,__ATOMIC_RELEASE);
+    while(__atomic_load_n(&s_stage,__ATOMIC_ACQUIRE)!=2){}
+    assert(prx_resolve_export(0x4501)==0x8040);    /* sees the other thread's change */
+    __atomic_store_n(&s_stage,3,__ATOMIC_RELEASE);
+    while(__atomic_load_n(&s_stage,__ATOMIC_ACQUIRE)!=4){}
+    assert(!prx_resolve_export(0x4501));
+    return 0;
+}
+static void cached_answers_across_threads(void){
+    const prx_loaded_export a={0x4501,0x8000,PRX_EXPORT_FUNCTION},b={0x4501,0x8040,PRX_EXPORT_FUNCTION};
+    assert(prx_register_loaded_library(31,"cross-a",&a,1,sizeof(memory))==PRX_REG_OK);
+    pthread_t t;assert(!pthread_create(&t,0,cached_reader,0));
+    while(__atomic_load_n(&s_stage,__ATOMIC_ACQUIRE)!=1){}
+    assert(prx_register_loaded_library(32,"cross-b",&b,1,sizeof(memory))==PRX_REG_OK);
+    __atomic_store_n(&s_stage,2,__ATOMIC_RELEASE);
+    while(__atomic_load_n(&s_stage,__ATOMIC_ACQUIRE)!=3){}
+    assert(prx_unregister_loaded_library(32)==PRX_REG_OK && prx_unregister_loaded_library(31)==PRX_REG_OK);
+    __atomic_store_n(&s_stage,4,__ATOMIC_RELEASE);
+    assert(!pthread_join(t,0));
+}
+#endif
 #ifndef _WIN32
 static void* writer(void* arg){
     uint64_t owner=(uintptr_t)arg;
@@ -132,7 +179,9 @@ static void concurrent_batches(void){
 }
 #endif
 int main(void){allocation_failures();synthetic_batches();capacity_and_shadowing();legacy_module();guest_descriptors();
+    cached_answers();
 #ifndef _WIN32
+    cached_answers_across_threads();
     concurrent_batches();
 #endif
     return 0;
