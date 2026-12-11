@@ -204,6 +204,42 @@ def check(binary: Path) -> list[str]:
         # overwrote with ready := 0 was followed by its verify (R12)
         expect(int(r.get('verified_kicks', 0)) >= 1, f'native {mode}: no kick was overwritten and verified: {r}')
         expect('FATAL' not in err, f'native {mode}: {err[-600:]}')
+    # SPURS_SKIP_JOB_MODULES (lab A/B only): every job of the named module is
+    # claimed, finished, retired and has its decrements and wakes published as
+    # if it had run, but its code never runs and its output is never written;
+    # every other job runs as before, and the lists end exactly as before.
+    for mode in ('1', 'check'):
+        r, err = run(binary, ['native-skip'], {'PS3RECOMP_SPURS_NATIVE_PM': mode})
+        n_skip = int(r.get('skip_expected', 0))
+        expect(n_skip > 0 and r.get('missing') == str(n_skip) and int(r.get('ran', 0)) == 73 - n_skip,
+               f'skip {mode}: skipped jobs ran or others did not: {r}')
+        want = dict(done='1', jobs='73', dup='0', bad_out='0', regs='0', ctx='0', ud='0', module='0', gather='0',
+                    desc='0', tag='0', finish='0', violations='0', current='1', n0='43', s0='43', n1='77', s1='77',
+                    lanes_busy='0', gate='0', switches='FFFE', stalls='0', lost_kicks='0', flag_ready='1')
+        for k, v in want.items():
+            expect(r.get(k) == v, f'skip {mode}: {k}={r.get(k)} expected {v}')
+        stats = [l for l in err.splitlines() if l.startswith('[wwsjm] runs=')]
+        s = dict(f.split('=', 1) for f in stats[-1].split()[1:]) if stats else {}
+        expect(s.get('jobs') == '73' and s.get('retires') == '73' and s.get('decrements') == '8' and
+               s.get('wakes') == '1' and s.get('skipped') == str(n_skip),
+               f'skip {mode}: counters {s}')
+        expect('SPURS_SKIP_JOB_MODULES: jobs of 1 module are finished without running' in err and
+               'skipped module 0x00800000' in err and 'first job of module 0x00800000' in err and 'FATAL' not in err,
+               f'skip {mode}: log {err[-600:]}')
+    # without the switch nothing is skipped (the native arms above: skipped=0)
+    r, err = run(binary, ['native'], {'PS3RECOMP_SPURS_NATIVE_PM': '1'})
+    stats = [l for l in err.splitlines() if l.startswith('[wwsjm] runs=')]
+    expect(bool(stats) and 'skipped=0' in stats[-1] and 'SPURS_SKIP_JOB_MODULES' not in err,
+           f'unset skip: {stats[-1:]}')
+    # =list skips nothing and names the fixture's two modules, once each
+    r, err = run(binary, ['native'], {'PS3RECOMP_SPURS_NATIVE_PM': '1', 'SPURS_SKIP_JOB_MODULES': 'list'})
+    named = [l for l in err.splitlines() if l.startswith('[wwsjm] job module 0x')]
+    expect(r.get('done') == '1' and r.get('ran') == '73' and len(named) == 2 and
+           any('0x00800000' in l for l in named) and any('0x00810000' in l for l in named),
+           f'list skip: {r.get("ran")} ran, named {named}')
+    # the lifted module ignores the switch, and says so
+    r, err = run(binary, ['unset'], {'SPURS_SKIP_JOB_MODULES': '0x800000', 'PS3RECOMP_SPURS_NATIVE_PM': 'shadow'})
+    expect('SPURS_SKIP_JOB_MODULES=0x800000 ignored' in err, f'shadow skip: not reported: {err[-400:]}')
     # a gather element that overwrites a list entry not yet consumed (spec 18.1)
     # is refused before its job is claimed: `check` stops the process; `1`
     # withdraws the implementation with nothing held (no lane marker, N at the

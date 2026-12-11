@@ -116,6 +116,12 @@ int spurs_native_pm_mode(void)
                         m == SPURS_NATIVE_PM_CHECK ? "check" : m == SPURS_NATIVE_PM_SHADOW ? "shadow" : "on",
                         s_npm_name[0] ? " implementation=" : "", s_npm_name);
         }
+        /* SPURS_SKIP_JOB_MODULES (lab A/B only) acts in the native WWS job
+         * manager's run loop alone: say so when nothing will skip. */
+        const char* skip = getenv("SPURS_SKIP_JOB_MODULES");
+        if (skip && *skip && m != SPURS_NATIVE_PM_ON && m != SPURS_NATIVE_PM_CHECK)
+            fprintf(stderr, "[spurs-native-pm] SPURS_SKIP_JOB_MODULES=%s ignored: only the native WWS job manager"
+                            " (PS3RECOMP_SPURS_NATIVE_PM=1 or check) skips jobs\n", skip);
         __atomic_store_n(&s_npm_mode, m, __ATOMIC_RELEASE);
     }
     m = s_npm_mode;

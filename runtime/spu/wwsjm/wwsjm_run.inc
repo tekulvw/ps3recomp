@@ -106,7 +106,7 @@ static SRWLOCK s_wj_lock = SRWLOCK_INIT;
 static struct {
     unsigned long long runs, idle_runs, jobs, claims, nonjob_claims, retires, decrements, wakes,
         ready_writes, putllc_retries, polls, loads, load_skips, gathers, nops, set0_moved, index_watch,
-        verifies, verify_work, flag_polls, flag_entries, gather_overlaps, withdrawals;
+        verifies, verify_work, flag_polls, flag_entries, gather_overlaps, withdrawals, skipped;
 } s_wj_stats;
 #define WJ_COUNT(f, n) __atomic_add_fetch(&s_wj_stats.f, (unsigned long long)(n), __ATOMIC_RELAXED)
 
@@ -116,11 +116,11 @@ static void wj_print_stats(void)
 #define L(f) __atomic_load_n(&s_wj_stats.f, __ATOMIC_RELAXED)
     fprintf(stderr, "[wwsjm] runs=%llu idle=%llu jobs=%llu claims=%llu nonjob=%llu retires=%llu decrements=%llu "
             "wakes=%llu ready_writes=%llu putllc_retries=%llu polls=%llu loads=%llu resident_skips=%llu "
-            "gathers=%llu nops=%llu set0_moved=%llu index_watch=%llu verifies=%llu verify_work=%llu flag_polls=%llu flag_entries=%llu gather_overlaps=%llu withdrawals=%llu\n",
+            "gathers=%llu nops=%llu set0_moved=%llu index_watch=%llu verifies=%llu verify_work=%llu flag_polls=%llu flag_entries=%llu gather_overlaps=%llu withdrawals=%llu skipped=%llu\n",
             L(runs), L(idle_runs), L(jobs), L(claims), L(nonjob_claims), L(retires), L(decrements), L(wakes),
             L(ready_writes), L(putllc_retries), L(polls), L(loads), L(load_skips), L(gathers), L(nops),
             L(set0_moved), L(index_watch), L(verifies), L(verify_work), L(flag_polls), L(flag_entries), L(gather_overlaps),
-            L(withdrawals));
+            L(withdrawals), L(skipped));
 #undef L
     fflush(stderr);
 }
@@ -562,6 +562,106 @@ static void wj_plant_low_ls(struct wj_run* r)
     wwsjm_put32(ls + WJ_KCTX_LS + 0xE4, SPURS_PM_SELECT_WORKLOAD_LS);
 }
 
+/* ---- SPURS_SKIP_JOB_MODULES (lab A/B only) -------------------------------------------
+ *
+ * SPURS_SKIP_JOB_MODULES=<ea>[,<ea>...] (off when unset; read once): a job
+ * whose module (its set-0 copy) is loaded from one of these guest addresses
+ * is claimed, staged, finished, retired and has its dependency counters
+ * decremented and their wakes published exactly as if it had run, but its
+ * code is never entered. Everything the job itself would write -- its
+ * outputs, and any label or flag it sets -- is not written. The frame such
+ * jobs feed is wrong. This prices a job's cost in an A/B run; it is never a
+ * player setting. Only this native manager skips; the lifted policy module
+ * ignores the switch (spurs_native_pm_mode says so once).
+ * SPURS_SKIP_JOB_MODULES=list skips nothing and names each distinct module
+ * address once, as its first job runs (at most WJ_SEEN_MAX), so a lab can
+ * find the addresses to list. */
+enum { WJ_SKIP_MAX = 16, WJ_SEEN_MAX = 64 };
+static struct {
+    int read, list;
+    unsigned n;
+    uint32_t ea[WJ_SKIP_MAX];
+    unsigned long long hits[WJ_SKIP_MAX];
+    unsigned seen_n;
+    uint32_t seen[WJ_SEEN_MAX];
+} s_wj_skip;
+static SRWLOCK s_wj_skip_lock = SRWLOCK_INIT;
+
+static void wj_skip_read(void)
+{
+    if (__atomic_load_n(&s_wj_skip.read, __ATOMIC_ACQUIRE)) return;
+    AcquireSRWLockExclusive(&s_wj_skip_lock);
+    if (!s_wj_skip.read) {
+        const char* e = getenv("SPURS_SKIP_JOB_MODULES");
+        unsigned bad = 0;
+        s_wj_skip.list = e && !strcmp(e, "list");
+        if (s_wj_skip.list) {
+            fprintf(stderr, "[wwsjm] SPURS_SKIP_JOB_MODULES=list: naming each job module address once; nothing is skipped\n");
+            e = NULL;
+        }
+        for (const char* p = e; p && *p;) {
+            while (*p == ',' || *p == ' ' || *p == ';') p++;
+            if (!*p) break;
+            char* end = NULL;
+            const unsigned long long v = strtoull(p, &end, 0);
+            if (end == p || v == 0 || v > 0xFFFFFFFFull || (*end && *end != ',' && *end != ' ' && *end != ';') ||
+                s_wj_skip.n == WJ_SKIP_MAX) {
+                bad++;
+                while (*p && *p != ',' && *p != ' ' && *p != ';') p++;
+                continue;
+            }
+            s_wj_skip.ea[s_wj_skip.n++] = (uint32_t)v;
+            p = end;
+        }
+        if (e && *e) {
+            fprintf(stderr, "[wwsjm] SPURS_SKIP_JOB_MODULES: jobs of %u module%s are finished without running"
+                            " (lab A/B only: their outputs are never written)%s\n",
+                    s_wj_skip.n, s_wj_skip.n == 1 ? "" : "s", bad ? "; some entries not understood, ignored" : "");
+            for (unsigned i = 0; i < s_wj_skip.n; i++) fprintf(stderr, "[wwsjm]   skipped module 0x%08X\n", s_wj_skip.ea[i]);
+        }
+        __atomic_store_n(&s_wj_skip.read, 1, __ATOMIC_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&s_wj_skip_lock);
+}
+
+/* The guest address the plan's set-0 copy (the job's module) is loaded from,
+ * or 0. The same rule wj_preflight uses to find the module's header. */
+static uint32_t wj_module_ea(const wwsjm_plan* plan)
+{
+    uint32_t set0_ls = 0, set0_bytes = 0;
+    wwsjm_buffer_span(plan, 0, plan->set[0].first_buffer, &set0_ls, &set0_bytes);
+    for (unsigned i = 0; i < plan->load_count; i++) {
+        const wwsjm_load* l = &plan->load[i];
+        if (l->fill == WWSJM_FILL_COPY && plan->use[l->use].set == 0 && l->ls == set0_ls) return l->ea;
+    }
+    return 0;
+}
+
+/* Index in the skip list of the job's module, or -1. */
+static int wj_skip_index(const wwsjm_plan* plan, uint32_t wid)
+{
+    wj_skip_read();
+    if (s_wj_skip.list) {
+        const uint32_t ea = wj_module_ea(plan);
+        AcquireSRWLockExclusive(&s_wj_skip_lock);
+        unsigned i = 0;
+        while (i < s_wj_skip.seen_n && s_wj_skip.seen[i] != ea) i++;
+        if (i == s_wj_skip.seen_n && i < WJ_SEEN_MAX) {
+            s_wj_skip.seen[s_wj_skip.seen_n++] = ea;
+            fprintf(stderr, "[wwsjm] job module 0x%08X (wid %u)\n", ea, wid);
+        }
+        ReleaseSRWLockExclusive(&s_wj_skip_lock);
+        return -1;
+    }
+    if (!s_wj_skip.n) return -1;
+    const uint32_t ea = wj_module_ea(plan);
+    for (unsigned i = 0; i < s_wj_skip.n; i++)
+        if (ea && s_wj_skip.ea[i] == ea) return (int)i;
+    return -1;
+}
+
+static int wj_svc_finish(spu_context* c);
+
 static void wj_run_job(struct wj_run* r, const struct wj_job* job)
 {
     spu_context* c = r->ctx;
@@ -615,7 +715,17 @@ static void wj_run_job(struct wj_run* r, const struct wj_job* job)
     c->event_mask = 0;
     c->int_enable = 1;
     WJ_COUNT(jobs, 1);
-    const int entered = spurs_native_pm_enter_job(c, entry, WJ_STACK, WJ_STACK_BYTES, WJ_CTX_LS, 0);
+    /* SPURS_SKIP_JOB_MODULES: the job's one finish, as its code would call
+     * it, and nothing else of the job; then the retire and decrements below. */
+    const int skip = wj_skip_index(&r->plan, r->wid);
+    if (skip >= 0) {
+        WJ_COUNT(skipped, 1);
+        if (__atomic_add_fetch(&s_wj_skip.hits[skip], 1, __ATOMIC_RELAXED) == 1)
+            fprintf(stderr, "[wwsjm] SPURS_SKIP_JOB_MODULES: first job of module 0x%08X finished without running"
+                            " (wid %u)\n", s_wj_skip.ea[skip], r->wid);
+        (void)wj_svc_finish(c);
+    }
+    const int entered = skip >= 0 ? 0 : spurs_native_pm_enter_job(c, entry, WJ_STACK, WJ_STACK_BYTES, WJ_CTX_LS, 0);
     if (entered == SPURS_NATIVE_PM_JOB_HALTED) {
         /* the job halted or stopped: its entry stays claimed and unretired (its
          * lane marker too); the halt goes on to the run's own bracket */
@@ -629,7 +739,8 @@ static void wj_run_job(struct wj_run* r, const struct wj_job* job)
         wj_fatal(r, "job did not return to the job-return slot", c->pc & SPU_LS_MASK, entry);
     if (r->check) {
         if (r->finishes != 1) wj_fatal(r, "check: finish not called exactly once", r->finishes, entry);
-        if ((c->gpr[1]._u32[0] & SPU_LS_MASK) != WJ_STACK) wj_fatal(r, "check: stack not restored", c->gpr[1]._u32[0], WJ_STACK);
+        if (skip < 0 && (c->gpr[1]._u32[0] & SPU_LS_MASK) != WJ_STACK)
+            wj_fatal(r, "check: stack not restored", c->gpr[1]._u32[0], WJ_STACK);
     }
 
     /* retire: the lane's marker moves to the job it still holds, or none */

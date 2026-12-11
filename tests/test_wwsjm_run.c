@@ -97,6 +97,10 @@ static volatile uint32_t g_runs[MAX_JOBS];
 static volatile uint32_t g_err_regs, g_err_ctx, g_err_ud, g_err_module, g_err_gather, g_err_desc, g_err_tag,
     g_err_finish, g_violations, g_lifted_runs, g_finish_jobs, g_breaks, g_err_lowls, g_err_irq, g_err_stack, g_err_listcopy, g_err_overlap;
 static int g_irq_test;
+/* native-skip: SPURS_SKIP_JOB_MODULES names module A, so its jobs are finished
+ * and retired without running; -1 otherwise. */
+static int g_skip_module = -1;
+static int skipped(unsigned k) { return g_skip_module >= 0 && (int)s_job[k].module == g_skip_module; }
 
 /* ---- guest construction (the PPU stand-in) -------------------------------------- */
 static void be32w(uint32_t ea, uint32_t v) { vm_write32(ea, v); }
@@ -537,7 +541,7 @@ static void* monitor(void* arg)
                 if (m != 0xFFFF && m < frontier) frontier = m;
             }
             for (unsigned k = 0; k < s_jobs; k++)
-                if (s_job[k].wid == WID && s_job[k].array == arr && s_job[k].index < frontier &&
+                if (s_job[k].wid == WID && s_job[k].array == arr && s_job[k].index < frontier && !skipped(k) &&
                     vm_read32(OUT_EA + 0x10u * k + 12) != OUT_MAGIC && be32r(vm_base + OUT_EA + 0x10u * k + 12) != OUT_MAGIC)
                     ERR(g_violations);
         }
@@ -550,7 +554,7 @@ static void* monitor(void* arg)
         int waiting = 0;
         for (unsigned i = 0; i < RACE_JOBS; i++) {
             const unsigned long long t = s_race[i].kicked;
-            if (!t || g_runs[s_race[i].k]) continue;
+            if (!t || g_runs[s_race[i].k] || skipped(s_race[i].k)) continue;
             waiting = 1;
             if (!s_race[i].stalled && now_ns() - t > 200000000ull) {
                 s_race[i].stalled = 1;
@@ -596,7 +600,14 @@ int main(int argc, char** argv)
 {
     vm_base = (uint8_t*)calloc(1, GUEST); ppu_vm_size = GUEST;
     { extern uint8_t g_vm_page_bitmap[65536 / 8]; memset(g_vm_page_bitmap, 255, sizeof g_vm_page_bitmap); }
-    const int native = argc > 1 && (!strcmp(argv[1], "native") || !strcmp(argv[1], "native-irq"));
+    const int native = argc > 1 && (!strcmp(argv[1], "native") || !strcmp(argv[1], "native-irq") ||
+                                    !strcmp(argv[1], "native-skip"));
+    if (argc > 1 && !strcmp(argv[1], "native-skip")) {
+        char ea[16];
+        snprintf(ea, sizeof ea, "0x%X", (unsigned)MOD_A_EA);
+        setenv("SPURS_SKIP_JOB_MODULES", ea, 1);
+        g_skip_module = 0;
+    }
     g_irq_test = argc > 1 && !strcmp(argv[1], "native-irq");
     for (uint32_t i = 0; i < PM_SIZE; i++) vm_base[PM_EA + i] = (uint8_t)(i * 29u + 3u);
     const uint64_t fp = spu_workload_fingerprint(vm_base + PM_EA, PM_SIZE);
@@ -642,7 +653,7 @@ int main(int argc, char** argv)
     int done = 0;
     while (now_ns() - t0 < 10000000000ull) {
         unsigned n = 0;
-        for (unsigned k = 0; k < s_jobs; k++) n += be32r(vm_base + OUT_EA + 0x10u * k + 12) == OUT_MAGIC;
+        for (unsigned k = 0; k < s_jobs; k++) n += skipped(k) || be32r(vm_base + OUT_EA + 0x10u * k + 12) == OUT_MAGIC;
         const int lanes_free = be16r(LIST_EA + 0x44) == 0xFFFF && be16r(LIST_EA + 0x54) == 0xFFFF;
         if (n == s_jobs && be16r(LIST_EA + 0x52) == be16r(LIST_EA + 0x50) && lanes_free &&
             be16r(LIST2_EA + 0x42) == 1 && be16r(LIST2_EA + 0x44) == 0xFFFF &&
@@ -656,8 +667,9 @@ int main(int argc, char** argv)
     __atomic_store_n(&g_stop_monitor, 1, __ATOMIC_RELEASE);
     pthread_join(mon, NULL);
     if (breaking) pthread_join(brk, NULL);
-    unsigned ran = 0, dup = 0, missing = 0, bad_out = 0;
+    unsigned ran = 0, dup = 0, missing = 0, bad_out = 0, skip_expected = 0;
     for (unsigned k = 0; k < s_jobs; k++) {
+        skip_expected += skipped(k);
         ran += g_runs[k] != 0; dup += g_runs[k] > 1; missing += g_runs[k] == 0;
         const uint8_t* o = vm_base + OUT_EA + 0x10u * k;
         if (g_runs[k] && (be32r(o) != k || be32r(o + 4) != s_job[k].sum || be32r(o + 8) == 0 || be32r(o + 8) > NSPUS))
@@ -667,11 +679,11 @@ int main(int argc, char** argv)
     for (unsigned a = 0; a < 2; a++) for (unsigned s = 0; s < 6; s++) lanes_busy += be16r(LIST_EA + 0x44 + 16 * a + 2 * s) != 0xFFFF;
     printf("result done=%d jobs=%u ran=%u dup=%u missing=%u bad_out=%u regs=%u ctx=%u ud=%u module=%u gather=%u desc=%u "
            "tag=%u finish=%u violations=%u lifted=%u current=%u n0=%u s0=%u n1=%u s1=%u lanes_busy=%u gate=%u "
-           "switches=%04X consults=%lu finish_jobs=%u breaks=%u lowls=%u irq=%u stack=%u listcopy=%u overlap=%u race=%u stalls=%u lost_kicks=%u verified_kicks=%u flag_ready=%u\n",
+           "switches=%04X consults=%lu finish_jobs=%u breaks=%u lowls=%u irq=%u stack=%u listcopy=%u overlap=%u race=%u stalls=%u lost_kicks=%u verified_kicks=%u flag_ready=%u skip_expected=%u\n",
            done, s_jobs, ran, dup, missing, bad_out, g_err_regs, g_err_ctx, g_err_ud, g_err_module, g_err_gather,
            g_err_desc, g_err_tag, g_err_finish, g_violations, g_lifted_runs, be16r(LIST_EA + 0x0A),
            be16r(LIST_EA + 0x42), be16r(LIST_EA + 0x40), be16r(LIST_EA + 0x52), be16r(LIST_EA + 0x50), lanes_busy,
-           be16r(GATE_EA), be16r(LIST_EA + 0x0E), spurs_native_pm_consults(), g_finish_jobs, g_breaks, g_err_lowls, g_err_irq, g_err_stack, g_err_listcopy, g_err_overlap, g_race_published, g_stalls, g_lost_kicks, g_verified_kicks, g_flag_ready);
+           be16r(GATE_EA), be16r(LIST_EA + 0x0E), spurs_native_pm_consults(), g_finish_jobs, g_breaks, g_err_lowls, g_err_irq, g_err_stack, g_err_listcopy, g_err_overlap, g_race_published, g_stalls, g_lost_kicks, g_verified_kicks, g_flag_ready, skip_expected);
     fflush(stdout);
     if (native) spurs_wwsjm_print_stats();
     if (native && getenv("PS3RECOMP_SPURS_NATIVE_PM_SELF_SHADOW")) spurs_wwsjm_shadow_print();
