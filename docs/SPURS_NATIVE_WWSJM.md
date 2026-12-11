@@ -145,6 +145,37 @@ Unsupported behaviour is never skipped. What happens depends on where it is met:
   stops (exit 86) with the workload, lane, job and line. A half-run job cannot be handed to the
   lifted module, and leaving it would hang the PPU on its lane marker.
 
+## Skipping jobs for an A/B (`SPURS_SKIP_JOB_MODULES`)
+
+**Lab measurement only. It produces wrong frames and is never a player setting.**
+
+`SPURS_SKIP_JOB_MODULES=<ea>[,<ea>...]` (off when unset, read once; decimal or `0x` hex guest
+addresses, at most 16) names job modules by the guest address their set-0 copy is loaded from. A
+job of such a module goes through the manager as usual:
+
+- it is claimed;
+- it is staged, the module copy included;
+- it gets its job context and low local store;
+- its one finish is called (which may claim the next job);
+- it is retired;
+- its dependency counters are decremented, and their wakes and the ready rule are published.
+
+Only its code is never entered, so nothing the job writes itself is written: its outputs, and any
+label, flag or counter its own code sets. Jobs of other modules run unchanged, and the job list
+ends exactly as it would. The point is to price a job's work in an A/B run (the frame rate with
+and without it). The consumer of the skipped output sees stale data, and anything that waits on a
+value only the job's code writes (an RSX semaphore label, say) never sees it. Pair the arm with
+whatever releases that wait.
+
+- **Finding the addresses:** `SPURS_SKIP_JOB_MODULES=list` skips nothing and prints each distinct
+  module address once (`[wwsjm] job module 0x...`, at most 64), as its first job runs.
+- **Log:** at the first job, one `[wwsjm] SPURS_SKIP_JOB_MODULES` line lists the modules, and
+  each module's first skipped job is reported once. `skipped=` in the `[wwsjm]` counters line
+  counts them.
+- **Scope:** only this native run loop skips (`PS3RECOMP_SPURS_NATIVE_PM=1` or `check`). The
+  lifted policy module ignores the switch, and `[spurs-native-pm]` says so when the switch is
+  set under any other mode. After a withdrawal (see "Refusals") the lifted module runs every job.
+
 ## Shadow comparison
 
 With `PS3RECOMP_SPURS_NATIVE_PM=shadow`, the lifted module runs and owns every effect. The
@@ -213,6 +244,12 @@ real SPURS initializer, coordinator, five workers, policy runner, resolver, MFC 
   process stops (exit 86). In `1` the implementation withdraws once, nothing is held (every lane
   marker `0xFFFF`, N at the refused job, every earlier job retired exactly once), and the lifted
   module is dispatched on fresh contexts.
+- **Skipped jobs:** `native-skip` names one of the two fixture modules in
+  `SPURS_SKIP_JOB_MODULES` (modes `1` and `check`). Its jobs never run and their outputs stay
+  unwritten, every other job runs once, and the lists end as in the plain run: all 73 jobs are
+  retired, with every decrement, the wake, the gate, the switch and the second workload's flag.
+  `list` names both fixture modules once each and skips nothing. The lifted module (`shadow`)
+  reports the switch as ignored.
 - **`--mutants`:** nine run-loop breaks. They are a reservation loss ignored, a retire that
   drops the held job, decrements or the wake skipped, the parameter data pointer at the command
   portion, modules never reloaded, the tag counter kept across jobs, finish claiming nothing,
