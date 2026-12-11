@@ -67,7 +67,8 @@ static struct {
 } s_ac_notes;
 static void ac_notes_dump_locked(void);
 static void ac_calls_dump_locked(void);
-/* Preserve host error state for every public hook, including disabled paths. */
+/* Preserve host error state for every public hook, including disabled paths:
+ * an off chronology (ac_off) touches neither, so it has nothing to save. */
 #ifdef _WIN32
 #define AC_SAVE int ac_errno=errno; DWORD ac_last=GetLastError()
 #define AC_RESTORE do { errno=ac_errno; SetLastError(ac_last); } while(0)
@@ -128,6 +129,16 @@ static BOOL WINAPI ac_init(PINIT_ONCE once,PVOID arg,PVOID* out) {
 static int ac_enabled(void) {
     if(!AC_READY_LOAD(&s_ac.ready))InitOnceExecuteOnce(&s_ac.once,ac_init,NULL,NULL);
     return s_ac.enabled;
+}
+/* The disabled answer for the public hooks, before they save any error state.
+ * Off is decided once (at the first hook) and never changes, and every hook
+ * does nothing when it is off but clear its own token. Reading errno and the
+ * last error is a function call on some C runtimes (the MSVC one: a
+ * fiber-local lookup), and the PPU call-span and sleep hooks run on every
+ * selected dispatch and guest sleep, so an off chronology must cost a load. */
+static int ac_off(void) {
+    if(!AC_READY_LOAD(&s_ac.ready)) { AC_SAVE;InitOnceExecuteOnce(&s_ac.once,ac_init,NULL,NULL);AC_RESTORE; }
+    return !s_ac.enabled;
 }
 /* All registry/record accesses are serialized. This lock NEVER protects audio
  * PCM, transfer execution, notification queues, or native scheduling state. */
@@ -190,8 +201,9 @@ static uint32_t ac_nonzero(const uint8_t* data,uint32_t bytes) {
     for(uint32_t i=0;i+4<=bytes;i+=4) { uint32_t w=((uint32_t)data[i]<<24)|((uint32_t)data[i+1]<<16)|((uint32_t)data[i+2]<<8)|data[i+3];nz+=(w&0x7FFFFFFFu)!=0; }
     return nz;
 }
-int audio_chronology_enabled(void) { AC_SAVE;int yes=ac_active();AC_RESTORE;return yes; }
+int audio_chronology_enabled(void) { if(ac_off())return 0;AC_SAVE;int yes=ac_active();AC_RESTORE;return yes; }
 void audio_chronology_port(unsigned port,uint32_t ea,uint32_t channels,uint32_t blocks,int active) {
+    if(ac_off())return;
     AC_SAVE;
     if(ac_enabled() && port<AC_PORTS) {
         ac_lock();ac_port* p=&s_ac.ports[port];uint64_t epoch=p->epoch+1;memset(p,0,sizeof *p);p->epoch=epoch;
@@ -204,6 +216,7 @@ void audio_chronology_port(unsigned port,uint32_t ea,uint32_t channels,uint32_t 
     AC_RESTORE;
 }
 void audio_chronology_consume(unsigned port,unsigned stage,uint64_t index,const uint8_t* data,uint32_t bytes,uint64_t guest_index) {
+    if(ac_off())return;
     AC_SAVE;
     if(ac_active() && port<AC_PORTS && stage<4) {
         ac_lock();uint64_t now=ac_now();ac_port* p=&s_ac.ports[port];
@@ -223,7 +236,7 @@ void audio_chronology_dma_begin(audio_chronology_dma_token* t,uint64_t ea,uint32
     /* Runs on every SPU DMA. Only the one-time init and the active path can
      * touch errno or the last error, so only those are bracketed; the
      * inactive path is plain loads. */
-    if(!AC_READY_LOAD(&s_ac.ready)) { AC_SAVE;InitOnceExecuteOnce(&s_ac.once,ac_init,NULL,NULL);AC_RESTORE; }
+    if(ac_off())return;
     if(!(ac_active() && (cmd&0x20) && !(cmd&0x40) && size && ea<=0xFFFFFFFFull && size<=0x100000000ull-ea))return;
     AC_SAVE;
     {
@@ -258,6 +271,7 @@ void audio_chronology_dma_after(audio_chronology_dma_token* t,const uint8_t* des
     AC_RESTORE;
 }
 void audio_chronology_dma_end(const audio_chronology_dma_token* t,const void* ctx,uint32_t spu,uint32_t pc,uint32_t lsa,uint32_t cmd,int rc,unsigned copied) {
+    if(ac_off())return;
     AC_SAVE;
     if(t->port>=0 && t->port<AC_PORTS && ac_active()) {
         ac_lock();uint64_t now=ac_now();
@@ -273,6 +287,7 @@ void audio_chronology_dma_end(const audio_chronology_dma_token* t,const void* ct
     AC_RESTORE;
 }
 void audio_chronology_backend(uint32_t before,uint32_t after,int rc,uint32_t frames) {
+    if(ac_off())return;
     AC_SAVE;if(ac_active()) { ac_lock();uint64_t now=ac_now();if(ac_window_locked(now)) {
         ac_record r={0};r.kind=AC_BACKEND;r.us=now;r.port=~0u;r.arg0=before;r.arg1=after;r.size=frames;r.rc=rc;
         r.value=s_ac.previous_submit?now-s_ac.previous_submit:0;s_ac.previous_submit=now;if(r.value>s_ac.max_interval)s_ac.max_interval=r.value;
@@ -280,9 +295,11 @@ void audio_chronology_backend(uint32_t before,uint32_t after,int rc,uint32_t fra
     }ac_unlock(); }AC_RESTORE;
 }
 void audio_chronology_notify(uint32_t queue,uint64_t key,int rc) {
+    if(ac_off())return;
     AC_SAVE;if(ac_active()) { ac_lock();uint64_t now=ac_now();if(ac_window_locked(now)) { ac_record r={0};r.kind=AC_NOTIFY;r.us=now;r.port=~0u;r.arg0=queue;r.arg1=key;r.rc=rc;ac_record_locked(&r); }ac_unlock(); }AC_RESTORE;
 }
 void audio_chronology_api(unsigned kind,unsigned port,uint64_t requested,uint64_t counter,uint64_t result,int rc) {
+    if(ac_off())return;
     AC_SAVE;if(ac_active() && kind<2) { ac_lock();uint64_t now=ac_now();if(ac_window_locked(now) && s_ac.api_count[kind]<16) {
         s_ac.api_count[kind]++;ac_record r={0};r.kind=AC_API;r.us=now;r.port=port;r.cmd=kind;r.arg0=requested;r.arg1=counter;r.value=result;r.rc=rc;
         if(port<AC_PORTS) { ac_port* p=&s_ac.ports[port];r.epoch=p->epoch;r.ea=p->ea;r.size=p->block_bytes;if(p->blocks && counter!=AC_UNKNOWN)r.index=counter%p->blocks; }
@@ -305,7 +322,9 @@ static void ac_calls_dump_locked(void) {
 }
 static void ac_call_drop(void) { if(s_ac_calls.dropped!=~0u)s_ac_calls.dropped++; }
 void audio_chronology_call_begin(audio_chronology_call_token* t,const void* context,uint32_t target,uint32_t depth) {
-    AC_SAVE;t->serial=0;
+    t->serial=0;
+    if(ac_off())return;
+    AC_SAVE;
     if(ac_active() && s_ac_calls.target && target==s_ac_calls.target) {
         ac_lock();uint64_t now=ac_now();
         if(ac_window_locked(now)) {
@@ -327,7 +346,9 @@ void audio_chronology_call_begin(audio_chronology_call_token* t,const void* cont
     AC_RESTORE;
 }
 void audio_chronology_call_end(audio_chronology_call_token* t,unsigned abnormal) {
-    AC_SAVE;uint64_t token=t->serial;t->serial=0;
+    uint64_t token=t->serial;t->serial=0;
+    if(!token)return;   /* no admitted span: nothing below runs */
+    AC_SAVE;
     if(token && s_ac_notes.enabled)memcpy(ac_note_scope,t->previous_note_scope,sizeof ac_note_scope);
     if(token && ac_active()) {
         ac_lock();uint64_t now=ac_now();
@@ -355,7 +376,9 @@ static void ac_note_identity(ac_note_record* r,uint64_t now) {
     r->us=now;r->run=ac_note_scope[0];r->span=ac_note_scope[1];r->ctx=ac_note_scope[2];r->thread=ac_note_scope[3];
 }
 void audio_chronology_wait_begin(audio_chronology_wait_token* t,uint64_t requested) {
-    AC_SAVE;t->serial=0;
+    t->serial=0;
+    if(ac_off())return;
+    AC_SAVE;
     if(ac_note_admitted()) {
         ac_lock();uint64_t now=ac_now();
         if(ac_window_locked(now) && ac_note_room()) {
@@ -368,6 +391,7 @@ void audio_chronology_wait_begin(audio_chronology_wait_token* t,uint64_t request
     AC_RESTORE;
 }
 void audio_chronology_wait_end(const audio_chronology_wait_token* t,int host_rc,int host_errno) {
+    if(!t->serial)return;   /* begin admitted no note: nothing below runs */
     AC_SAVE;
     if(t->serial && ac_active() && s_ac_notes.enabled) {
         ac_lock();uint64_t now=ac_now();
@@ -381,6 +405,7 @@ void audio_chronology_wait_end(const audio_chronology_wait_token* t,int host_rc,
     AC_RESTORE;
 }
 void audio_chronology_workload(uint64_t spurs,uint32_t wid,uint64_t info,int32_t rc,uint32_t contention,uint32_t ready,uint32_t idle) {
+    if(ac_off())return;
     AC_SAVE;
     if(ac_note_admitted()) {
         ac_lock();uint64_t now=ac_now();
@@ -395,11 +420,13 @@ void audio_chronology_workload(uint64_t spurs,uint32_t wid,uint64_t info,int32_t
 }
 /* No guest/context access: callers pass already-observed scalar values. */
 uint64_t audio_chronology_scalar_scope(void) {
+    if(ac_off())return 0;
     AC_SAVE;uint64_t span=0;
     if(ac_note_admitted() && s_ac_notes.scalar_enabled)span=ac_note_scope[1];
     AC_RESTORE;return span;
 }
 uint64_t audio_chronology_scalar(uint64_t token,uint32_t tag,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3) {
+    if(ac_off())return 0;
     AC_SAVE;uint64_t recorded=0;
     if(ac_note_admitted() && s_ac_notes.scalar_enabled) {
         ac_lock();uint64_t now=ac_now();
@@ -426,6 +453,7 @@ static void ac_notes_dump_locked(void) {
     }
 }
 void audio_chronology_poll(void) {
+    if(ac_off())return;
     AC_SAVE;
     if(ac_enabled() && !InterlockedCompareExchange(&s_ac.finished,0,0)) {
         uint64_t now=ac_now();
@@ -436,5 +464,5 @@ void audio_chronology_poll(void) {
     }
     AC_RESTORE;
 }
-void audio_chronology_finish(void) { AC_SAVE;if(ac_enabled()) { ac_lock();ac_dump_locked("shutdown");ac_unlock(); }AC_RESTORE; }
+void audio_chronology_finish(void) { if(ac_off())return;AC_SAVE;if(ac_enabled()) { ac_lock();ac_dump_locked("shutdown");ac_unlock(); }AC_RESTORE; }
 #endif
