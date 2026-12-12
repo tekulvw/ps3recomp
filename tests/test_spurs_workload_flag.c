@@ -7,6 +7,9 @@
 #define WaitForSingleObject(h, ms) (WAIT_OBJECT_0)
 #define CloseHandle(h) (TRUE)
 #include "../libs/spurs/cellSpurs.c"
+/* The SPURS latency statistics cellSpurs reports to (inert unless set); they
+ * live in spurs_policy.c, which this fixture does not link. */
+#include "../runtime/spu/spurs_latency.inc"
 #include <assert.h>
 
 uint8_t* vm_base;
