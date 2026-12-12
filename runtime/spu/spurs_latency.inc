@@ -36,21 +36,26 @@ void spurs_lat_init(void)
     o.spin_us = sl_env_int("SPURS_WORKER_SPIN_US");
     o.spin_ppu = sl_env_int("SPURS_WORKER_SPIN_PPU") ? 1 : 0;
     o.poll_wake = sl_env_int("SPURS_POLL_WAKE") ? 1 : 0;
-    o.ready_skip_same = sl_env_int("SPURS_READY_SKIP_SAME") ? 1 : 0;
+    const int fast = sl_env_int("SPURS_JOB_FAST") ? 1 : 0;
+    o.ready_skip_same = fast || sl_env_int("SPURS_READY_SKIP_SAME") ? 1 : 0;
+    o.kick_if_sleeping = fast || sl_env_int("SPURS_KICK_IF_SLEEPING") ? 1 : 0;
+    o.module_keep = fast || sl_env_int("SPURS_MODULE_KEEP") ? 1 : 0;
     o.track_ppu = o.stats || o.spin_ppu || o.poll_wake;
     o.init = 1;
     /* Two threads may race here; both compute the same values. */
     static int s_said;
     if (!__atomic_exchange_n(&s_said, 1, __ATOMIC_ACQ_REL) &&
-        (o.stats || o.spin_us || o.spin_ppu || o.poll_wake || o.ready_skip_same))
+        (o.stats || o.spin_us || o.spin_ppu || o.poll_wake || o.ready_skip_same || o.kick_if_sleeping || o.module_keep))
         fprintf(stderr, "[spurs-lat] SPURS_JOB_LATENCY_STATS=%d SPURS_WORKER_SPIN_US=%d SPURS_WORKER_SPIN_PPU=%d "
-                        "SPURS_POLL_WAKE=%d SPURS_READY_SKIP_SAME=%d\n",
-                o.stats, o.spin_us, o.spin_ppu, o.poll_wake, o.ready_skip_same);
+                        "SPURS_POLL_WAKE=%d SPURS_READY_SKIP_SAME=%d SPURS_KICK_IF_SLEEPING=%d SPURS_MODULE_KEEP=%d\n",
+                o.stats, o.spin_us, o.spin_ppu, o.poll_wake, o.ready_skip_same, o.kick_if_sleeping, o.module_keep);
     g_spurs_lat.stats = o.stats;
     g_spurs_lat.spin_us = o.spin_us;
     g_spurs_lat.spin_ppu = o.spin_ppu;
     g_spurs_lat.poll_wake = o.poll_wake;
     g_spurs_lat.ready_skip_same = o.ready_skip_same;
+    g_spurs_lat.kick_if_sleeping = o.kick_if_sleeping;
+    g_spurs_lat.module_keep = o.module_keep;
     g_spurs_lat.track_ppu = o.track_ppu;
     static int s_atexit;
     if (o.stats && !__atomic_exchange_n(&s_atexit, 1, __ATOMIC_ACQ_REL)) atexit(spurs_lat_print_now);
@@ -151,7 +156,8 @@ void spurs_lat_record(int metric, uint64_t ns)
 }
 
 /* ---- counters ------------------------------------------------------------------ */
-enum { sl_C_DISPATCH, sl_C_SELF_DISPATCH, sl_C_READY_STORES, sl_C_READY_SKIPPED, sl_C_KICKS, sl_C_PASSES, sl_C_COUNT };
+enum { sl_C_DISPATCH, sl_C_SELF_DISPATCH, sl_C_READY_STORES, sl_C_READY_SKIPPED, sl_C_KICKS, sl_C_PASSES,
+       sl_C_WAKES, sl_C_MODULE_KEPT, sl_C_MODULE_STAGED, sl_C_COUNT };
 static uint64_t sl_s_c[sl_C_COUNT], sl_s_c_prev[sl_C_COUNT];
 static uint64_t sl_cdelta(int i)
 {
@@ -161,6 +167,10 @@ static uint64_t sl_cdelta(int i)
 }
 
 void spurs_lat_count_dispatch(int self) { __atomic_add_fetch(&sl_s_c[self ? sl_C_SELF_DISPATCH : sl_C_DISPATCH], 1, __ATOMIC_RELAXED); }
+void spurs_lat_count_event(int ev)
+{
+    if (ev >= 0 && ev < SPURS_LAT_EVENTS) __atomic_add_fetch(&sl_s_c[sl_C_WAKES + ev], 1, __ATOMIC_RELAXED);
+}
 void spurs_lat_count_ready(int skipped) { __atomic_add_fetch(&sl_s_c[skipped ? sl_C_READY_SKIPPED : sl_C_READY_STORES], 1, __ATOMIC_RELAXED); }
 
 static uint64_t sl_s_kick_ns[4];
@@ -377,10 +387,12 @@ static void sl_print_block(uint64_t now)
     sl_s_last_print = now;
     char buf[256];
     fprintf(stderr, "[spurs-lat] window=%.2fs kicks=%llu passes=%llu dispatches=%llu self_dispatches=%llu "
-                    "ready_stores=%llu ready_skipped=%llu\n",
+                    "ready_stores=%llu ready_skipped=%llu wakes=%llu module_kept=%llu module_staged=%llu\n",
             window, (unsigned long long)sl_cdelta(sl_C_KICKS), (unsigned long long)sl_cdelta(sl_C_PASSES),
             (unsigned long long)sl_cdelta(sl_C_DISPATCH), (unsigned long long)sl_cdelta(sl_C_SELF_DISPATCH),
-            (unsigned long long)sl_cdelta(sl_C_READY_STORES), (unsigned long long)sl_cdelta(sl_C_READY_SKIPPED));
+            (unsigned long long)sl_cdelta(sl_C_READY_STORES), (unsigned long long)sl_cdelta(sl_C_READY_SKIPPED),
+            (unsigned long long)sl_cdelta(sl_C_WAKES), (unsigned long long)sl_cdelta(sl_C_MODULE_KEPT),
+            (unsigned long long)sl_cdelta(sl_C_MODULE_STAGED));
     for (int i = 0; i < SPURS_LAT_METRICS; i++) {
         sl_lat_hist d;
         sl_lat_delta(&sl_s_m[i], &sl_s_m_prev[i], &d);

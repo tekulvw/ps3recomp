@@ -16,6 +16,11 @@
  *       job retires or a job dependency counter reaches zero.
  *   SPURS_READY_SKIP_SAME=1  the native job manager skips a ready-count store
  *       that would not change the byte.
+ *   SPURS_KICK_IF_SLEEPING=1  a request-line write wakes the SPURS coordinator
+ *       only while it sleeps (it rescans a pending kick before it sleeps).
+ *   SPURS_MODULE_KEEP=1  the native job manager does not stage a shareable
+ *       copy (a job module) whose bytes local store already holds.
+ *   SPURS_JOB_FAST=1  all three of the above.
  *
  * The packaged players clear inherited PS3RECOMP_*, PS3_*, SPU_*, RSX_* and
  * MAG_* variables, so these use the SPURS_ prefix. */
@@ -35,7 +40,9 @@ typedef struct {
     int spin_us;            /* SPURS_WORKER_SPIN_US */
     int spin_ppu;           /* SPURS_WORKER_SPIN_PPU */
     int poll_wake;          /* SPURS_POLL_WAKE */
-    int ready_skip_same;    /* SPURS_READY_SKIP_SAME */
+    int ready_skip_same;    /* SPURS_READY_SKIP_SAME (or SPURS_JOB_FAST) */
+    int kick_if_sleeping;   /* SPURS_KICK_IF_SLEEPING (or SPURS_JOB_FAST) */
+    int module_keep;        /* SPURS_MODULE_KEEP (or SPURS_JOB_FAST) */
     int track_ppu;          /* derived: stats || spin_ppu || poll_wake */
 } spurs_lat_options;
 
@@ -76,6 +83,9 @@ void spurs_lat_kick(unsigned inst);
 /* The coordinator of `inst` begins a pass at `now`. */
 void spurs_lat_pass(unsigned inst, uint64_t now);
 void spurs_lat_count_dispatch(int self);
+/* Event counters in the window line (statistics on only). */
+enum { SPURS_LAT_EV_WAKES = 0, SPURS_LAT_EV_MODULE_KEPT, SPURS_LAT_EV_MODULE_STAGED, SPURS_LAT_EVENTS };
+void spurs_lat_count_event(int ev);
 /* A sampler the SPURS kernel installs: per instance (up to 4), slots busy,
  * slots, and whether a requested workload waits with a slot idle. */
 typedef void (*spurs_lat_sampler_fn)(unsigned busy[4], unsigned slots[4], unsigned req_idle[4]);

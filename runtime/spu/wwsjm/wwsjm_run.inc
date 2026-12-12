@@ -108,7 +108,7 @@ static SRWLOCK s_wj_lock = SRWLOCK_INIT;
 static struct {
     unsigned long long runs, idle_runs, jobs, claims, nonjob_claims, retires, decrements, wakes,
         ready_writes, putllc_retries, polls, loads, load_skips, gathers, nops, set0_moved, index_watch,
-        verifies, verify_work, flag_polls, flag_entries, gather_overlaps, withdrawals, skipped;
+        verifies, verify_work, flag_polls, flag_entries, gather_overlaps, withdrawals, skipped, module_keeps;
 } s_wj_stats;
 #define WJ_COUNT(f, n) __atomic_add_fetch(&s_wj_stats.f, (unsigned long long)(n), __ATOMIC_RELAXED)
 
@@ -118,11 +118,11 @@ static void wj_print_stats(void)
 #define L(f) __atomic_load_n(&s_wj_stats.f, __ATOMIC_RELAXED)
     fprintf(stderr, "[wwsjm] runs=%llu idle=%llu jobs=%llu claims=%llu nonjob=%llu retires=%llu decrements=%llu "
             "wakes=%llu ready_writes=%llu putllc_retries=%llu polls=%llu loads=%llu resident_skips=%llu "
-            "gathers=%llu nops=%llu set0_moved=%llu index_watch=%llu verifies=%llu verify_work=%llu flag_polls=%llu flag_entries=%llu gather_overlaps=%llu withdrawals=%llu skipped=%llu\n",
+            "gathers=%llu nops=%llu set0_moved=%llu index_watch=%llu verifies=%llu verify_work=%llu flag_polls=%llu flag_entries=%llu gather_overlaps=%llu withdrawals=%llu skipped=%llu module_keeps=%llu\n",
             L(runs), L(idle_runs), L(jobs), L(claims), L(nonjob_claims), L(retires), L(decrements), L(wakes),
             L(ready_writes), L(putllc_retries), L(polls), L(loads), L(load_skips), L(gathers), L(nops),
             L(set0_moved), L(index_watch), L(verifies), L(verify_work), L(flag_polls), L(flag_entries), L(gather_overlaps),
-            L(withdrawals), L(skipped));
+            L(withdrawals), L(skipped), L(module_keeps));
 #undef L
     fflush(stderr);
 }
@@ -309,7 +309,13 @@ static void wj_ready_store(struct wj_run* r, unsigned wid, uint8_t value)
     uint8_t old[128], now[128];
     const spurs_lat_options* lat = spurs_lat_opt();
     int skipped = 0;
-    for (;;) {
+    /* With the skip, an atomic read of the byte decides it first: equal, the
+     * store would change nothing (linearised at this read), and no line
+     * transaction is needed at all. Not while an observer records the run. */
+    if (lat->ready_skip_same && wid < 16 && !(spu_pm_extras_on() && r->ctx->pm_observer) &&
+        __atomic_load_n(vm_base + r->spurs_ea + wid, __ATOMIC_ACQUIRE) == value)
+        skipped = 1;
+    while (!skipped) {
         wj_getllar(r, WJ_INST_LS, r->spurs_ea, old);
         if (wwsjm_ready_apply(old, wid, value, now) != WWSJM_OK) wj_fatal(r, "ready count of a workload >= 16", wid, value);
         /* SPURS_READY_SKIP_SAME=1: the byte already holds the value, so the
@@ -516,6 +522,22 @@ static void wj_stage(struct wj_run* r)
             if (l->skip) { WJ_COUNT(load_skips, 1); continue; }
             if (r->check && (l->bytes > WWSJM_CHUNK_BYTES || l->bytes % 16 || l->ls % 16 || l->ea % 16))
                 wj_fatal(r, "check: staged GET shape", l->ls, l->bytes);
+            /* SPURS_MODULE_KEEP=1 (or SPURS_JOB_FAST=1): a shareable copy (a
+             * job module) that local store already holds byte for byte -- the
+             * same module, left by this lane's previous run -- is not
+             * transferred again: the GET would write exactly these bytes. It
+             * also keeps the code residency the last load verified. Every run
+             * still checks the bytes, so a module changed in guest memory, or
+             * local store reused for anything else, is loaded as before. Not
+             * while an observer records the run (it would miss the GET). */
+            if (l->shareable && spurs_lat_opt()->module_keep && !(spu_pm_extras_on() && c->pm_observer) &&
+                (uint64_t)l->ea + l->bytes <= (ppu_vm_size ? ppu_vm_size : UINT64_C(0x100000000)) &&
+                !memcmp(c->ls + l->ls, vm_base + l->ea, l->bytes)) {
+                WJ_COUNT(module_keeps, 1);
+                if (g_spurs_lat.stats) spurs_lat_count_event(SPURS_LAT_EV_MODULE_KEPT);
+                continue;
+            }
+            if (l->shareable && g_spurs_lat.stats) spurs_lat_count_event(SPURS_LAT_EV_MODULE_STAGED);
             wj_mfc(c, MFC_GET_CMD, l->ls, l->ea, l->bytes, WJ_STAGE_TAG);
             issued = 1;
             WJ_COUNT(loads, 1);

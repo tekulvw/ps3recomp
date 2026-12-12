@@ -19,6 +19,9 @@ manager) and `runtime/syscalls/sys_timer.c` (`sys_timer_usleep`).
 | `SPURS_WORKER_SPIN_PPU=1` | An idle worker also keeps looking, up to 4 ms, while a PPU thread is in a sub-millisecond `usleep` poll. |
 | `SPURS_POLL_WAKE=1` | A sub-millisecond `sys_timer_usleep` returns as soon as a native-manager job retires or a job dependency counter reaches zero. |
 | `SPURS_READY_SKIP_SAME=1` | The native job manager does not store a ready count that already holds the value. |
+| `SPURS_KICK_IF_SLEEPING=1` | A request-line write wakes the SPURS coordinator only while it sleeps. |
+| `SPURS_MODULE_KEEP=1` | The native job manager does not stage a shareable copy (a job module) that local store already holds byte for byte. |
+| `SPURS_JOB_FAST=1` | The three switches above together. |
 | `SPURS_SELF_DISPATCH=1` | The same as `PS3RECOMP_SPURS_SELF_DISPATCH=1` (docs/SPURS_SCHEDULING.md): a worker whose policy module returns takes the next requested workload itself. |
 
 ## The path from a request to the PPU seeing it done
@@ -38,6 +41,7 @@ manager) and `runtime/syscalls/sys_timer.c` (`sys_timer_usleep`).
 
 ```
 [spurs-lat] window=5.00s kicks=… passes=… dispatches=… self_dispatches=… ready_stores=… ready_skipped=…
+            wakes=… module_kept=… module_staged=…
 [spurs-lat]   kick->pass         us n=… mean=… p50=… p90=… p99=… max=… total_ms=…
 [spurs-lat]   dispatch->run      us …
 [spurs-lat]   pm-run             us …      one policy-module dispatch
@@ -92,17 +96,58 @@ What to look for:
   check again. The early return happens only on SPU job progress. A title that used a short
   `usleep` for pacing would see shorter sleeps while jobs complete.
 - **Same-value ready skip.** The native manager republishes its ready count several times per job
-  (after each claim, in finish, after retire). A store-conditional of an unchanged byte changes no
-  guest data; skipping it saves a line transaction and the scheduler pass every request-line
-  write wakes. It is equivalent to the store landing just before the reservation read.
+  (in finish and after retire). A store-conditional of an unchanged byte changes no guest data. The
+  switch first reads the byte with one atomic load; when it already holds the value, no line
+  transaction happens at all (the store is linearised at that read). Otherwise the store runs as
+  before, and it is still skipped if the reservation read finds the value. Each skipped store
+  saves a GETLLAR and a PUTLLC on the SPURS instance line under the lock-line lock, and the two
+  coordinator kicks and the condition-variable broadcast every request-line commit makes. Not
+  while a policy-run observer records the run.
+- **Kick if sleeping.** Every commit to the request line used to broadcast the coordinator's
+  condition variable, a system call, even while the coordinator was mid-pass. With the switch the
+  waker publishes the kick and broadcasts only when the coordinator has said it is going to
+  sleep; the coordinator says so first, then takes any pending kick and rescans instead of
+  sleeping. A request is never left for the 1 ms timed pass that remains as the fallback.
+- **Module keep.** Each dispatch of the native manager starts with an empty residency table
+  (spec R6), so the first job of every run copies its module (about 100 KiB for MAG's geometry
+  job) into local store again, and the code residency is verified again at the next lookup. A
+  policy context stays resident per (instance, workload, SPU) in this runtime, so local store
+  usually still holds those bytes. With the switch, a shareable copy is compared with guest
+  memory first and not transferred when local store already holds exactly those bytes: the GET
+  would write the same bytes. A changed module or reused local store fails the comparison and
+  loads as before. Not while a policy-run observer records the run.
 
-## Tests and benchmark
+## Tests and benchmarks
 
 - `python3 tools/test_wwsjm_run.py` runs the native manager fixture with the statistics, worker
   spin, poll wake, ready skip and self-dispatch all on (modes `1` and `check`). The contract
   results and the list's end state must match the plain run; the statistics must time all 73
   jobs, show the gate, the PPU wait and the module rows, and skip same-value ready stores. The
-  plain native run must print no `[spurs-lat]` line.
+  plain native run must print no `[spurs-lat]` line. Two more arms run with `SPURS_JOB_FAST=1`
+  (modes `1` and `check`): the fixture's jobs check their module bytes, and its two modules share
+  one local-store address, so a module kept without its bytes matching fails them. `--mutants`
+  includes a keep without the comparison and a ready skip without the read.
+- `python3 tools/bench_wwsjm_jobs.py` (POSIX) measures the native manager's per-job cost for
+  geometry-shaped jobs (a 96 KiB module, a six-piece gather, a work buffer) that a stand-in native
+  payload handler completes (get buffer twice, release, finish), with MAG's compiled runtime
+  switches, on 1 and 5 lanes, with 9-job runs (MAG's lists average about 9 jobs a dispatch) and
+  long runs. It reports the policy-module busy time per job (worker time inside the manager, from
+  the latency statistics every arm runs with) and the wall lane time per job (which also holds
+  the waits for a dispatch). Apple M-series Mac, 2026-12-12, busy ns per job:
+
+  | arm | 1 lane, 9 jobs/run | 5 lanes, 9 jobs/run | 1 lane, long runs | 5 lanes, long runs |
+  |---|---:|---:|---:|---:|
+  | baseline | 2972 | 8213 | 2487 | 15165 |
+  | `SPURS_READY_SKIP_SAME=1` | 1522 | 4691 | 766 | 3349 |
+  | `+ SPURS_KICK_IF_SLEEPING=1` | 1501 | 4605 | 780 | 3428 |
+  | `SPURS_MODULE_KEEP=1` | 3031 | 8727 | 2537 | 15132 |
+  | `SPURS_JOB_FAST=1` | 1649 | 5127 | 780 | 3571 |
+
+  The ready-count stores dominate. Module keep kept 119,970 of 120,000 module chunk copies but
+  saved nothing here: on this machine the comparison costs about what the copy does, and the
+  stand-in handler never makes the code-residency check that a fresh load sends through a second
+  comparison in game. The five-lane rows are one list contended by five lanes of empty jobs, an
+  upper bound on contention.
 - `python3 tools/bench_spurs_wake.py [--iters N] [--think lo:hi] [--poll-us P] [--rounds R]
   [--stats]` (POSIX) measures the request-to-PPU-notices round trip through the real kernel,
   workers and policy runner with a manufactured policy module, under each switch, and the CPU

@@ -482,6 +482,7 @@ static struct SpursInst {
     char prefix[16];
     int kernel_live, stopping, starting;
     int kick;   /* an SPU committed the request line since the coordinator's last pass */
+    int coord_sleeping;   /* SPURS_KICK_IF_SLEEPING: the coordinator is (about to be) in its wait */
     SRWLOCK lock;
     CONDITION_VARIABLE wake;
     HANDLE coordinator;
@@ -509,6 +510,19 @@ static SRWLOCK s_inst_directory_lock = SRWLOCK_INIT;
  * with no lock-line lock held. */
 static int s_diag_on;
 static void spurs_diag_line_commit(struct SpursInst* si, u32 ea);
+/* SPURS_KICK_IF_SLEEPING=1 (or SPURS_JOB_FAST=1; off by default): a request
+ * only wakes the coordinator while it sleeps. The kick is published first and
+ * the coordinator rescans a pending kick after it says it sleeps, so a request
+ * is never left for the timed pass. Without it every request-line write (two
+ * or three per job from the native job manager) broadcasts the coordinator's
+ * condition variable, a system call even while it is mid-pass. */
+static void spurs_coordinator_kick(struct SpursInst* si)
+{
+    __atomic_store_n(&si->kick, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&si->coord_sleeping, __ATOMIC_SEQ_CST)) return;
+    if (g_spurs_lat.stats) spurs_lat_count_event(SPURS_LAT_EV_WAKES);
+    WakeAllConditionVariable(&si->wake);
+}
 static void spurs_line_committed(uint32_t line)
 {
     for (int i = 0; i < MAX_SPURS_INST; i++) {
@@ -519,7 +533,9 @@ static void spurs_line_committed(uint32_t line)
             spurs_diag_line_commit(si, ea);
         if (!ea || (ea & ~127u) != line || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE)) continue;
         if (g_spurs_lat.stats) spurs_lat_kick((unsigned)i);
+        if (g_spurs_lat.kick_if_sleeping) { spurs_coordinator_kick(si); continue; }
         __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
+        if (g_spurs_lat.stats) spurs_lat_count_event(SPURS_LAT_EV_WAKES);
         WakeAllConditionVariable(&si->wake);
     }
 }
@@ -542,10 +558,13 @@ static void spurs_request_line_written(void* opaque)
     struct SpursInst* si = (struct SpursInst*)opaque;
     if (t_spurs_scheduler_write) return;
     if (g_spurs_lat.stats) spurs_lat_kick((unsigned)(si - s_inst));
+    if (g_spurs_lat.kick_if_sleeping) { spurs_coordinator_kick(si); return; }
     /* A pending kick has its wake already: the coordinator either sleeps
      * with that wake on its way or checks the kick before it sleeps again. */
-    if (!__atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL))
+    if (!__atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL)) {
+        if (g_spurs_lat.stats) spurs_lat_count_event(SPURS_LAT_EV_WAKES);
         WakeAllConditionVariable(&si->wake);
+    }
 }
 static void spurs_commit_hook(uint32_t line)
 {
@@ -2950,6 +2969,12 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             nanosleep(&ts, NULL);
 #endif
             AcquireSRWLockExclusive(&si->lock);
+        } else if (g_spurs_lat.kick_if_sleeping) {
+            /* say we sleep, then look for a kick published before that */
+            __atomic_store_n(&si->coord_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (!__atomic_exchange_n(&si->kick, 0, __ATOMIC_SEQ_CST))
+                SleepConditionVariableSRW(&si->wake, &si->lock, 1, 0);
+            __atomic_store_n(&si->coord_sleeping, 0, __ATOMIC_SEQ_CST);
         } else {
             SleepConditionVariableSRW(&si->wake, &si->lock, 1, 0);
         }
@@ -3004,6 +3029,7 @@ static void spurs_wake_all_workers(struct SpursInst* si)
 static s32 spurs_scheduler_start(struct SpursInst* si)
 {
     si->stopping = 0; si->cursor = si->pass_no = 0;
+    (void)spurs_lat_opt();   /* the latency switches, read before any hook below can run */
     { extern void (*g_spu_line_commit_hook)(uint32_t);
       g_spu_line_commit_hook = spurs_commit_hook;
               extern void (*g_host_line_write_hook)(uint32_t);
