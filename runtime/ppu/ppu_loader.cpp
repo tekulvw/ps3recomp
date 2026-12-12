@@ -2554,8 +2554,9 @@ typedef void (*ppu_fn)(ppu_context*);
 #define PPU_HASH_SIZE (1u << PPU_HASH_BITS)
 #define PPU_HASH_MASK (PPU_HASH_SIZE - 1)
 
-static uint32_t g_addr[PPU_HASH_SIZE];
-static ppu_fn   g_fn[PPU_HASH_SIZE];
+/* One slot holds the address and the function, so a lookup's probe reads one
+ * host cache line instead of one in each of two parallel arrays. */
+static struct ppu_fn_slot { uint32_t addr; ppu_fn fn; } g_fn_slots[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
@@ -2565,8 +2566,8 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) { g_fn[i] = fn; return; }   /* overwrite */
+        if (g_fn_slots[i].fn == nullptr) { g_fn_slots[i].addr = a; g_fn_slots[i].fn = fn; g_fn_count++; return; }
+        if (g_fn_slots[i].addr == a) { g_fn_slots[i].fn = fn; return; }   /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2586,7 +2587,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
 {
     if (!g_inv_n) {
         for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
-            if (g_fn[i]) { g_inv[g_inv_n].host = (void*)g_fn[i]; g_inv[g_inv_n].guest = g_addr[i]; g_inv_n++; }
+            if (g_fn_slots[i].fn) { g_inv[g_inv_n].host = (void*)g_fn_slots[i].fn; g_inv[g_inv_n].guest = g_fn_slots[i].addr; g_inv_n++; }
         /* insertion-sort-free: qsort by host ptr */
         qsort(g_inv, g_inv_n, sizeof(g_inv[0]),
               [](const void* a, const void* b) -> int {
@@ -2607,8 +2608,9 @@ static ppu_fn ppu_lookup(uint32_t a)
 {
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) return nullptr;
-        if (g_addr[i] == a) return g_fn[i];
+        const ppu_fn_slot& slot = g_fn_slots[i];
+        if (slot.fn == nullptr) return nullptr;
+        if (slot.addr == a) return slot.fn;
         i = (i + 1) & PPU_HASH_MASK;
     }
     return nullptr;
@@ -2919,6 +2921,50 @@ extern "C" void ppu_dump_bctrl_ring(uint32_t thread_id, const char* tag)
  * half restores from the wrong frame -- hands its caller garbage in a register
  * the caller trusts, and the damage surfaces far away as a "vtable used as an
  * object" or a double-allocated heap block. Reports the target once each. */
+/* Run a resolved indirect-call target: the recursion-depth guard, the vcall
+ * stack, the call span, the call and its trampoline chain. Returns 0, having
+ * called nothing, when the depth guard refuses. Shared by the full dispatcher
+ * and its fast path, so both run a target identically. */
+static inline int ps3_indirect_run(ppu_context* ctx, uint32_t addr, ppu_fn fn)
+{
+    /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
+     * chain that never converges) can dispatch recursively without bound
+     * and blow the host stack. Cap the depth, log once, then unwind. */
+    int& s_depth = g_dispatch_depth;
+    if (s_depth > 4000) {
+        static int warned = 0;
+        if (PS3_LOG_FIRST(warned, 8))
+            fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
+        return 0;
+    }
+    s_depth++;
+    struct depth_scope { int& value; ~depth_scope() { --value; } } depth_guard{s_depth};
+    /* PPU_TOCFIX: the dispatched function's TOC (r2) is the OPD toc we were
+     * called with. Tail-call trampoline links (`b target`) are intra-module, so
+     * they must all run with THIS same r2. A link that does a cross-module call
+     * and then restores r2 from a stale [r1+0x28] frame slot (shared across the
+     * tail-call chain) can leave r2 corrupted for the next link -> the metaclass
+     * deserializer ran with a wrong TOC -> garbage globals -> abort. Re-pin r2
+     * to the dispatched toc before each link so the chain stays consistent. */
+    uint32_t _toc0 = (uint32_t)ctx->gpr[2];
+    static int _tf=-1; if(_tf<0)_tf=getenv("PPU_TOCFIX")?1:0;
+    if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
+    g_vcall_sp++;
+    struct vcall_scope { ~vcall_scope() { if (g_vcall_sp > 0) --g_vcall_sp; } };
+    { vcall_scope vcall_guard;
+    ppu_call_span_scope call_span(ctx,addr);
+    fn(ctx);
+    while (g_trampoline_fn) {
+        void (*tf)(void*) = g_trampoline_fn;
+        g_trampoline_fn = 0;
+        if (_tf) ctx->gpr[2] = _toc0;
+        tf(ctx);
+    }
+    call_span.complete();
+    }
+    return 1;
+}
+
 static void ps3_indirect_call_impl(ppu_context* ctx);
 /* The impl declares these at block scope; outside an extern "C" function that
  * would give them C++ linkage, so pin it here. */
@@ -2975,8 +3021,52 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
 static PPU_THREAD_LOCAL uint32_t g_icall_target;
 static PPU_THREAD_LOCAL int      g_icall_target_set;
 extern "C" void ps3_indirect_call(ppu_context* ctx);
+
+/* The fast path. With no dispatch diagnostic armed (none of the variables
+ * below in the environment and no output trace), the full dispatcher does
+ * nothing for a nonzero target that resolves to a lifted function except set
+ * g_active_ctx and run it (ps3_indirect_run); every check it makes first is a
+ * diagnostic that is off. The fast path does exactly that and nothing else,
+ * without the full dispatcher's frame (several kilobytes of diagnostic buffers
+ * and a stack canary) and its dozen environment latches. A null target, an
+ * unresolved one, or any armed diagnostic takes the full dispatcher unchanged.
+ * Decided once, at the first indirect call, as the latches it replaces are. */
+static int ps3_icall_plain_init(void)
+{
+    static const char* const vars[] = {
+        "PPU_CSCHECK", "PS3_ICALL_GATE", "BCTRL_RING", "PS3_BREADCRUMB", "PPU_TOCWATCH",
+        "PS3_CALLTRACE", "PS3_CALLTRACE_LR", "PS3_CALLTRACE_TO", "PS3_CALLTRACE_FROM",
+        "PS3_CALLTRACE_R5", "FLOW_FORCE_RTCFG", "SPURS_TRACE", "PS3_PRX_CALLTRACE",
+        "PPU_RETWATCH", 0 };
+    for (int i = 0; vars[i]; i++) if (getenv(vars[i])) return 0;
+    return ps3_output_trace_enabled() ? 0 : 1;
+}
+static inline int ps3_icall_plain(void)
+{
+    static int plain = -1;
+    if (__builtin_expect(plain < 0, 0)) plain = ps3_icall_plain_init();
+    return plain;
+}
+static inline int ps3_icall_fast(ppu_context* ctx, uint32_t addr)
+{
+    if (addr == 0) return 0;
+    const ppu_fn fn = ppu_lookup(addr);
+    if (!fn) return 0;
+    g_active_ctx = ctx;
+    (void)ps3_indirect_run(ctx, addr, fn);
+    return 1;
+}
+
 extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
 {
+    if (__builtin_expect(ps3_icall_plain(), 1)) {
+        if (ps3_icall_fast(ctx, target)) return;
+        /* Plain: the outer wrapper's diagnostics are off too. */
+        g_icall_target = target;
+        g_icall_target_set = 1;
+        ps3_indirect_call_impl(ctx);
+        return;
+    }
     g_icall_target = target;
     g_icall_target_set = 1;
     ps3_indirect_call(ctx);
@@ -2984,6 +3074,10 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
 
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
+    if (__builtin_expect(ps3_icall_plain(), 1)) {
+        if (!ps3_icall_fast(ctx, (uint32_t)ctx->ctr)) ps3_indirect_call_impl(ctx);
+        return;
+    }
     static int on = -1;
     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
     { static int hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;
@@ -3297,41 +3391,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         }
     }
     if (fn) {
-        /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
-         * chain that never converges) can dispatch recursively without bound
-         * and blow the host stack. Cap the depth, log once, then unwind. */
-        int& s_depth = g_dispatch_depth;
-        if (s_depth > 4000) {
-            static int warned = 0;
-            if (PS3_LOG_FIRST(warned, 8))
-                fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
-            return;
-        }
-        s_depth++;
-        struct depth_scope { int& value; ~depth_scope() { --value; } } depth_guard{s_depth};
-        /* PPU_TOCFIX: the dispatched function's TOC (r2) is the OPD toc we were
-         * called with. Tail-call trampoline links (`b target`) are intra-module, so
-         * they must all run with THIS same r2. A link that does a cross-module call
-         * and then restores r2 from a stale [r1+0x28] frame slot (shared across the
-         * tail-call chain) can leave r2 corrupted for the next link -> the metaclass
-         * deserializer ran with a wrong TOC -> garbage globals -> abort. Re-pin r2
-         * to the dispatched toc before each link so the chain stays consistent. */
-        uint32_t _toc0 = (uint32_t)ctx->gpr[2];
-        static int _tf=-1; if(_tf<0)_tf=getenv("PPU_TOCFIX")?1:0;
-        if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
-        g_vcall_sp++;
-        struct vcall_scope { ~vcall_scope() { if (g_vcall_sp > 0) --g_vcall_sp; } };
-        { vcall_scope vcall_guard;
-        ppu_call_span_scope call_span(ctx,addr);
-        fn(ctx);
-        while (g_trampoline_fn) {
-            void (*tf)(void*) = g_trampoline_fn;
-            g_trampoline_fn = 0;
-            if (_tf) ctx->gpr[2] = _toc0;
-            tf(ctx);
-        }
-        call_span.complete();
-        }
+        if (!ps3_indirect_run(ctx, addr, fn)) return;
         /* PPU_RETWATCH=<hex>: catch the first vcall(s) whose RETURN value (r3)
          * equals this, pinning the exact virtual method that produces the poison. */
         { static int64_t rw=-2; if(rw==-2){const char*e=getenv("PPU_RETWATCH"); rw=e?(int64_t)strtoul(e,0,16):-1;}

@@ -161,7 +161,10 @@ def runtime_driver():
     end=source.index('    /* Garbage virtual-call guard:',start)
     block=source[start:end]
     block=block.replace('static thread_local int s_depth = 0;', 'static thread_local int s_depth = 0; observed_depth=s_depth;')
-    return DRIVER.replace('// ACTUAL_ACTIVE_SCOPE',guard).replace('// ACTUAL_DISPATCH_BLOCK',block)
+    # The block runs a resolved target through ps3_indirect_run (shared with the fast path).
+    start=source.index('static inline int ps3_indirect_run(ppu_context* ctx, uint32_t addr, ppu_fn fn)\n{')
+    run=source[start:source.index('\n}\n',start)+3].replace('ppu_fn fn','void (*fn)(ppu_context*)',1)
+    return DRIVER.replace('// ACTUAL_ACTIVE_SCOPE',guard+'\n'+run).replace('// ACTUAL_DISPATCH_BLOCK',block)
 
 
 def expect_invalid(action):

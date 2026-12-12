@@ -9,7 +9,7 @@ import argparse,os,subprocess,tempfile,json
 ROOT=Path(__file__).resolve().parents[1]
 def main():
  ap=argparse.ArgumentParser();ap.add_argument('--sanitize',action='store_true');ap.add_argument('--compiler',default='clang++');ap.add_argument('--dispatcher-source',type=Path);a=ap.parse_args()
- source=(a.dispatcher_source or ROOT/'runtime/ppu/ppu_loader.cpp').read_text();start=source.index('        { vcall_scope vcall_guard;')+len('        { vcall_scope vcall_guard;');end=source.index('        }\n        /* PPU_RETWATCH',start);body=source[start:end]
+ source=(a.dispatcher_source or ROOT/'runtime/ppu/ppu_loader.cpp').read_text();start=source.index('    { vcall_scope vcall_guard;',source.index('static inline int ps3_indirect_run('))+len('    { vcall_scope vcall_guard;');end=source.index('    }\n    return 1;\n}',start);body=source[start:end]
  fixture=(ROOT/'runtime/ppu/tests/test_ppu_call_spans.cpp').read_text().replace('/* ACTUAL_DISPATCH_BODY */',body)
  flags=['-std=c++17','-O2','-pthread','-I'+str(ROOT/'include'),'-I'+str(ROOT/'runtime')]
  if a.sanitize:flags+=['-fsanitize=undefined','-fno-sanitize-recover=all']
