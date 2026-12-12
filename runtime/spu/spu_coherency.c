@@ -1216,29 +1216,44 @@ static const spu_coh_ops s_cohv_ops = {
 
 /* No locks are held across line pieces. A host section may own one of them;
  * reacquiring that nonrecursive ownership would deadlock. Naturally aligned loads up to16 bytes
- * never cross a line, while unaligned loads promise only per-line observation. */
+ * never cross a line, while unaligned loads promise only per-line observation.
+ *
+ * errno is preserved. Only a wait for a line can reach code that may touch it
+ * (a yield, a parked mutex, a statistic), so it is saved only around waits:
+ * errno is a function call on some C runtimes (on the MSVC one a fiber-local
+ * lookup that also saves and restores the last error), and this runs on every
+ * PPU load of a marked line. An uncontended line is taken with one attempt
+ * that only touches the line's word. */
 int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size)
 {
     if(!src||!dst||!size||size>16u||(uint64_t)ea+size>0x100000000ull)return -1;
-    const int saved_errno=errno;
     if(!cohv_on()) {
-        const int acquire=ps3_spu_ppu_read_marked(ea,size)&&!t_lockline_owned;
-        if(acquire)spu_lockline_lock();
-        memcpy(dst,src,size);
-        if(acquire)spu_lockline_unlock();
-    } else {
-        for(uint32_t off=0;off<size;) {
-            const uint32_t a=ea+off,line=a&~127u;
-            uint32_t n=128u-(a&127u),index;
-            if(n>size-off)n=size-off;
-            const int acquire=spu_coh_is_reserved(a)&&!cohv_section_index(line,&index);
-            if(acquire)spu_cohv_lock(line);
-            memcpy((uint8_t*)dst+off,(const uint8_t*)src+off,n);
-            if(acquire)spu_cohv_unlock_unchanged(line);
-            off+=n;
+        if(ps3_spu_ppu_read_marked(ea,size)&&!t_lockline_owned) {
+            const int saved_errno=errno;
+            spu_lockline_lock();
+            memcpy(dst,src,size);
+            spu_lockline_unlock();
+            errno=saved_errno;
+        } else {
+            memcpy(dst,src,size);
         }
+        return 0;
     }
-    errno=saved_errno;return 0;
+    for(uint32_t off=0;off<size;) {
+        const uint32_t a=ea+off,line=a&~127u;
+        uint32_t n=128u-(a&127u),index;
+        if(n>size-off)n=size-off;
+        const int acquire=spu_coh_is_reserved(a)&&!cohv_section_index(line,&index);
+        if(acquire&&!spu_cohv_try_lock(line)) {
+            const int saved_errno=errno;
+            spu_cohv_lock(line);
+            errno=saved_errno;
+        }
+        memcpy((uint8_t*)dst+off,(const uint8_t*)src+off,n);
+        if(acquire)spu_cohv_unlock_unchanged(line);
+        off+=n;
+    }
+    return 0;
 }
 
 int spu_coh_versions_on(void) { return cohv_on(); }

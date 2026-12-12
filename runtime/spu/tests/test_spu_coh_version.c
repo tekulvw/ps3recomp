@@ -107,6 +107,20 @@ static void test_semantics(void)
           (uintptr_t)spu_cohv_word(L) - (uintptr_t)spu_cohv_word(N) >= 128u);
     CHECK(spu_cohv_word(L) != spu_cohv_word(L + 0x4000u));
 
+    TEST("try_lock owns a free line as spu_cohv_lock does, and fails on an owned one");
+    {
+        const uint32_t before = spu_cohv_count(L);
+        CHECK(spu_cohv_try_lock(L) == 1);
+        CHECK(__atomic_load_n(spu_cohv_word(L), __ATOMIC_RELAXED) & SPU_COHV_WRITING);
+        CHECK(spu_cohv_try_lock(L) == 0);
+        CHECK(spu_cohv_try_lock(N) == 1);           /* the neighbour is its own line */
+        spu_cohv_unlock_unchanged(N);
+        spu_cohv_unlock_unchanged(L);
+        CHECK(spu_cohv_count(L) == before);
+        CHECK(spu_cohv_try_lock(L) == 1);
+        CHECK(spu_cohv_unlock_written(L) == before + SPU_COHV_STEP);
+    }
+
     TEST("a store to a neighbouring line leaves the reservation alone");
     spu_getllar(&s, L);
     uint32_t v = 7;
@@ -478,6 +492,8 @@ int main(void)
     const char* dv = getenv("COHV_TEST_DIV");
     if (dv && atoi(dv) > 0) g_div = (unsigned)atoi(dv);
     spu_cohv_force(1);
+    TEST("try_lock before the table exists owns nothing and creates nothing");
+    CHECK(!spu_cohv_try_lock(EA_BASE) && __atomic_load_n(&s_table, __ATOMIC_RELAXED) == NULL);
     test_semantics();
     test_waiter_bit();
     test_torture_counters();

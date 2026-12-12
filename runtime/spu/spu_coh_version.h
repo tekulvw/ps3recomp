@@ -89,6 +89,12 @@ uint32_t spu_cohv_read_value(uint32_t ea, const void* p, unsigned size, uint64_t
 /* Own the line for a write. Waits for a writer in progress. Returns the count
  * the line had. */
 uint32_t spu_cohv_lock(uint32_t ea);
+
+/* One attempt at spu_cohv_lock with the same ownership on success: returns 1
+ * owning the line, 0 (owning nothing) when a writer holds it or the table does
+ * not exist yet. It only loads and compares-and-swaps the line's word, so it
+ * cannot reach a yield, a sleep, an allocation or a statistic. */
+int spu_cohv_try_lock(uint32_t ea);
 /* Own the line only if its count is still `count` (a store-conditional).
  * Returns 0, without waiting, when the count moved or another writer owns it:
  * either way the reservation is lost or about to be. */

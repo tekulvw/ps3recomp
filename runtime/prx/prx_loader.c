@@ -44,6 +44,17 @@ typedef struct {
 static prx_loaded_library* s_libraries;
 static uint32_t s_library_count, s_library_capacity, s_export_count;
 
+/* Registry generation: advanced under the writer lock by every registration or
+ * unregistration that changes the registry, before the lock is released. One
+ * generation therefore names one registry content, and a lookup made under the
+ * reader lock while the generation was G stays the answer for as long as the
+ * generation is G. Starts at 1 so a zeroed cache entry never matches. */
+static uint64_t s_export_generation = 1;
+static void export_generation_advance(void)
+{
+    __atomic_store_n(&s_export_generation, s_export_generation + 1, __ATOMIC_RELEASE);
+}
+
 static int export_compare(const void* a, const void* b)
 {
     const prx_loaded_export* x = (const prx_loaded_export*)a;
@@ -101,6 +112,7 @@ prx_registry_status prx_register_loaded_library(uint64_t owner, const char* name
     prx_loaded_library* lib = &s_libraries[s_library_count++];
     lib->owner = owner; memcpy(lib->name, name, name_length + 1);
     lib->exports = copy; lib->count = count; s_export_count += count;
+    export_generation_advance();
     EXPORT_WRITE_UNLOCK();
     return PRX_REG_OK;
 }
@@ -114,6 +126,7 @@ prx_registry_status prx_unregister_loaded_library(uint64_t owner)
         memmove(s_libraries + i, s_libraries + i + 1,
                 (s_library_count - i - 1) * sizeof(*s_libraries));
         --s_library_count;
+        export_generation_advance();
         EXPORT_WRITE_UNLOCK(); return PRX_REG_OK;
     }
     EXPORT_WRITE_UNLOCK(); return PRX_REG_NOT_FOUND;
@@ -140,13 +153,40 @@ uint32_t prx_resolve_library_export(const char* library, uint32_t nid, prx_expor
     EXPORT_READ_UNLOCK(); return result;
 }
 
-uint32_t prx_resolve_export(uint32_t nid)
+/* Every HLE import call asks this, with the shared lock and a binary search
+ * per loaded library, for the same few NIDs. Each thread keeps the answers it
+ * got, tagged with the registry generation they were found under; an answer
+ * is reused only while the generation is unchanged, so it is always the one a
+ * locked lookup would give (one taken just before any registration in
+ * progress, whose generation is not yet published). Misses included. */
+#if defined(_MSC_VER)
+#define PRX_THREAD_LOCAL __declspec(thread)
+#else
+#define PRX_THREAD_LOCAL __thread
+#endif
+#define PRX_EXPORT_CACHE_SIZE 256u   /* power of two */
+typedef struct { uint64_t generation; uint32_t nid, result; } prx_export_cache_entry;
+static PRX_THREAD_LOCAL prx_export_cache_entry t_export_cache[PRX_EXPORT_CACHE_SIZE];
+
+static uint32_t prx_resolve_export_locked(uint32_t nid, uint64_t* generation)
 {
     uint32_t result = 0;
     EXPORT_READ_LOCK();
     for (uint32_t i = s_library_count; i && !result; --i)
         result = library_find(&s_libraries[i-1], nid, PRX_EXPORT_FUNCTION);
+    *generation = s_export_generation;
     EXPORT_READ_UNLOCK(); return result;
+}
+
+uint32_t prx_resolve_export(uint32_t nid)
+{
+    const uint64_t generation = __atomic_load_n(&s_export_generation, __ATOMIC_ACQUIRE);
+    prx_export_cache_entry* e = &t_export_cache[(nid * 0x9E3779B1u) >> 24 & (PRX_EXPORT_CACHE_SIZE - 1u)];
+    if (e->generation == generation && e->nid == nid) return e->result;
+    uint64_t found_under;
+    const uint32_t result = prx_resolve_export_locked(nid, &found_under);
+    e->generation = found_under; e->nid = nid; e->result = result;
+    return result;
 }
 
 uint32_t prx_export_registry_count(void)
