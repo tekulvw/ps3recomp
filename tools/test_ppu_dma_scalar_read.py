@@ -123,9 +123,10 @@ with tempfile.TemporaryDirectory(prefix='ppu-dma-read-') as td:
   build=subprocess.run(['c++','-std=c++17',*flags,*inc,*defs,str(root/'runtime/ppu/ppu_loader.cpp'),str(p/'driver.cpp'),str(p/'lifted.cpp'),*objects,
     '-Wl,-dead_strip'if sys.platform=='darwin'else'-Wl,--gc-sections','-lm','-o',str(exe)],capture_output=True,text=True)
   assert build.returncode==0,build.stdout+build.stderr
-  for version in (False,True):
+  # PS3RECOMP_PPU_READ_SNAPSHOT=1 applies to version counters only.
+  for version,snapshot in ((False,False),(True,False),(True,True)):
    for width in ([args.width]if args.width else(1,2,4,8,16)):
-    run=subprocess.run([str(exe),str(width)],env=dict(env,PS3RECOMP_COH_VERSIONS=str(int(version))),capture_output=True,text=True,timeout=15)
-    print(f'fast={fast} versions={version}: '+run.stdout,end='',flush=True)
-    if run.returncode:failures.append((fast,version,width,run.stderr))
+    run=subprocess.run([str(exe),str(width)],env=dict(env,PS3RECOMP_COH_VERSIONS=str(int(version)),PS3RECOMP_PPU_READ_SNAPSHOT=str(int(snapshot))),capture_output=True,text=True,timeout=15)
+    print(f'fast={fast} versions={version} snapshot={snapshot}: '+run.stdout,end='',flush=True)
+    if run.returncode:failures.append((fast,version,snapshot,width,run.stderr))
  assert not failures,failures

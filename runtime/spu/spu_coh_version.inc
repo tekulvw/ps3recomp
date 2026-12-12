@@ -301,6 +301,41 @@ uint32_t spu_cohv_read_value(uint32_t ea, const void* p, unsigned size, uint64_t
     return count;
 }
 
+int spu_cohv_try_read(uint32_t ea, const void* p, void* dst, unsigned size)
+{
+    const uintptr_t a = (uintptr_t)p;
+    if (size == 16) { if (a & 7u) return 0; }
+    else if ((size != 1 && size != 2 && size != 4 && size != 8) || (a & (size - 1u))) return 0;
+    if ((ea & 127u) + size > 128u) return 0;
+    uint32_t* t = __atomic_load_n(&s_table, __ATOMIC_ACQUIRE);
+    if (!t) return 0;
+    uint32_t* w = t + cohv_slot(ea);
+    /* The snapshot reader of the ordering note, for one aligned value: the
+     * same two loads and fence as spu_cohv_read_value. */
+    const uint32_t v1 = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+    if (v1 & SPU_COHV_WRITING) return 0;
+    uint64_t lo = 0, hi = 0;
+    switch (size) {
+    case 1:  lo = __atomic_load_n((const uint8_t*)p, __ATOMIC_RELAXED); break;
+    case 2:  lo = __atomic_load_n((const uint16_t*)p, __ATOMIC_RELAXED); break;
+    case 4:  lo = __atomic_load_n((const uint32_t*)p, __ATOMIC_RELAXED); break;
+    default: lo = __atomic_load_n((const uint64_t*)p, __ATOMIC_RELAXED);
+             if (size == 16) hi = __atomic_load_n((const uint64_t*)p + 1, __ATOMIC_RELAXED);
+             break;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const uint32_t v2 = __atomic_load_n(w, __ATOMIC_RELAXED);
+    if ((v1 ^ v2) & ~SPU_COHV_WAITERS) return 0;
+    switch (size) {   /* host byte order in, host byte order out: a raw copy */
+    case 1:  { const uint8_t  v = (uint8_t)lo;  memcpy(dst, &v, 1); break; }
+    case 2:  { const uint16_t v = (uint16_t)lo; memcpy(dst, &v, 2); break; }
+    case 4:  { const uint32_t v = (uint32_t)lo; memcpy(dst, &v, 4); break; }
+    case 8:  memcpy(dst, &lo, 8); break;
+    default: memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); break;
+    }
+    return 1;
+}
+
 /* ---------------------------------------------------------------------------
  * Ownership
  * -------------------------------------------------------------------------*/

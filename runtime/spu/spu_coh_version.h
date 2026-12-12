@@ -86,6 +86,17 @@ uint32_t spu_cohv_read_line(uint32_t ea, const void* line, void* dst);
  * Returns the count; *value receives the raw (guest byte order) bits. */
 uint32_t spu_cohv_read_value(uint32_t ea, const void* p, unsigned size, uint64_t* value);
 
+/* One lock-free attempt at a snapshot of `size` bytes at host address p inside
+ * ea's line (size 1, 2, 4 or 8 naturally aligned, or 16 at an 8-byte-aligned
+ * address; the bytes must not cross the line). Copies them to dst and returns 1
+ * when no writer owned the line and its count did not move across the copy:
+ * dst then holds exactly the bytes of the line as of that count, as a reader
+ * holding the line would have seen them. Returns 0, with dst untouched, when a
+ * writer owns the line (including this thread), the count moved, the shape is
+ * not one of the above or the table does not exist yet. Never waits, yields,
+ * allocates or touches errno. */
+int spu_cohv_try_read(uint32_t ea, const void* p, void* dst, unsigned size);
+
 /* Own the line for a write. Waits for a writer in progress. Returns the count
  * the line had. */
 uint32_t spu_cohv_lock(uint32_t ea);

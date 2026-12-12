@@ -935,10 +935,13 @@ _Static_assert(sizeof(((spu_coh_watch*)0)->cohv) >= sizeof(spu_cohv_waiter), "wa
  *   [coh-stats] t=<s> getllar putllc_ok putllc_fail putlluc lr writes
  *               load_reserve sc_ok sc_fail sections lock_waits read_fallbacks
  * lock_waits: writes that found their line owned by another writer;
- * read_fallbacks: snapshots that stopped retrying and took the line.
+ * read_fallbacks: snapshots that stopped retrying and took the line;
+ * ppu_reads: PPU loads of a marked line (ps3_spu_ppu_read_copy);
+ * ppu_read_snaps: those served by a lock-free snapshot
+ *                 (PS3RECOMP_PPU_READ_SNAPSHOT=1) instead of taking the line.
  * Off, each site tests one global. */
 enum { CS_LOCK_WAIT, CS_READ_FALLBACK, CS_GETLLAR, CS_PUTLLC_OK, CS_PUTLLC_FAIL, CS_PUTLLUC, CS_LR,
-       CS_WRITES, CS_LOAD_RESERVE, CS_SC_OK, CS_SC_FAIL, CS_SECTIONS, CS_N };
+       CS_WRITES, CS_LOAD_RESERVE, CS_SC_OK, CS_SC_FAIL, CS_SECTIONS, CS_PPU_READS, CS_PPU_READ_SNAPS, CS_N };
 static int s_cohv_stats;
 static struct { unsigned long long v; char pad[56]; } s_cs[CS_N];
 static unsigned long long s_cs_last[CS_N];
@@ -971,10 +974,10 @@ static __attribute__((noinline)) void cohv_stat_slow(unsigned i)
     }
     fprintf(stderr, "[coh-stats] t=%.1f getllar=%llu putllc_ok=%llu putllc_fail=%llu putlluc=%llu lr=%llu "
                     "writes=%llu load_reserve=%llu sc_ok=%llu sc_fail=%llu sections=%llu lock_waits=%llu "
-                    "read_fallbacks=%llu\n",
+                    "read_fallbacks=%llu ppu_reads=%llu ppu_read_snaps=%llu\n",
             (double)(now - start) * 1e-9, d[CS_GETLLAR], d[CS_PUTLLC_OK], d[CS_PUTLLC_FAIL], d[CS_PUTLLUC],
             d[CS_LR], d[CS_WRITES], d[CS_LOAD_RESERVE], d[CS_SC_OK], d[CS_SC_FAIL], d[CS_SECTIONS],
-            d[CS_LOCK_WAIT], d[CS_READ_FALLBACK]);
+            d[CS_LOCK_WAIT], d[CS_READ_FALLBACK], d[CS_PPU_READS], d[CS_PPU_READ_SNAPS]);
 }
 #define COHV_STAT(i) do { if (__builtin_expect(s_cohv_stats, 0)) cohv_stat_slow(i); } while (0)
 
@@ -1224,9 +1227,34 @@ static const spu_coh_ops s_cohv_ops = {
  * lookup that also saves and restores the last error), and this runs on every
  * PPU load of a marked line. An uncontended line is taken with one attempt
  * that only touches the line's word. */
+/* PS3RECOMP_PPU_READ_SNAPSHOT=1 (version counters only): a load of a marked
+ * line first tries a lock-free snapshot (spu_cohv_try_read): the line's word,
+ * the value, an acquire fence and the word again. It is the snapshot SPU
+ * GETLLAR already takes (spu_cohv_read_line), for one aligned value. When it
+ * succeeds the bytes are the line's as of one count with no writer between, so
+ * they are what a reader that took the line would have read; when a writer
+ * owns the line (this thread's own host section included) or the count moves,
+ * the load takes the line as before. A load no longer owns the line, so an SPU
+ * PUTLLC or a PPU store that meets it neither waits nor fails for it: the
+ * failures it removes were never guest-required. Read once, before main. */
+static int s_ppu_read_snapshot;
+__attribute__((constructor)) static void ps3_spu_ppu_read_snapshot_init(void)
+{
+    const char* e = getenv("PS3RECOMP_PPU_READ_SNAPSHOT");
+    s_ppu_read_snapshot = e && !strcmp(e, "1");
+}
+void ps3_spu_ppu_read_snapshot_force(int on) { s_ppu_read_snapshot = on ? 1 : 0; }
+
 int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size)
 {
     if(!src||!dst||!size||size>16u||(uint64_t)ea+size>0x100000000ull)return -1;
+    if(cohv_on()) {
+        COHV_STAT(CS_PPU_READS);
+        if(s_ppu_read_snapshot&&spu_coh_is_reserved(ea)&&spu_cohv_try_read(ea,src,dst,size)) {
+            COHV_STAT(CS_PPU_READ_SNAPS);
+            return 0;
+        }
+    }
     if(!cohv_on()) {
         if(ps3_spu_ppu_read_marked(ea,size)&&!t_lockline_owned) {
             const int saved_errno=errno;
