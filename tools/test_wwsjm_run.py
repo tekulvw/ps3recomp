@@ -56,6 +56,12 @@ MUTANTS = {
                               '            if (l->skip || r->res.n) { WJ_COUNT(load_skips, 1); continue; }'),
     'tags-kept-across-jobs': (RUN, '    r->tags = 0;\n    r->tag_n = 0;\n    r->finishes = 0;',
                               '    r->finishes = 0;'),
+    # SPURS_JOB_FAST: a module kept without checking local store holds its bytes;
+    # a ready store skipped without reading the byte it would change
+    'module-kept-unchecked': (RUN, '                !memcmp(c->ls + l->ls, vm_base + l->ea, l->bytes)) {',
+                              '                1) {'),
+    'ready-skip-unread': (RUN, '        __atomic_load_n(vm_base + r->spurs_ea + wid, __ATOMIC_ACQUIRE) == value)',
+                          '        1)'),
     'finish-claims-nothing': (RUN, '        else if (wj_claim(r, &r->next, 1)) wwsjm_finish_result(&r->next.h, result);',
                               '        else if (0) wwsjm_finish_result(&r->next.h, result);'),
     'context-array-dropped': (RUN, '    a.array = job->array;', '    a.array = 0;'),
@@ -213,7 +219,8 @@ def check(binary: Path) -> list[str]:
     expect('[spurs-lat]' not in err, f'latency unset: not inert: {err[-300:]}')
     lat_env = {'SPURS_JOB_LATENCY_STATS': '1', 'SPURS_WORKER_SPIN_US': '300', 'SPURS_WORKER_SPIN_PPU': '1',
                'SPURS_POLL_WAKE': '1', 'SPURS_READY_SKIP_SAME': '1'}
-    for mode, extra in (('1', {}), ('check', {}), ('1', {'SPURS_SELF_DISPATCH': '1'})):
+    for mode, extra in (('1', {}), ('check', {}), ('1', {'SPURS_SELF_DISPATCH': '1'}), ('1', {'SPURS_JOB_FAST': '1'}),
+                        ('check', {'SPURS_JOB_FAST': '1'})):
         r, err = run(binary, ['native'], dict({'PS3RECOMP_SPURS_NATIVE_PM': mode}, **lat_env, **extra))
         want = dict(done='1', jobs='73', ran='73', dup='0', missing='0', bad_out='0', regs='0', ctx='0', ud='0',
                     module='0', gather='0', desc='0', tag='0', finish='0', violations='0', lifted='0', current='1',
