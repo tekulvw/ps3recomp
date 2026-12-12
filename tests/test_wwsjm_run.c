@@ -258,15 +258,32 @@ static void build_list(void)
 }
 
 /* ---- the concurrent publisher (spec 16) ------------------------------------------- */
-/* S of array 1 goes up by one, as a PPU store: the lanes hold reservations on
- * this line, and a store that bypasses the lock-line lock can land inside a
- * PUTLLC's compare and be written back over (runtime/ppu/ppu_memory.h), which
- * loses the publication and stalls the race for good. The publishers are
- * serialised by g_race_next and the lanes never change S, so reading it first
- * is safe. */
-static void raise_s1(void)
+/* S of array 1 is raised to cover race entry i (to index + 1), as a PPU
+ * publisher does it: one atomic read-modify-write of the line's S/N word
+ * (lwarx/stwcx through the runtime's coherent store-conditional), and never
+ * lowered. Two things share S with the publisher, so neither a plain
+ * load-and-store nor a "+1" is right:
+ *  - a lane's claim raises S itself, to N + 1, whenever it takes an entry at or
+ *    beyond S (wwsjm_claim, spec "Claim"). The ordered publications write the
+ *    header before S, so a lane can take entry i and raise S before the
+ *    publisher's own raise, and the next exit window (which waits for N == S ==
+ *    the next index) can publish entry i + 1 at once. A publisher that read S,
+ *    lost the CPU and then stored its stale S + 1 lowered S below N; the race
+ *    then stalled for good (S never again equals N). A "+1" made atomic would
+ *    instead overshoot by one when the claim got there first.
+ *  - the lanes hold reservations on this line, so the store must go through the
+ *    lock-line protocol (runtime/ppu/ppu_memory.h) and not land inside a
+ *    PUTLLC's compare. ppu_stwcx does. */
+static void raise_s1(unsigned i)
 {
-    vm_write16(LIST_EA + 0x50, (uint16_t)(be16r(LIST_EA + 0x50) + 1u));
+    const uint16_t want = (uint16_t)(s_race[i].index + 1u);
+    ppu_context reserve;
+    memset(&reserve, 0, sizeof reserve);
+    for (;;) {
+        const uint32_t sn = ppu_lwarx(&reserve, LIST_EA + 0x50);   /* S (high half) and N */
+        if ((int16_t)(uint16_t)((uint16_t)(sn >> 16) - want) >= 0) break;   /* already covered */
+        if (ppu_stwcx(&reserve, LIST_EA + 0x50, (uint32_t)want << 16 | (sn & 0xFFFFu))) break;
+    }
     vm_write8(SPURS_EA + 0x7F, vm_read8(SPURS_EA + 0x7F));   /* no-op store: keeps the write path alike */
 }
 /* No job may be inside its finish while the race publishes (the finish's claim
@@ -331,7 +348,7 @@ void wwsjm_test_header_read(uint32_t list_ea, uint16_t index, unsigned type)
     if (!__atomic_compare_exchange_n(&g_race_next, &i, i + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     __atomic_add_fetch(&g_race_published, 1, __ATOMIC_ACQ_REL);
     g_last_pub = now_ns();
-    raise_s1();
+    raise_s1(i);
     g_late_i = i;
     g_late_due = now_ns() + 2000000ull;
     __atomic_store_n(&g_late_pending, 1, __ATOMIC_RELEASE);
@@ -356,7 +373,7 @@ void wwsjm_test_exit_window(uint32_t list_ea)
     __atomic_add_fetch(&g_race_published, 1, __ATOMIC_ACQ_REL);
     g_last_pub = now_ns();
     publish_header(i);
-    raise_s1();
+    raise_s1(i);
     s_race[i].kicked = now_ns();
     vm_write8(SPURS_EA + SPURS_WKL_READY1 + WID, NSPUS);
     t_race_state = 1;
