@@ -24,6 +24,10 @@ static unsigned note_count(){return s_ac_notes.count;}
 static unsigned sleeps;static int sleep_rc;
 static int fake_sleep(const timespec*ts,timespec*){sleeps++;tick+=(uint64_t)ts->tv_sec*1000000+ts->tv_nsec/1000+70;if(sleep_rc)errno=EINTR;return sleep_rc;}
 #define nanosleep fake_sleep
+/* the SPURS latency switches (runtime/spu/spurs_latency.h) are off here */
+#define LAT_POLL_WAKE() 0
+#define LAT_PROGRESSED() 0
+#define LAT_USLEEP_END() ((void)0)
 static int actual_sleep(uint64_t usec){
 /* ACTUAL_SLEEP */
 return 0;

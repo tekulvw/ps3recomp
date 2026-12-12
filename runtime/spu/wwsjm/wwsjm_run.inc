@@ -12,6 +12,7 @@
  * and the three job services through the native-service window. */
 #define WWSJM_API static inline
 #include "wwsjm/wwsjm_core.c"
+#include "spurs_latency.h"   /* SPURS_JOB_LATENCY_STATS, SPURS_POLL_WAKE, SPURS_READY_SKIP_SAME (off) */
 
 extern void spu_wrch(spu_context*, uint32_t, u128);
 extern u128 spu_rdch(spu_context*, uint32_t);
@@ -77,6 +78,7 @@ struct wj_job {
     uint16_t index;
     wwsjm_header h;
     wwsjm_plan plan;          /* the record's plan, made and checked before the claim (wj_preflight) */
+    uint64_t lat_claimed;     /* SPURS_JOB_LATENCY_STATS: when the claim committed */
 };
 
 struct wj_run {
@@ -305,12 +307,20 @@ static wwsjm_verdict wj_examine(struct wj_run* r, const uint8_t line[128], wwsjm
 static void wj_ready_store(struct wj_run* r, unsigned wid, uint8_t value)
 {
     uint8_t old[128], now[128];
+    const spurs_lat_options* lat = spurs_lat_opt();
+    int skipped = 0;
     for (;;) {
         wj_getllar(r, WJ_INST_LS, r->spurs_ea, old);
         if (wwsjm_ready_apply(old, wid, value, now) != WWSJM_OK) wj_fatal(r, "ready count of a workload >= 16", wid, value);
+        /* SPURS_READY_SKIP_SAME=1: the byte already holds the value, so the
+         * store changes nothing; skipping it saves a line store-conditional
+         * and the scheduler pass every request-line write wakes. It is
+         * equivalent to the store landing just before the reservation read. */
+        if (lat->ready_skip_same && old[wid] == value) { skipped = 1; break; }
         if (wj_putllc(r, WJ_INST_LS, r->spurs_ea, now)) break;
     }
-    WJ_COUNT(ready_writes, 1);
+    if (lat->stats) spurs_lat_count_ready(skipped);
+    if (!skipped) WJ_COUNT(ready_writes, 1);
 #ifdef WWSJM_TEST_HOOKS
     { extern void wwsjm_test_ready_store(uint32_t list_ea, unsigned wid, uint8_t value);
       wwsjm_test_ready_store(r->list_ea, wid, value); }
@@ -474,6 +484,11 @@ static int wj_claim(struct wj_run* r, struct wj_job* job, int in_finish)
         if (r->check) wj_check_line(r, old, now, cur.array, h.type == WWSJM_ENTRY_SWITCH);
         if (!wj_putllc(r, WJ_LINE_LS, r->list_ea, now)) continue;   /* lost: re-read */
         WJ_COUNT(claims, 1);
+        if (g_spurs_lat.stats) {
+            const uint64_t t = spurs_lat_now();
+            if (wwsjm_header_is_gate(&h)) spurs_lat_gate_claimed(h.ea, t);
+            job->lat_claimed = t;
+        }
         if (h.type == WWSJM_ENTRY_JOB) {
             job->valid = 1;
             job->array = cur.array;
@@ -725,7 +740,9 @@ static void wj_run_job(struct wj_run* r, const struct wj_job* job)
                             " (wid %u)\n", s_wj_skip.ea[skip], r->wid);
         (void)wj_svc_finish(c);
     }
+    const uint64_t lat_entered = g_spurs_lat.stats ? spurs_lat_now() : 0;
     const int entered = skip >= 0 ? 0 : spurs_native_pm_enter_job(c, entry, WJ_STACK, WJ_STACK_BYTES, WJ_CTX_LS, 0);
+    const uint64_t lat_returned = lat_entered ? spurs_lat_now() : 0;
     if (entered == SPURS_NATIVE_PM_JOB_HALTED) {
         /* the job halted or stopped: its entry stays claimed and unretired (its
          * lane marker too); the halt goes on to the run's own bracket */
@@ -753,6 +770,8 @@ static void wj_run_job(struct wj_run* r, const struct wj_job* job)
         if (wj_putllc(r, WJ_LINE_LS, r->list_ea, now)) break;
     }
     WJ_COUNT(retires, 1);
+    const spurs_lat_options* lat = spurs_lat_opt();
+    if (lat->poll_wake) spurs_lat_progress();
 
     /* dependency counters, then the workloads they wake */
     for (unsigned d = 0; d < r->plan.dep_count; d++) {
@@ -765,6 +784,8 @@ static void wj_run_job(struct wj_run* r, const struct wj_job* job)
         }
         WJ_COUNT(decrements, 1);
         if (v) continue;
+        if (lat->stats) spurs_lat_counter_zero(ea, spurs_lat_now());
+        if (lat->poll_wake) spurs_lat_progress();
         uint8_t f[2];
         if (off + 2 < 128) memcpy(f, now + off + 2, 2);
         else wj_guest_read(r, line_ea + 128, 2, f, 0);
@@ -775,6 +796,15 @@ static void wj_run_job(struct wj_run* r, const struct wj_job* job)
         WJ_COUNT(wakes, 1);
     }
     wj_ready_rule(r);
+    if (lat_entered) {
+        uint32_t set0_ls = 0, set0_bytes = 0;
+        wwsjm_buffer_span(&r->plan, 0, r->plan.set[0].first_buffer, &set0_ls, &set0_bytes);
+        const uint64_t done = spurs_lat_now();
+        spurs_lat_job(spurs_lat_module(wj_module_ea(&r->plan), set0_bytes),
+                      job->lat_claimed && job->lat_claimed <= lat_entered ? job->lat_claimed : lat_entered,
+                      lat_entered, lat_returned, done);
+        spurs_lat_maybe_print(done);
+    }
     r->cur.valid = 0;
 }
 
