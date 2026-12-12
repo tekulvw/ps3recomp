@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include "ps3emu/log_first.h"
 #include "spurs_pm_darwin_qos.h"
+#include "spurs_latency.h"   /* SPURS_JOB_LATENCY_STATS, SPURS_WORKER_SPIN_* (off) */
 
 /* Bridge the real (BE) taskset EA + selected taskId from CreateTask to the image-22
  * SPU dispatch (spu_workload.c), so spurs_pm_build_context can build the leaf's
@@ -470,6 +471,11 @@ struct SpursPmSlot {
      * line commit woke every idle worker and the coordinator, and they all
      * queued for the instance lock in front of the one with work. */
     CONDITION_VARIABLE wake;
+    /* SPURS_JOB_LATENCY_STATS: when the slot was given work, and when its
+     * worker last went idle (0 = not recorded). */
+    uint64_t lat_dispatch_ns, lat_idle_ns;
+    /* SPURS_WORKER_SPIN_*: the worker is looking for work instead of sleeping */
+    int spinning;
 };
 static struct SpursInst {
     u32 ea, nspus;
@@ -512,6 +518,7 @@ static void spurs_line_committed(uint32_t line)
             ((ea & ~127u) == line || ((ea + 0x80u) & ~127u) == line || ((ea + 0xD6Cu) & ~127u) == line))
             spurs_diag_line_commit(si, ea);
         if (!ea || (ea & ~127u) != line || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE)) continue;
+        if (g_spurs_lat.stats) spurs_lat_kick((unsigned)i);
         __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
         WakeAllConditionVariable(&si->wake);
     }
@@ -534,6 +541,7 @@ static void spurs_request_line_written(void* opaque)
 {
     struct SpursInst* si = (struct SpursInst*)opaque;
     if (t_spurs_scheduler_write) return;
+    if (g_spurs_lat.stats) spurs_lat_kick((unsigned)(si - s_inst));
     /* A pending kick has its wake already: the coordinator either sleeps
      * with that wake on its way or checks the kick before it sleeps again. */
     if (!__atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL))
@@ -2597,6 +2605,7 @@ static int spurs_dispatch_wid(struct SpursInst* si, struct SpursPmSlot* slot, u3
     vm_base[ea + SPURS_WKL_CURCONT + wid] = si->active[wid];
     ef_line_end(ea);
     slot->busy = 1;
+    if (g_spurs_lat.stats) slot->lat_dispatch_ns = spurs_lat_now();
     if (wid == __atomic_load_n(&si->preempt_wid, __ATOMIC_RELAXED))
         __atomic_store_n(&si->preempt_wid, SPURS_NO_PREEMPT, __ATOMIC_RELEASE);   /* the switch it asked for happened */
     if (spurs_diag_active())
@@ -2649,6 +2658,9 @@ static void spurs_sched_options_read(void)
     e = getenv("PS3RECOMP_SPURS_READY_TARGET"); s_sched_opt.target_mode = e && !strcmp(e, "1");
     e = getenv("PS3RECOMP_SPURS_POLL_US");      s_sched_opt.poll_us = e ? atol(e) : 0;
     e = getenv("PS3RECOMP_SPURS_SELF_DISPATCH"); s_sched_opt.self_dispatch = e && !strcmp(e, "1");
+    /* SPURS_SELF_DISPATCH=1: the same, under a name the packaged players pass
+     * through (they clear inherited PS3RECOMP_* variables). */
+    e = getenv("SPURS_SELF_DISPATCH");           if (e && !strcmp(e, "1")) s_sched_opt.self_dispatch = 1;
     e = getenv("PS3RECOMP_SPURS_STORE_WAKE");    s_sched_opt.store_wake = !(e && !strcmp(e, "0"));
     e = getenv("PS3RECOMP_SPURS_MODULE_POLL_PREEMPT"); s_sched_opt.module_poll_preempt = e && !strcmp(e, "1");
 }
@@ -2734,6 +2746,94 @@ static u32 spurs_ft_lane(const struct SpursInst* si, u32 spu_num)
     return (u32)(si - s_inst) * 8u + spu_num;
 }
 
+/* Whether any workload of the instance asks for an SPU: a cheap, unlocked
+ * signature of its ready counts and signal bits (0 = nothing requested). A
+ * hint only; spurs_dispatch_slot decides under the locks. Workload flags are
+ * left to the coordinator. */
+static uint64_t spurs_request_signature(u32 ea)
+{
+    uint64_t r0, r1;
+    memcpy(&r0, vm_base + ea + SPURS_WKL_READY1, 8);
+    memcpy(&r1, vm_base + ea + SPURS_WKL_READY1 + 8, 8);
+    uint16_t sig;
+    memcpy(&sig, vm_base + ea + SPURS_WKL_SIGNAL1, 2);
+    if (!(r0 | r1 | sig)) return 0;
+    return ((r0 ^ (r1 * 0x9E3779B97F4A7C15ull)) + sig) | 1u;
+}
+
+/* SPURS_WORKER_SPIN_US=<n> / SPURS_WORKER_SPIN_PPU=1 (spurs_latency.h; both
+ * off by default): an idle worker looks for requested work itself, for n
+ * microseconds, and with _PPU for as long as (up to 4 ms) a PPU thread is in a
+ * sub-millisecond usleep poll, before it sleeps. A request then starts on this
+ * thread at once instead of after a coordinator wake and a worker wake. It
+ * takes work through the same admission as self-dispatch
+ * (spurs_dispatch_slot), so contention limits and request consumption are
+ * unchanged. Entered and left with si->lock held and the slot idle. */
+static void spurs_worker_spin(struct SpursInst* si, struct SpursPmSlot* slot)
+{
+    const spurs_lat_options* o = spurs_lat_opt();
+    if ((!o->spin_us && !o->spin_ppu) || s_sched_opt.disabled) return;
+    const uint64_t t0 = spurs_lat_now(), budget = (uint64_t)o->spin_us * 1000u, ppu_cap = 4000000u;
+    uint64_t last_sig = 0, last_try = 0;
+    __atomic_store_n(&slot->spinning, 1, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&si->lock);
+    for (unsigned it = 0;; it++) {
+        if (__atomic_load_n(&slot->busy, __ATOMIC_ACQUIRE) || __atomic_load_n(&si->stopping, __ATOMIC_ACQUIRE)) break;
+        const uint64_t now = spurs_lat_now();
+        const uint64_t sig = spurs_request_signature(si->ea);
+        if (sig && (sig != last_sig || now - last_try >= 20000u)) {
+            last_sig = sig;
+            last_try = now;
+            AcquireSRWLockExclusive(&si->lock);
+            if (!slot->busy && !si->stopping) {
+                t_spurs_scheduler_write = 1;
+                AcquireSRWLockExclusive(&s_workload_registry_lock);
+                const int got = spurs_dispatch_slot(si, slot, si->ea, vm_read32(si->ea + SPURS_WKL_ENABLED),
+                                                    s_sched_opt.target_mode);
+                ReleaseSRWLockExclusive(&s_workload_registry_lock);
+                if (got && g_spurs_lat.stats) {
+                    spurs_lat_count_dispatch(1);
+                    spurs_lat_record(SPURS_LAT_SPIN_FOUND, spurs_lat_now() - t0);
+                }
+            }
+            if (slot->busy || si->stopping) { __atomic_store_n(&slot->spinning, 0, __ATOMIC_RELEASE); return; }   /* lock held */
+            ReleaseSRWLockExclusive(&si->lock);
+        }
+        const uint64_t spent = now - t0;
+        if (spent >= budget &&
+            !(o->spin_ppu && spent < ppu_cap && __atomic_load_n(&g_spurs_ppu_polling, __ATOMIC_RELAXED) > 0))
+            break;
+        for (int k = 0; k < 16; k++) YieldProcessor();
+        if ((it & 63u) == 63u) SwitchToThread();
+    }
+    AcquireSRWLockExclusive(&si->lock);
+    __atomic_store_n(&slot->spinning, 0, __ATOMIC_RELEASE);
+}
+
+/* SPURS_JOB_LATENCY_STATS: a sample of every live instance's workers, taken
+ * while a PPU thread polls (spurs_latency.c). Unlocked reads: a sample. */
+static void spurs_lat_sample(unsigned busy[4], unsigned slots[4], unsigned req_idle[4])
+{
+    for (int i = 0; i < MAX_SPURS_INST; i++) {
+        struct SpursInst* si = &s_inst[i];
+        const u32 ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
+        if (!ea || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE)) continue;
+        const u32 n = si->nspus > 6 ? 6 : si->nspus;
+        unsigned b = 0;
+        for (u32 k = 0; k < n; k++) b += __atomic_load_n(&si->slots[k].busy, __ATOMIC_RELAXED) ? 1u : 0u;
+        busy[i] = b;
+        slots[i] = n;
+        if (b < n) {
+            for (u32 wid = 0; wid < CELL_SPURS_MAX_WORKLOAD; wid++) {
+                if (!s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea || s_workloads[wid].is_taskset) continue;
+                const u32 ready = vm_base[ea + SPURS_WKL_READY1 + wid];
+                const u32 maxcont = vm_base[ea + SPURS_WKL_MAXCONT + wid];
+                if (ready && si->active[wid] < maxcont) { req_idle[i] = 1; break; }
+            }
+        }
+    }
+}
+
 /* One persistent worker for each configured virtual SPU. A waiting policy
  * occupies only its own slot; a later runnable producer can use another slot.
  * Admission and lifecycle state are serialized per instance. Guest execution
@@ -2758,6 +2858,14 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         if (si->stopping && !slot->busy) break;
         t_spurs_scheduler_write = 0;   /* the PM's own writes are requests */
         ReleaseSRWLockExclusive(&si->lock);
+        const uint64_t lat_t0 = g_spurs_lat.stats ? spurs_lat_now() : 0;
+        if (lat_t0) {
+            if (slot->lat_dispatch_ns && lat_t0 >= slot->lat_dispatch_ns)
+                spurs_lat_record(SPURS_LAT_DISPATCH_TO_RUN, lat_t0 - slot->lat_dispatch_ns);
+            if (slot->lat_idle_ns && lat_t0 >= slot->lat_idle_ns)
+                spurs_lat_record(SPURS_LAT_WORKER_IDLE, lat_t0 - slot->lat_idle_ns);
+            slot->lat_dispatch_ns = 0;
+        }
         const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         const uint64_t diag_t0 = s_diag_on > 0 ? ps3_ft_now() : 0;
         const int pm_rc = spu_run_policy_module_native(slot->native, slot->fn, slot->image_id, slot->pm,
@@ -2769,6 +2877,12 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         }
         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
         unsigned polls = g_spurs_pm_polls;
+        if (lat_t0) {
+            const uint64_t t1 = spurs_lat_now();
+            spurs_lat_record(SPURS_LAT_PM_RUN, t1 - lat_t0);
+            slot->lat_idle_ns = t1;
+            spurs_lat_maybe_print(t1);
+        }
         AcquireSRWLockExclusive(&si->lock);
         t_spurs_scheduler_write = 1;   /* bookkeeping and self-dispatch below */
         u32 wid = slot->wid;
@@ -2792,10 +2906,14 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
          * chain and returns then continues without two thread wakes. */
         if (s_sched_opt.self_dispatch && !si->stopping && !s_sched_opt.disabled) {
             AcquireSRWLockExclusive(&s_workload_registry_lock);
-            spurs_dispatch_slot(si, slot, si->ea, vm_read32(si->ea + SPURS_WKL_ENABLED), s_sched_opt.target_mode);
+            if (spurs_dispatch_slot(si, slot, si->ea, vm_read32(si->ea + SPURS_WKL_ENABLED), s_sched_opt.target_mode) &&
+                g_spurs_lat.stats)
+                spurs_lat_count_dispatch(1);
             ReleaseSRWLockExclusive(&s_workload_registry_lock);
         }
         WakeAllConditionVariable(&si->wake);   /* the coordinator: contention changed */
+        /* SPURS_WORKER_SPIN_US / _PPU: look for requested work before sleeping */
+        if (!slot->busy && !si->stopping) spurs_worker_spin(si, slot);
     }
     ReleaseSRWLockExclusive(&si->lock);
     ps3_tprof_thread_exit();
@@ -2840,17 +2958,25 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         u32 ea = si->ea;
         AcquireSRWLockExclusive(&s_workload_registry_lock);
         si->pass_no++;
+        if (g_spurs_lat.stats) spurs_lat_pass((unsigned)(si - s_inst), spurs_lat_now());
         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
         if (s_diag_on > 0 || !s_diag_read) {
             const int diag_active = spurs_diag_active();
             if (diag_active) spurs_diag_scan(si, ea, enabled, target_mode);
             if (s_diag_on > 0) spurs_diag_guard_tick(si, ea, diag_active);
         }
-        for (u32 sn = 0; sn < si->nspus; sn++) {
+        /* With SPURS_WORKER_SPIN_*, idle slots whose worker is still looking
+         * for work are offered first: their worker starts without a wake. */
+        const int spin_first = spurs_lat_opt()->spin_us || spurs_lat_opt()->spin_ppu;
+        for (u32 k = 0; k < si->nspus * (spin_first ? 2u : 1u); k++) {
+            const u32 sn = k % si->nspus;
             struct SpursPmSlot* slot = &si->slots[sn];
             if (slot->busy) continue;
-            if (spurs_dispatch_slot(si, slot, ea, enabled, target_mode))
+            if (spin_first && (k < si->nspus) != (__atomic_load_n(&slot->spinning, __ATOMIC_ACQUIRE) != 0)) continue;
+            if (spurs_dispatch_slot(si, slot, ea, enabled, target_mode)) {
+                if (g_spurs_lat.stats) spurs_lat_count_dispatch(0);
                 WakeConditionVariable(&slot->wake);   /* only the worker that has work */
+            }
         }
         ReleaseSRWLockExclusive(&s_workload_registry_lock);
     }
@@ -2885,6 +3011,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     memset(si->active, 0, sizeof(si->active));
     memset(si->idle, 0, sizeof(si->idle));
     spurs_sched_options_read();
+    if (spurs_lat_stats_on()) spurs_lat_set_sampler(spurs_lat_sample);
     __atomic_store_n(&si->preempt_wid, SPURS_NO_PREEMPT, __ATOMIC_RELEASE);
     if (s_sched_opt.module_poll_preempt) {
         extern uint32_t (*g_spurs_module_poll_hook)(uint32_t, uint32_t, uint32_t);

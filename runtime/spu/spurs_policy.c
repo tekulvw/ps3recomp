@@ -47,6 +47,10 @@ SPU_THREAD_LOCAL volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0
 /* The native policy-module seam (PS3RECOMP_SPURS_NATIVE_PM); inert unless an
  * implementation is registered and selected. */
 #include "spurs_native_pm.inc"
+/* SPURS job latency statistics and switches (SPURS_JOB_LATENCY_STATS and
+ * friends, spurs_latency.h); inert unless set. Defined here so everything that
+ * links the policy runner (the SPURS kernel, sys_timer_usleep) has them. */
+#include "spurs_latency.inc"
 
 /* LV2 service endpoints for resident policy contexts. IDs have a disjoint
  * runtime namespace from ordinary LV2 SPU threads (allocated from 0x2000).

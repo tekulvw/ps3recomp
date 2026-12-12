@@ -702,7 +702,18 @@ int main(int argc, char** argv)
             done = 1; break; }
         if (!native && now_ns() - t0 > 500000000ull) break;
         if (getenv("WWSJM_FIXTURE_BAD_GATHER") && now_ns() - t0 > 1500000000ull) break;   /* never completes */
+        /* the PPU's poll, as sys_timer_usleep reports it to the SPURS latency
+         * statistics (inert unless SPURS_JOB_LATENCY_STATS is set) */
+        const int lat_poll = spurs_lat_opt()->track_ppu;
+        const uint64_t lt0 = lat_poll ? spurs_lat_now() : 0;
+        if (lat_poll) spurs_lat_usleep_begin(200);
         const struct timespec d = { 0, 200000 }; nanosleep(&d, NULL);
+        if (lat_poll) spurs_lat_usleep_end(1, 0x00012340, 200, lt0, spurs_lat_now());
+    }
+    if (spurs_lat_opt()->track_ppu) {   /* one poll from another site ends the wait above */
+        const uint64_t lt = spurs_lat_now();
+        spurs_lat_usleep_begin(10);
+        spurs_lat_usleep_end(1, 0x00012350, 10, lt, lt + 10000);
     }
     if (!done && native && !getenv("WWSJM_FIXTURE_BAD_GATHER"))   /* what the race waited for, if it stalled */
         fprintf(stderr, "[fixture] not complete after 10 s: running=%u in_flight=%d race_next=%u published=%u "
@@ -737,6 +748,7 @@ int main(int argc, char** argv)
            be16r(GATE_EA), be16r(LIST_EA + 0x0E), spurs_native_pm_consults(), g_finish_jobs, g_breaks, g_err_lowls, g_err_irq, g_err_stack, g_err_listcopy, g_err_overlap, g_race_published, g_stalls, g_lost_kicks, g_verified_kicks, g_flag_ready, skip_expected);
     fflush(stdout);
     if (native) spurs_wwsjm_print_stats();
+    spurs_lat_print_now();
     if (native && getenv("PS3RECOMP_SPURS_NATIVE_PM_SELF_SHADOW")) spurs_wwsjm_shadow_print();
     _exit(0);
 }

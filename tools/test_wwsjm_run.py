@@ -26,6 +26,7 @@ Manufactured modules and lists only; no title code or data.
 import argparse
 import concurrent.futures
 import os
+import re
 import platform
 import shutil
 import subprocess
@@ -204,6 +205,47 @@ def check(binary: Path) -> list[str]:
         # overwrote with ready := 0 was followed by its verify (R12)
         expect(int(r.get('verified_kicks', 0)) >= 1, f'native {mode}: no kick was overwritten and verified: {r}')
         expect('FATAL' not in err, f'native {mode}: {err[-600:]}')
+    # the SPURS latency switches (runtime/spu/spurs_latency.h): inert when unset;
+    # with the statistics, the worker spin, the poll wake, the same-value ready
+    # skip and self-dispatch all on, the contract and the list's end state are
+    # exactly as above, and the statistics account for every job.
+    r, err = run(binary, ['native'], {'PS3RECOMP_SPURS_NATIVE_PM': '1'})
+    expect('[spurs-lat]' not in err, f'latency unset: not inert: {err[-300:]}')
+    lat_env = {'SPURS_JOB_LATENCY_STATS': '1', 'SPURS_WORKER_SPIN_US': '300', 'SPURS_WORKER_SPIN_PPU': '1',
+               'SPURS_POLL_WAKE': '1', 'SPURS_READY_SKIP_SAME': '1'}
+    for mode, extra in (('1', {}), ('check', {}), ('1', {'SPURS_SELF_DISPATCH': '1'})):
+        r, err = run(binary, ['native'], dict({'PS3RECOMP_SPURS_NATIVE_PM': mode}, **lat_env, **extra))
+        want = dict(done='1', jobs='73', ran='73', dup='0', missing='0', bad_out='0', regs='0', ctx='0', ud='0',
+                    module='0', gather='0', desc='0', tag='0', finish='0', violations='0', lifted='0', current='1',
+                    n0='43', s0='43', n1='77', s1='77', lanes_busy='0', gate='0', switches='FFFE', stalls='0',
+                    lost_kicks='0', flag_ready='1')
+        for k, v in want.items():
+            expect(r.get(k) == v, f'latency {mode} {extra}: {k}={r.get(k)} expected {v}')
+        lines = [l for l in err.splitlines() if l.startswith('[spurs-lat]')]
+        def metric(name):
+            n = 0
+            for l in lines:
+                m = re.match(r'\[spurs-lat\]\s+' + re.escape(name) + r'\s+us n=(\d+)', l)
+                if m:
+                    n += int(m.group(1))
+            return n
+        mods = {}
+        for l in lines:
+            m = re.match(r'\[spurs-lat\]\s+module (0x[0-9A-F]+) bytes=\d+ jobs=(\d+)', l)
+            if m:
+                mods[m.group(1)] = mods.get(m.group(1), 0) + int(m.group(2))
+        skipped = sum(int(m.group(1)) for l in lines for m in [re.search(r'ready_skipped=(\d+)', l)] if m)
+        expect(metric('job-run') == 73 and metric('job-stage') == 73 and metric('job-retire') == 73,
+               f'latency {mode} {extra}: jobs not all timed: {lines[:20]}')
+        expect(metric('gate-open->claim') >= 1 and metric('pm-run') >= 1 and metric('ppu-wait') == 1 and
+               metric('wait-after-retire') == 1,
+               f'latency {mode} {extra}: gate, run or wait missing: {lines[:20]}')
+        expect(mods == {'0x00800000': mods.get('0x00800000', 0), '0x00810000': mods.get('0x00810000', 0)} and
+               sum(mods.values()) == 73 and all(mods.values()), f'latency {mode} {extra}: modules {mods}')
+        expect(any(re.search(r'ppu-site tid=1 lr=0x00012340 waits=1 .* after: 0x008[01]0000\(1\)', l) for l in lines),
+               f'latency {mode} {extra}: no PPU wait site: {lines}')
+        expect(skipped > 0, f'latency {mode} {extra}: no same-value ready store skipped')
+        expect('FATAL' not in err, f'latency {mode} {extra}: {err[-600:]}')
     # SPURS_SKIP_JOB_MODULES (lab A/B only): every job of the named module is
     # claimed, finished, retired and has its decrements and wakes published as
     # if it had run, but its code never runs and its output is never written;

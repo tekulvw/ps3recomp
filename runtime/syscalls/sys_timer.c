@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "ps3emu/log_first.h"
+#include "../spu/spurs_latency.h"   /* SPURS_JOB_LATENCY_STATS, SPURS_POLL_WAKE (off) */
 #ifndef _WIN32
 #include <sched.h>
 #endif
@@ -222,6 +223,23 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         extern void ppu_log_host_chain(const char*);
         ppu_log_host_chain("usleep1ms"); } }
 
+    /* SPURS latency switches (spurs_latency.h, all off by default): a
+     * sub-millisecond usleep is how the guest polls for SPU jobs. */
+    const spurs_lat_options* lat = spurs_lat_opt();
+    const int lat_poll = lat->track_ppu && usec > 0 && usec < 1000;
+    const uint64_t lat_t0 = lat_poll ? spurs_lat_now() : 0;
+    const uint32_t lat_gen0 = lat_poll && lat->poll_wake
+        ? __atomic_load_n(&g_spurs_progress_gen, __ATOMIC_ACQUIRE) : 0;
+    if (lat_poll) spurs_lat_usleep_begin(usec);
+    /* Used inside the sleep below through macros only, so that region stays
+     * self-contained (tools/test_ppu_wait_notes.py compiles it alone). */
+#define LAT_POLL_WAKE() (lat_poll && lat->poll_wake)
+#define LAT_PROGRESSED() (LAT_POLL_WAKE() && \
+                          __atomic_load_n(&g_spurs_progress_gen, __ATOMIC_ACQUIRE) != lat_gen0)
+#define LAT_USLEEP_END() \
+    do { if (lat_poll) spurs_lat_usleep_end((uint32_t)ctx->thread_id, (uint32_t)ctx->lr, usec, lat_t0, \
+                                            spurs_lat_now()); } while (0)
+
     audio_chronology_wait_token ac_wait;
     audio_chronology_wait_begin(&ac_wait, usec);
     int ac_host_rc = 0; /* Guest result remains CELL_OK, including host EINTR. */
@@ -258,7 +276,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         do {
             SwitchToThread();
             QueryPerformanceCounter(&qpc_now);
-        } while (qpc_now.QuadPart < qpc_deadline);
+        } while (qpc_now.QuadPart < qpc_deadline && !LAT_PROGRESSED());
     }
 #else
     /* PS3RECOMP_USLEEP_SPIN_US=<n> (opt-in, default 0 = off): a usleep shorter
@@ -282,7 +300,17 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         do {
             sched_yield();
             clock_gettime(CLOCK_MONOTONIC, &now);
-        } while ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec < deadline);
+        } while ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec < deadline && !LAT_PROGRESSED());
+    } else if (usec > 0 && usec < 1000 && LAT_POLL_WAKE()) {
+        /* SPURS_POLL_WAKE: yield to the deadline as above, and return as soon
+         * as an SPU job retires or a job counter reaches zero. */
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const uint64_t deadline = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec + usec * 1000ull;
+        do {
+            sched_yield();
+            clock_gettime(CLOCK_MONOTONIC, &now);
+        } while ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec < deadline && !LAT_PROGRESSED());
     } else if (usec > 0) {
         struct timespec ts;
         ts.tv_sec  = (time_t)(usec / 1000000);
@@ -291,8 +319,12 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     }
 #endif
     audio_chronology_wait_end(&ac_wait, ac_host_rc, ac_host_rc == -1 ? errno : 0);
+    LAT_USLEEP_END();
 
     return CELL_OK;
+#undef LAT_POLL_WAKE
+#undef LAT_PROGRESSED
+#undef LAT_USLEEP_END
 }
 
 /* ---------------------------------------------------------------------------
