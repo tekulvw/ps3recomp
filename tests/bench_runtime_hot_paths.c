@@ -4,7 +4,8 @@
  *
  *  read_copy   ps3_spu_ppu_read_copy of 4 bytes from a line SPUs have
  *              reserved (every out-of-line PPU load of such a line), under
- *              per-line version counters (PS3RECOMP_COH_VERSIONS=1).
+ *              per-line version counters (PS3RECOMP_COH_VERSIONS=1), taking
+ *              the line and with PS3RECOMP_PPU_READ_SNAPSHOT=1.
  *  call_span   audio_chronology_call_begin + _call_end with the chronology off
  *              (every selected PPU dispatch), and wait_begin + wait_end (every
  *              guest sys_timer_usleep).
@@ -56,12 +57,13 @@ static double now_s(void)
 
 static volatile uint32_t s_sink;
 
-static void bench_read_copy(uint64_t n)
+static void bench_read_copy_mode(uint64_t n, int snapshot)
 {
     const uint32_t line = 0x00080000u;
     spu_coh_versions_install(1);
     spu_coh_reserve(NULL, line);              /* marks the line */
     if (!ps3_spu_ppu_read_marked(line + 20, 4)) { fprintf(stderr, "line not marked\n"); exit(1); }
+    ps3_spu_ppu_read_snapshot_force(snapshot);
     errno = EDOM;
     uint32_t v = 0, acc = 0;
     const double t0 = now_s();
@@ -72,7 +74,15 @@ static void bench_read_copy(uint64_t n)
     const double t1 = now_s();
     s_sink = acc;
     if (errno != EDOM) { fprintf(stderr, "errno changed\n"); exit(1); }
-    printf("read_copy  %7.2f ns/call  (marked line, versions on)\n", (t1 - t0) * 1e9 / (double)n);
+    ps3_spu_ppu_read_snapshot_force(0);
+    printf("read_copy  %7.2f ns/call  (marked line, versions on, %s)\n", (t1 - t0) * 1e9 / (double)n,
+           snapshot ? "lock-free snapshot" : "takes the line");
+}
+
+static void bench_read_copy(uint64_t n)
+{
+    bench_read_copy_mode(n, 0);
+    bench_read_copy_mode(n, 1);
 }
 
 static void bench_call_span(uint64_t n)

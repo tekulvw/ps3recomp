@@ -30,6 +30,8 @@ static inline int ps3_spu_ppu_read_marked(uint32_t ea,uint32_t size)
  * multi-line snapshot. Generated/HLE inline and raw loads must opt into this
  * helper separately; this header alone cannot change their observations. */
 int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size);
+/* Tests only: PS3RECOMP_PPU_READ_SNAPSHOT without the environment. */
+void ps3_spu_ppu_read_snapshot_force(int on);
 #ifdef __cplusplus
 }
 #endif
