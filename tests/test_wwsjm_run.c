@@ -258,15 +258,30 @@ static void build_list(void)
 }
 
 /* ---- the concurrent publisher (spec 16) ------------------------------------------- */
+/* S of array 1 goes up by one, as a PPU store: the lanes hold reservations on
+ * this line, and a store that bypasses the lock-line lock can land inside a
+ * PUTLLC's compare and be written back over (runtime/ppu/ppu_memory.h), which
+ * loses the publication and stalls the race for good. The publishers are
+ * serialised by g_race_next and the lanes never change S, so reading it first
+ * is safe. */
 static void raise_s1(void)
 {
-    uint16_t* p = (uint16_t*)(vm_base + LIST_EA + 0x50);   /* big-endian S of array 1 */
-    uint16_t old = __atomic_load_n(p, __ATOMIC_ACQUIRE), now;
-    do {
-        const uint16_t v = (uint16_t)(((old & 0xFF) << 8 | old >> 8) + 1u);
-        now = (uint16_t)((v & 0xFF) << 8 | v >> 8);
-    } while (!__atomic_compare_exchange_n(p, &old, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    vm_write16(LIST_EA + 0x50, (uint16_t)(be16r(LIST_EA + 0x50) + 1u));
     vm_write8(SPURS_EA + 0x7F, vm_read8(SPURS_EA + 0x7F));   /* no-op store: keeps the write path alike */
+}
+/* No job may be inside its finish while the race publishes (the finish's claim
+ * and ready rule read the line at two moments of their own). A running job is
+ * counted in g_running across its finish. A skipped job (native-skip) never
+ * runs, but its lane still calls its finish while it holds it, so there a held
+ * lane marker on either array counts too. */
+static int job_in_flight(void)
+{
+    if (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) return 1;
+    if (g_skip_module < 0) return 0;
+    for (unsigned a = 0; a < 2; a++)
+        for (unsigned s = 0; s < 6; s++)
+            if (be16r(LIST_EA + 0x44 + 16 * a + 2 * s) != 0xFFFF) return 1;
+    return 0;
 }
 static void publish_header(unsigned i)
 {
@@ -293,8 +308,17 @@ void wwsjm_test_run_end(uint32_t list_ea)
 }
 /* Called by the run loop (WWSJM_TEST_HOOKS) right after it read a header, before
  * it decides: publish the next race entry exactly then, while no job runs. */
+static volatile unsigned g_forced_loss;
 void wwsjm_test_header_read(uint32_t list_ea, uint16_t index, unsigned type)
 {
+    /* One reservation loss that does not depend on the breaker's timing (the
+     * counters require putllc_retries > 0): the first read of array 0's first
+     * job header is a claim's, between its GETLLAR and its PUTLLC (every entry
+     * is published from the start, so no lane is verifying at index 1). A PPU
+     * store to a byte of the line no lane reads makes that PUTLLC fail. The
+     * breaker flips byte 0x1B; this changes 0x1A once, so the two cannot cancel. */
+    if (list_ea == LIST_EA && index == 1 && type != 0 && !__atomic_exchange_n(&g_forced_loss, 1, __ATOMIC_ACQ_REL))
+        vm_write8(LIST_EA + 0x1A, (uint8_t)(vm_read8(LIST_EA + 0x1A) ^ 0x80u));
     if (list_ea == LIST_EA && t_race_state == 2) {   /* the verify after ready := 0 */
         __atomic_add_fetch(&g_verified_kicks, 1, __ATOMIC_ACQ_REL);
         t_race_state = 0;
@@ -302,7 +326,7 @@ void wwsjm_test_header_read(uint32_t list_ea, uint16_t index, unsigned type)
     /* the late entries (S first; header and kick later), at a read of their empty header */
     unsigned i = __atomic_load_n(&g_race_next, __ATOMIC_ACQUIRE);
     if (list_ea != LIST_EA || type != 0 || i < RACE_ORDERED || i >= RACE_JOBS || index != s_race[i].index ||
-        __atomic_load_n(&g_running, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late_pending, __ATOMIC_ACQUIRE))
+        job_in_flight() || __atomic_load_n(&g_late_pending, __ATOMIC_ACQUIRE))
         return;
     if (!__atomic_compare_exchange_n(&g_race_next, &i, i + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     __atomic_add_fetch(&g_race_published, 1, __ATOMIC_ACQ_REL);
@@ -326,7 +350,7 @@ void wwsjm_test_exit_window(uint32_t list_ea)
      * ready rule read the line at two moments of their own */
     if (list_ea != LIST_EA || i >= RACE_ORDERED || be16r(LIST_EA + 0x0A) != 1 ||
         be16r(LIST_EA + 0x52) != s_race[i].index || be16r(LIST_EA + 0x50) != s_race[i].index ||
-        __atomic_load_n(&g_running, __ATOMIC_ACQUIRE))
+        job_in_flight())
         return;
     if (!__atomic_compare_exchange_n(&g_race_next, &i, i + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     __atomic_add_fetch(&g_race_published, 1, __ATOMIC_ACQ_REL);
@@ -565,7 +589,7 @@ static void* monitor(void* arg)
         /* while race entries remain and nothing runs or waits, an empty kick now
          * and then gets a lane to read the empty header the publisher waits for */
         if (s_kick && !waiting && __atomic_load_n(&g_race_next, __ATOMIC_ACQUIRE) < RACE_JOBS &&
-            be16r(LIST_EA + 0x52) >= g_race_first && !g_late_pending && !g_running &&
+            be16r(LIST_EA + 0x52) >= g_race_first && !g_late_pending && !job_in_flight() &&
             now_ns() - g_last_pub > 20000000ull) {
             g_last_pub = now_ns();
             vm_write8(SPURS_EA + SPURS_WKL_READY1 + WID, NSPUS);
@@ -663,6 +687,16 @@ int main(int argc, char** argv)
         if (getenv("WWSJM_FIXTURE_BAD_GATHER") && now_ns() - t0 > 1500000000ull) break;   /* never completes */
         const struct timespec d = { 0, 200000 }; nanosleep(&d, NULL);
     }
+    if (!done && native && !getenv("WWSJM_FIXTURE_BAD_GATHER"))   /* what the race waited for, if it stalled */
+        fprintf(stderr, "[fixture] not complete after 10 s: running=%u in_flight=%d race_next=%u published=%u "
+                "late_pending=%u N0=%u S0=%u N1=%u S1=%u markers0=%04X,%04X,%04X,%04X,%04X markers1=%04X,%04X,%04X,%04X,%04X "
+                "header_at_N1=%08X ready=%u\n", g_running, job_in_flight(), __atomic_load_n(&g_race_next, __ATOMIC_ACQUIRE),
+                g_race_published, g_late_pending, be16r(LIST_EA + 0x42), be16r(LIST_EA + 0x40), be16r(LIST_EA + 0x52),
+                be16r(LIST_EA + 0x50), be16r(LIST_EA + 0x44), be16r(LIST_EA + 0x46), be16r(LIST_EA + 0x48),
+                be16r(LIST_EA + 0x4A), be16r(LIST_EA + 0x4C), be16r(LIST_EA + 0x54), be16r(LIST_EA + 0x56),
+                be16r(LIST_EA + 0x58), be16r(LIST_EA + 0x5A), be16r(LIST_EA + 0x5C),
+                be32r(vm_base + ARR1_EA + 8u * (be16r(LIST_EA + 0x52) % A1_CAP)),
+                vm_read8(SPURS_EA + SPURS_WKL_READY1 + WID));
     const struct timespec settle = { 0, 30000000 }; nanosleep(&settle, NULL);
     __atomic_store_n(&g_stop_monitor, 1, __ATOMIC_RELEASE);
     pthread_join(mon, NULL);
