@@ -503,6 +503,82 @@ def compute_link_returns(insns, bounds) -> set:
 
 
 
+
+# --const-indirect: transfers the runtime resolves specially even when the
+# lifted image has code at that address (SPURS kernel services, the policy
+# module's native-service window, the job-return address, LS 0's job-end
+# check). A constant branch to any of these stays a dispatch.
+_CONST_BI_RESERVED = {0x0, 0x9C0, 0x9D0, 0xA70, 0x3FF00}
+_CONST_BI_RESERVED_SPANS = ((0x900, 0x9C0),)
+_CONST_BI_FAMILY = ("bi", "biz", "binz", "bihz", "bihnz")
+_CONST_BI_BREAKS = {"bi", "br", "bra", "iret", "stop", "stopd",
+                    "brsl", "brasl", "bisl", "bisled"}
+
+
+def compute_const_indirect(insns, bounds, max_scan=32) -> dict:
+    """Indirect branches whose target register holds a constant on every path.
+
+    Sony's SPU code changes the interrupt state with the bi family, since only
+    a branch carries the enable/disable bits: `ila $rX,next ; bid $rX` disables
+    interrupts and continues with the next instruction, `bie`/`bihz ..E` enable
+    them (again, conditionally) the same way. Lifted as computed branches, each
+    one leaves the function, returns to the drain loop, resolves the target
+    through the dispatcher and enters a new function that reloads its
+    registers; the targets also become entries that split --merge-chunks groups.
+
+    A target is constant when the nearest earlier writer of the target
+    register, within one straight-line run, is `ila` or a non-negative `il`
+    (identity moves pass through), and no instruction after that writer, up to
+    and including the branch, can be entered another way: no chunk or function
+    start, no direct-branch target, no call return address and no address
+    loaded by any il/ila in the image. Calls and unconditional transfers end
+    the scan. Returns {branch address: target}."""
+    by = {i.addr: i for i in insns}
+    joins = {s for s, _ in bounds}
+    for i in insns:
+        t = SPULifter._branch_target(i)
+        if t is not None:
+            joins.add(t)
+        if i.mnemonic in ("brsl", "brasl", "bisl", "bisled"):
+            joins.add(i.addr + 4)
+        if i.mnemonic == "ila":
+            joins.add((i.raw >> 7) & 0x3FFFF)
+        elif i.mnemonic == "il":
+            joins.add(((i.raw >> 7) & 0xFFFF) & 0x3FFFF)
+    out = {}
+    for insn in insns:
+        if insn.mnemonic not in _CONST_BI_FAMILY:
+            continue
+        tr = _bi_target_reg(insn)
+        if tr is None or not tr.isdigit():
+            continue
+        reg = int(tr)
+        cur = insn.addr
+        value = None
+        for _ in range(max_scan):
+            if cur in joins:
+                break
+            w = by.get(cur - 4)
+            if w is None or w.mnemonic in _CONST_BI_BREAKS:
+                break
+            cur -= 4
+            if w.mnemonic in _NO_RT_WRITE or _dest_reg(w) != reg:
+                continue
+            if _is_identity_move(w):
+                continue
+            if w.mnemonic == "ila":
+                value = (w.raw >> 7) & 0x3FFFF
+            elif w.mnemonic == "il" and not (w.raw >> 7) & 0x8000:
+                value = (w.raw >> 7) & 0x7FFF
+            break
+        if (value is None or value & 3
+                or value in _CONST_BI_RESERVED
+                or any(lo <= value < hi for lo, hi in _CONST_BI_RESERVED_SPANS)):
+            continue
+        out[insn.addr] = value
+    return out
+
+
 # Register-promotion markers (--promote-regs). The translator places _F where
 # every SPU register held in a C local must be stored back to ctx->gpr (before
 # each host return and each out-of-line call that takes ctx), and _R where
@@ -628,7 +704,9 @@ def promote_function(items, suffix, max_regs=0):
         t = texts[i]
         s = {index[int(a, 16)] for a in _PR_GOTO.findall(t) if int(a, 16) in index}
         mn = insn.mnemonic
-        falls = not (mn in _PR_NO_FALLTHROUGH
+        # A --const-indirect branch may continue at the next instruction (an
+        # over-approximated edge only widens the dirty and live sets).
+        falls = "/* const-indirect */" in t or not (mn in _PR_NO_FALLTHROUGH
                      or (mn in ("br", "bra") and "TODO" not in t)
                      or (mn == "stop" and "SPU_STATUS_RUNNING" not in t))
         if falls and i + 1 < n:
@@ -849,6 +927,8 @@ class SPULifter:
         self.promote_regs = promote_regs
         self.promote_max_regs = promote_max_regs
         self.inline_channels = inline_channels
+        # --const-indirect: {bi-family address: constant target} (compute_const_indirect).
+        self.const_bi: dict = {}
         self.functions: list[LiftedFunction] = []
         self.call_targets: set[int] = set()
         self.branch_targets: set[int] = set()
@@ -897,6 +977,9 @@ class SPULifter:
             tgt = self._branch_target(insn)
             if tgt is not None and start <= tgt < end:
                 internal.add(tgt)
+            ctgt = self.const_bi.get(insn.addr)
+            if ctgt is not None and start <= ctgt < end and ctgt != insn.addr + 4:
+                internal.add(ctgt)
 
         last_insn = None
         promo_items = []
@@ -936,6 +1019,7 @@ class SPULifter:
         _TERMINATORS = {"br", "bra", "bi", "iret", "stop", "stopd"}
         if (last_insn is not None
                 and (last_insn.mnemonic not in _TERMINATORS
+                     or self._const_bi_falls(last_insn, func)
                      or (last_insn.mnemonic == "stop"
                          and (last_insn.raw & 0x3FFF) in LV2_RESUMING_STOPS))
                 and end in getattr(self, "func_starts", set())):
@@ -1374,6 +1458,8 @@ class SPULifter:
                 if tgt_reg != "0":
                     return f"{_ied}{_F}SPU_RET_REG(ctx, {tgt_reg});"
                 return f"{_ied}{_F}SPU_RET(ctx);"
+            if addr in self.const_bi:
+                return self._const_bi_text(insn, func, None)
             # Computed indirect tail: set pc + trampoline to the dispatcher, unwind.
             return (f"{_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; {_F}return;")
@@ -1422,6 +1508,8 @@ class SPULifter:
                 if tgt_reg != "0":
                     return f"if ({cond}) {{ {_ied}{_F}SPU_RET_REG(ctx, {tgt_reg}); }}"
                 return f"if ({cond}) {{ {_ied}{_F}SPU_RET(ctx); }}"
+            if addr in self.const_bi:
+                return self._const_bi_text(insn, func, cond)
             return (f"if ({cond}) {{ {_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; {_F}return; }}")
 
@@ -1438,6 +1526,58 @@ class SPULifter:
                 f'spu_unsupported(0x{insn.addr:X}, "{mn}");')
 
     # ------------------------------------------------------------------ #
+    def _const_bi_falls(self, insn, func) -> bool:
+        """An unconditional `bi` that --const-indirect lifts as a fall-through
+        into the next instruction (its constant target): inside the function,
+        or into the fall-through transfer to the function that starts there."""
+        nxt = insn.addr + 4
+        return (insn.mnemonic == "bi" and self.const_bi.get(insn.addr) == nxt
+                and (nxt < func.end_addr or nxt in getattr(self, "func_starts", set())))
+
+    def _const_bi_text(self, insn, func, cond) -> str:
+        """A bi-family branch with a constant target (--const-indirect).
+
+        The interrupt bits apply as before. The drain loop, which the computed
+        form returns to, takes a pending interrupt at the transfer when
+        interrupts are enabled (after polling a reservation-lost event); the
+        dispatcher restores a saved interrupt register file at its resume pc.
+        Whenever either could apply, the transfer still goes that way, so it is
+        taken at the same point; otherwise it is a local jump: a fall-through
+        to the next instruction, a goto inside this function, or the direct
+        transfer to the lifted function that starts at the target."""
+        addr = insn.addr
+        tgt = self.const_bi[addr]
+        if insn.raw & 0x40000:
+            ied, irq = "ctx->int_enable = 1; ", ""
+        elif insn.raw & 0x80000:
+            ied, irq = "ctx->int_enable = 0; ", None
+        else:
+            ied, irq = "", "ctx->int_enable && "
+        tag = "/* const-indirect */ "
+        slow = (f"{{ ctx->pc = 0x{tgt:X}; g_spu_trampoline_fn = spu_indirect_branch; "
+                f"{_F}return; }}")
+        check = "" if irq is None else (
+            f"if ({irq}((ctx->event_mask & 0x400u) != 0 || (ctx->event_status & ctx->event_mask) != 0 "
+            f"|| ctx->irq_saved)) {slow} ")
+        if cond is not None and tgt == addr + 4 or self._const_bi_falls(insn, func):
+            # Conditional or not, execution continues at the next instruction
+            # (or the fall-through transfer that ends this function).
+            body = f"{ied}{check}"
+            if cond is not None:
+                return f"{tag}if ({cond}) {{ {body}}}"
+            return f"{tag}{body}" if body else f"{tag};"
+        if func.start_addr <= tgt < func.end_addr:
+            go = f"goto loc_{tgt:08X};"
+        elif tgt in getattr(self, "func_starts", set()):
+            self.branch_targets.add(tgt)
+            go = (f"{{ ctx->pc = 0x{tgt:X}; g_spu_trampoline_fn = {self.prefix}spu_func_{tgt:08X}; "
+                  f"{_F}return; }}")
+        else:
+            go = slow
+        if cond is not None:
+            return f"{tag}if ({cond}) {{ {ied}{check}{go} }}"
+        return f"{tag}{ied}{check}{go}"
+
     def _cond(self, mn: str, reg: str) -> str:
         """Condition expression on preferred slot for conditional branches."""
         word = f"ctx->gpr[{reg}]._u32[0]"
@@ -1635,6 +1775,16 @@ def main() -> None:
                         "PS3RECOMP_SPU_CHANNEL_INLINE=1 is set and no channel diagnostic is "
                         "armed; otherwise, and for every other channel, the runtime entry is "
                         "called as without this option (runtime/spu/spu_channel_inline.h)")
+    p.add_argument("--const-indirect", action="store_true",
+                   help="Lift an indirect branch (bi, biz, binz, bihz, bihnz, with or "
+                        "without the interrupt enable/disable bits) whose target register "
+                        "holds a constant set by il/ila in the same straight-line run as a "
+                        "direct branch: the interrupt bit applies, and the transfer still "
+                        "goes through the dispatcher whenever it would take a pending "
+                        "interrupt there. With --merge-chunks, an extra entry that is only "
+                        "such a branch's next instruction no longer starts a merged group. "
+                        "Sony's interrupt-window idiom (`ila $rX,next ; bid $rX`) around "
+                        "every DMA wait is the common case.")
     p.add_argument("--promote-max-regs", type=int, default=0, metavar="N",
                    help="With --promote-regs, leave a function unpromoted when it "
                         "names more than N SPU registers (0 = no limit).")
@@ -1801,11 +1951,25 @@ def main() -> None:
               f"(`bi $rN` where rN is a brsl/bisl link reg): "
               f"{', '.join(f'0x{a:X}' for a in sorted(lifter.link_return))}")
     lifter.func_starts = {s for s, e in bounds}  # for fall-through tail-call chaining
+    if args.const_indirect:
+        # Returns (`bi $r0` that is no computed jump, and link-register
+        # returns) stay host returns.
+        at = {i.addr: i for i in insns}
+        lifter.const_bi = {a: t for a, t in compute_const_indirect(insns, bounds).items()
+                           if a not in lifter.link_return
+                           and not (_bi_target_reg(at[a]) == "0" and a not in lifter.bi_r0_jump)}
+        print(f"  {len(lifter.const_bi)} constant-target indirect branch(es) lifted direct "
+              f"(--const-indirect)")
     groups = {}
     if args.merge_chunks:
         seeds = {base}
         if args.extra_funcs:
             seeds |= {int(x, 0) for x in args.extra_funcs.split(",") if x.strip()}
+        if lifter.const_bi:
+            # An entry that exists only as the continuation of an interrupt-state
+            # branch is now reached by falling through: let the group run on.
+            nexts = {t for a, t in lifter.const_bi.items() if t == a + 4}
+            seeds -= nexts - {base}
         groups = merge_chunk_groups(insns, bounds, args.max_group_insns,
                                     entry_points=seeds)
         print(f"  {len(groups)} merged function group(s) "
