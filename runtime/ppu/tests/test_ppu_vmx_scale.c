@@ -12,6 +12,9 @@
  *        clang-cl /O2 /I runtime\ppu runtime\ppu\tests\test_ppu_vmx_scale.c
  * `test_ppu_vmx_scale bench` also times vcfsx and vctsxs with the library call
  * and with vmx_ldexpf (ns per instruction, four lanes). */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L   /* clock_gettime under -std=c11 */
+#endif
 #include "ppu_vmx.h"
 
 #include <limits.h>
