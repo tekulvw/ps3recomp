@@ -32,6 +32,11 @@ with tempfile.TemporaryDirectory(prefix='native-osk-') as t:
   control_env=env.copy();control_env['TEST_CONTROL_FILE']=str(Path(t)/'control')
   if enabled:control_env['OSK_NATIVE_CONTROL_FILE']=control_env['TEST_CONTROL_FILE']
   subprocess.run([str(out),'control' if enabled else 'control-off'],check=True,timeout=10,env=control_env)
+ # OSK_NATIVE_CONTROL_IDLE_SKIP=1: the mailbox is left alone while no dialog is
+ # loading or open, and confirms an open dialog as before.
+ idle_env=env.copy();idle_env['TEST_CONTROL_FILE']=str(Path(t)/'control-idle')
+ idle_env['OSK_NATIVE_CONTROL_FILE']=idle_env['TEST_CONTROL_FILE'];idle_env['OSK_NATIVE_CONTROL_IDLE_SKIP']='1'
+ subprocess.run([str(out),'control-idle'],check=True,timeout=10,env=idle_env)
 
  if sys.platform=='darwin' and '--mailbox-only' not in sys.argv:
   objects=[]

@@ -19,7 +19,7 @@ b=subprocess.run(cmd,capture_output=True,text=True,timeout=300)
 assert not b.returncode,b.stdout+b.stderr
 env={k:v for k,v in os.environ.items() if not k.startswith(('PAD_','YDKJ_'))}
 ok=True
-for mode in ('drains','default','ports-clear','physical','pressure-sensor','always','other-inputs','analog','owned','owned-focus','owned-osk','owned-expiry','owned-reject','owned-initial','owned-identity','owned-release','owned-symlink','owned-queued'):
+for mode in ('drains','poll-ms','default','ports-clear','physical','pressure-sensor','always','other-inputs','analog','owned','owned-focus','owned-osk','owned-expiry','owned-reject','owned-initial','owned-identity','owned-release','owned-symlink','owned-queued'):
     with tempfile.TemporaryDirectory(prefix='pad-reports-') as d:
         argv=[str(o/'fixture'),mode,str(pathlib.Path(d)/'pad.txt')]
         (o/(mode+'.argv.json')).write_text(json.dumps(argv)+'\n')
