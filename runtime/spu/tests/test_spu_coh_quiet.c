@@ -44,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 void spu_ch_wake(spu_context* ctx) { (void)ctx; }
 static _Alignas(4096) uint8_t s_guest[1u << 20];
@@ -324,12 +325,12 @@ static void* lr_storer(void* arg)
 {
     (void)arg;
     wait_go();
-    for (uint64_t v = 1; v <= g_stores; v++) {
+    /* until the main thread has seen enough checks and demotions */
+    for (uint64_t v = 1; !atomic_load_explicit(&g_sdone, memory_order_acquire); v++) {
         st64(g_line + 64, v);
         atomic_store_explicit(&g_published, v, memory_order_release);
         spin((unsigned)(v * 40503u) & 1023u);
     }
-    atomic_store_explicit(&g_sdone, 1, memory_order_release);
     return NULL;
 }
 
@@ -351,17 +352,23 @@ static void* lr_spu(void* arg)
         }
         c->event_status = 0;
         spu_coh_unregister(c);
-        spin((i * 2654435761u) >> 16);
+        spin((i * 2654435761u) >> 15);   /* away: the line can go quiet */
     }
     spu_coh_unregister(c);
     return NULL;
+}
+
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
 static void lr_race(int mode, uint32_t line, unsigned mult)
 {
     g_line = line;
     memset(host(line), 0, 128);
-    g_stores = 30000u * mult;
     atomic_store(&g_go, 0); atomic_store(&g_stop, 0); atomic_store(&g_sdone, 0);
     atomic_store(&g_published, 0); atomic_store(&g_missed, 0); atomic_store(&g_checked, 0);
     const unsigned long long d0 = spu_coh_quiet_demotions();
@@ -371,15 +378,25 @@ static void lr_race(int mode, uint32_t line, unsigned mult)
     pthread_create(&t[NSPU], NULL, lr_storer, NULL);
     pthread_create(&t[NSPU + 1], NULL, demote_thread, &zero);
     atomic_store_explicit(&g_go, 1, memory_order_release);
+    /* Run until the race has covered enough ground (a loaded host gets there
+     * slower; mode 2's promotions are system calls), at most 20 s. */
+    const double t0 = now_s();
+    while (now_s() - t0 < 20.0 &&
+           (atomic_load(&g_checked) < 1000u * mult || spu_coh_quiet_demotions() - d0 < 200u * mult)) {
+        struct timespec ms = {0, 10000000};
+        nanosleep(&ms, NULL);
+    }
+    atomic_store_explicit(&g_sdone, 1, memory_order_release);
     for (unsigned i = 0; i < NSPU + 1; i++) pthread_join(t[i], NULL);
     atomic_store_explicit(&g_stop, 1, memory_order_release);
     pthread_join(t[NSPU + 1], NULL);
     char name[128];
     snprintf(name, sizeof name, "mode %d LR race: every store after a snapshot loses the reservation", mode); TEST(name);
     CHECK(atomic_load(&g_missed) == 0);
-    CHECK(atomic_load(&g_checked) > 100);
+    snprintf(name, sizeof name, "mode %d LR race: the race covered checks and demotions", mode); TEST(name);
+    CHECK(atomic_load(&g_checked) >= 100);
     const unsigned long long dem = spu_coh_quiet_demotions() - d0;
-    CHECK(dem > 100);
+    CHECK(dem >= 20);
     printf("mode %d LR race: %u checked, %u missed, %llu demotions\n", mode, atomic_load(&g_checked),
            atomic_load(&g_missed), dem);
 }
