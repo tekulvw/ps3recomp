@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Build/run PPU lightweight-lock regression on POSIX; no game or GPU required."""
+"""Build/run PPU lightweight-lock regression on POSIX; no game or GPU required.
+
+Runs the default semaphore lock and the opt-in LWMUTEX_FAST path (with and
+without LWMUTEX_SPIN). --bench also prints per-operation timings."""
 import os
 import platform
 import subprocess
@@ -26,7 +29,17 @@ def main():
                         '-I'+str(out), '-I'+str(ROOT/'include'), '-I'+str(ROOT/'runtime/ppu'),
                         str(ROOT/'runtime/ppu/tests/test_ppu_lwmutex.cpp'), str(out/'compat.o'),
                         '-o', str(out/'test')], check=True)
-        subprocess.run([str(out/'test')], check=True, timeout=15)
+        # The default semaphore, then LWMUTEX_FAST=1 with and without a spin.
+        for extra in ({}, {'LWMUTEX_FAST': '1', 'LWMUTEX_STATS': '1'},
+                      {'LWMUTEX_FAST': '1', 'LWMUTEX_SPIN': '200'}):
+            env = {k: v for k, v in os.environ.items() if not k.startswith('LWMUTEX_')}
+            env.update(extra)
+            subprocess.run([str(out/'test')], check=True, timeout=60, env=env)
+        if '--bench' in sys.argv:
+            for extra in ({}, {'LWMUTEX_FAST': '1'}, {'LWMUTEX_FAST': '1', 'LWMUTEX_SPIN': '200'}):
+                env = {k: v for k, v in os.environ.items() if not k.startswith('LWMUTEX_')}
+                env.update(extra)
+                subprocess.run([str(out/'test'), 'bench'], check=True, timeout=60, env=env)
 
 if __name__=='__main__':
     main()
