@@ -116,6 +116,7 @@ static void wait_go(void) { while (!atomic_load_explicit(&g_go, memory_order_acq
 static int g_quiet;
 static atomic_int g_qstop;
 static atomic_uint g_qdemotes;
+static unsigned long long g_qd_total, g_qp_total;
 static void* demoter_thread(void* arg)
 {
     (void)arg;
@@ -259,8 +260,7 @@ static void race(const char* scheme, uint32_t line, unsigned mult)
         pthread_join(dem, NULL);
         const unsigned long long qd = spu_coh_quiet_demotions() - q_d0, qp = spu_coh_quiet_promotions() - q_p0;
         printf("%s: %llu demotions, %llu promotions\n", scheme, qd, qp);
-        TEST("quiet lines: the line went quiet and came back during the race");
-        CHECK_EQ_U32(qd > 50 && qp > 50, 1);
+        g_qd_total += qd; g_qp_total += qp;   /* coverage, checked over the rounds in main */
     }
 
     uint32_t n;
@@ -298,6 +298,13 @@ int main(int argc, char** argv)
     ps3_spu_ppu_read_snapshot_force(1);
     race(spu_coh_quiet_force(2) == 2 ? "version counters, quiet lines mode 2, snapshot loads"
                                      : "version counters, quiet lines mode 2 (ran as 1), snapshot loads", 0x00031000u, mult);
+    /* A loaded host may give the demoter few chances in one round: more rounds,
+     * on fresh lines, until the races have crossed demotion and promotion
+     * often enough to mean something. */
+    for (uint32_t r = 0; r < 6 && (g_qd_total < 100 || g_qp_total < 100); r++)
+        race("version counters, quiet lines (extra round)", 0x00031400u + r * 0x400u, mult);
+    TEST("quiet lines: the lines went quiet and came back during the races");
+    CHECK_EQ_U32(g_qd_total >= 100 && g_qp_total >= 100, 1);
     ps3_spu_ppu_read_snapshot_force(0);
     spu_coh_quiet_force(0);
     g_quiet = 0;

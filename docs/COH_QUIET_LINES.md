@@ -130,7 +130,12 @@ census slot's holder count.
    active (`g_spu_cohv_old_ppu_resv`), take the protocol path.
 2. Store `L+1` in this thread's slot (relaxed).
 3. Mode 1: full fence (`seq_cst`). Mode 2: compiler barrier only.
-4. Load `P(L)`. If it is set, store 0 in the slot and take the protocol path.
+4. Load L's routing bit (acquire), then `P(L)`. If the line is not routed, or
+   `P(L)` is set, store 0 in the slot and take the protocol path (for a line
+   that is not routed, the protocol path is today's unmarked path). Plain mode
+   exists only for routed lines. A line's first mark sets `P(L)` before the
+   routing bit, so a writer that sees the routing bit also sees `P(L)`, and the
+   first mark has no announced writers to wait for.
 5. Store the value (relaxed atomic of its size).
 6. Store 0 in the slot (release).
 
@@ -258,7 +263,10 @@ Not changed:
   inline and wrapper paths without an announcement, exactly as today, so the
   window between such a store's bitmap check and its store stays the same once
   per line. Re-promotion does not reopen it, because every plain-mode store of a
-  routed line announces.
+  routed line announces. The race tests mark their lines before racing on them
+  for this reason. An early run of the LR race on Linux x86-64 left the line
+  unmarked and saw exactly this window once in 8,915 checks: a store to the
+  never-marked line was delayed across the line's first GETLLAR.
 - **DMA GETs** of marked lines read plainly, as today.
 
 ## 7. Memory ordering

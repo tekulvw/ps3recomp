@@ -49,7 +49,11 @@ static inline int quiet_proto(uint32_t l, int order)
 }
 
 /* cohv_mark: a line's first mark puts it in protocol mode before the routing
- * bit is set, so a path that sees the routing bit also sees protocol mode. */
+ * bit is set, so a path that sees the routing bit also sees protocol mode.
+ * Plain mode is only for routed lines (quiet_begin checks the routing bit
+ * after its announcement), so no announced writer can be on a line being
+ * marked for the first time and nothing needs draining here. Writers of a
+ * never-marked line keep today's first-mark window. */
 static void quiet_first_mark(uint32_t l)
 {
     __atomic_fetch_or(&s_proto_bitmap[l >> 3], (unsigned char)(1u << (l & 7)), __ATOMIC_SEQ_CST);
@@ -125,7 +129,13 @@ static inline uint32_t* quiet_begin(uint32_t l)
     if (s_quiet_mode == 2) __atomic_signal_fence(__ATOMIC_SEQ_CST);
     else __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
-    if (quiet_proto(l, __ATOMIC_RELAXED)) { __atomic_store_n(s, 0u, __ATOMIC_RELAXED); return NULL; }
+    /* Routed first, then the mode: the first mark sets the mode before the
+     * routing bit, so a routed line seen here shows its protocol bit. */
+    if (!((__atomic_load_n(&s_coh_bitmap[l >> 3], __ATOMIC_ACQUIRE) >> (l & 7)) & 1u) ||
+        quiet_proto(l, __ATOMIC_RELAXED)) {
+        __atomic_store_n(s, 0u, __ATOMIC_RELAXED);
+        return NULL;
+    }
     return s;
 }
 
