@@ -21,6 +21,9 @@
  *         runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
  *         runtime/platform/win32_compat.c -lpthread -lm
  *
+ * COHV_PATHS_QUIET=1 (or 2) runs them with quiet coherence lines on, every line
+ * put back in plain mode between the steps (docs/COH_QUIET_LINES.md).
+ *
  * Exit code: 0 if all passed, 1 if any failed. Final line prints a summary.
  */
 
@@ -45,6 +48,7 @@ void ps3_jobio_event(struct spu_context* c, uint32_t k, uint32_t cmd, uint32_t l
 #include "../../ppu/ppu_memory.h"
 #include "../spu_coh_section.h"
 #include "../spu_coh_version.h"
+#include "../spu_coh_quiet.h"
 
 static int g_pass, g_fail;
 static const char* g_current = "(none)";
@@ -77,11 +81,19 @@ static void spu_dma(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size, 
 /* What the guest does to learn about events: rchcnt SPU_RdEventStat. */
 static int lr(spu_context* ctx) { (void)spu_rchcnt(ctx, SPU_RdEventStat); return (ctx->event_status & SPU_EVENT_LR) != 0; }
 
+static int g_quiet;   /* COHV_PATHS_QUIET=1|2: quiet coherence lines (spu_coh_quiet.h) */
 static void reset(void)
 {
+    if (g_quiet) {   /* contexts give back their census attachments, lines go plain */
+        spu_coh_unregister(&g_a); spu_coh_unregister(&g_b);
+    }
     spu_context_init(&g_a, 0); g_a.spu_id = 0;
     spu_context_init(&g_b, 0); g_b.spu_id = 1;
     memset(g_guest_mem + LINE_A, 0, 0x400);
+    if (g_quiet) {
+        for (uint32_t l = LINE_A; l < LINE_A + 0x400u; l += 128u) (void)spu_coh_quiet_force_demote(l);
+        (void)spu_coh_quiet_force_demote(LINE_T);
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -328,6 +340,11 @@ int main(void)
      * for comparison: they are written to hold on both. */
     const char* scheme = getenv("COHV_PATHS_SCHEME");
     spu_coh_versions_install(!(scheme && !strcmp(scheme, "legacy")));
+    const char* q = getenv("COHV_PATHS_QUIET");
+    if (q && atoi(q) > 0) {
+        g_quiet = spu_coh_quiet_force(atoi(q));
+        printf("quiet coherence lines: mode %d\n", g_quiet);
+    }
     const char* it = getenv("COHV_PATHS_ITERS");
     if (it && atoi(it) > 0) T_ITERS = atoi(it);
     test_writers();

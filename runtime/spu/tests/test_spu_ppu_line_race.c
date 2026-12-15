@@ -65,6 +65,7 @@ void ps3_jobio_event(struct spu_context* c, uint32_t k, uint32_t cmd, uint32_t l
  * store and store-conditional path. */
 #include "../spu_channels.c"
 #include "../../ppu/ppu_memory.h"
+#include "../spu_coh_quiet.h"
 
 static int g_pass, g_fail;
 static const char* g_current = "(none)";
@@ -110,6 +111,27 @@ static uint32_t spu_atomic(spu_context* ctx, uint32_t cmd)
 
 static void wait_go(void) { while (!atomic_load_explicit(&g_go, memory_order_acquire)) { } }
 
+/* Quiet coherence lines (PS3RECOMP_COH_QUIET_LINES): the SPU contexts detach
+ * after each commit and pause now and then, and a demoter thread puts the line
+ * in plain mode whenever nothing holds it, so plain stores and loads race the
+ * promotions back to the protocol. */
+static int g_quiet;
+static atomic_int g_qstop;
+static atomic_uint g_qdemotes;
+static void* demoter_thread(void* arg)
+{
+    (void)arg;
+    while (!atomic_load_explicit(&g_qstop, memory_order_acquire))
+        if (spu_coh_quiet_force_demote(g_line)) atomic_fetch_add(&g_qdemotes, 1);
+    return NULL;
+}
+static void quiet_after_commit(spu_context* ctx, unsigned i)
+{
+    if (!g_quiet) return;
+    spu_coh_unregister(ctx);
+    if ((i & 7u) == 0) { static volatile unsigned sink; (void)sink; for (unsigned k = (i * 2654435761u) >> 18; k; k--) sink = k; }
+}
+
 static void* spu_thread(void* arg)
 {
     spu_context* ctx = (spu_context*)arg;
@@ -127,6 +149,7 @@ static void* spu_thread(void* arg)
             if (spu_atomic(ctx, MFC_PUTLLC_CMD) == 0) break;   /* 0 = PUTLLC succeeded */
             atomic_fetch_add_explicit(&g_putllc_fails, 1, memory_order_relaxed);
         }
+        quiet_after_commit(ctx, i);
     }
     return NULL;
 }
@@ -184,8 +207,20 @@ static void race(const char* scheme, uint32_t line, unsigned mult)
     }
     pthread_create(&t[NSPU], NULL, ppu_sc_thread, NULL);
     pthread_create(&t[NSPU + 1], NULL, ppu_store_thread, NULL);
+    pthread_t dem;
+    const unsigned long long q_d0 = spu_coh_quiet_demotions(), q_p0 = spu_coh_quiet_promotions();
+    atomic_store(&g_qstop, 0);
+    if (g_quiet) pthread_create(&dem, NULL, demoter_thread, NULL);
     atomic_store_explicit(&g_go, 1, memory_order_release);
     for (unsigned i = 0; i < NSPU + 2; i++) pthread_join(t[i], NULL);
+    atomic_store_explicit(&g_qstop, 1, memory_order_release);
+    if (g_quiet) {
+        pthread_join(dem, NULL);
+        const unsigned long long qd = spu_coh_quiet_demotions() - q_d0, qp = spu_coh_quiet_promotions() - q_p0;
+        printf("%s: %llu demotions, %llu promotions\n", scheme, qd, qp);
+        TEST("quiet lines: the line went quiet and came back during the race");
+        CHECK_EQ_U32(qd > 50 && qp > 50, 1);
+    }
 
     const uint8_t* l = g_guest_mem + line;
     char name[160];
@@ -212,6 +247,13 @@ int main(int argc, char** argv)
     race("lock-line scheme", 0x00030000u, mult);
     spu_coh_versions_install(1);
     race("version counters", 0x00030400u, mult);
+    /* Quiet lines, modes 1 and 2 (mode 2 runs as mode 1 without a process-wide barrier). */
+    g_quiet = 1;
+    race(spu_coh_quiet_force(1) == 1 ? "version counters, quiet lines mode 1" : "quiet lines off?", 0x00030800u, mult);
+    race(spu_coh_quiet_force(2) == 2 ? "version counters, quiet lines mode 2" : "version counters, quiet lines mode 2 (ran as 1)",
+         0x00030C00u, mult);
+    spu_coh_quiet_force(0);
+    g_quiet = 0;
     spu_coh_versions_install(0);
 
     printf("\nPPU/SPU same-line race tests: %d passed, %d failed\n", g_pass, g_fail);

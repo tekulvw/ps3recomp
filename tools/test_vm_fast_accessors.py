@@ -26,6 +26,7 @@ root = Path(__file__).resolve().parents[1]
 driver = r'''
 #include "ppu_recomp.h"
 #include "spu_coherency.h"
+#include "spu_coh_quiet.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -84,6 +85,24 @@ int main(int argc, char** argv) {
     vm_write8(line + 5, 3); look(); unpark(); assert(g_spu.resv_valid == 0 && (g_spu.event_status & SPU_EVENT_LR) && wakes == 2);
     spu_coh_unregister(&g_spu);
     puts("coherency: stores to a reserved line raise LR, a store to the next line does not");
+    // Quiet coherence lines (PS3RECOMP_COH_QUIET_LINES): with nothing holding the line it can go
+    // plain, and stores and loads of one value then land directly (the fast store's quiet path);
+    // a new reservation takes it back, and a store then costs that reservation again.
+    if (v && spu_coh_quiet_mode()) {
+      g_spu.event_status = 0;
+      assert(spu_coh_quiet_force_demote(line) && spu_coh_quiet_is_plain(line));
+      vm_write32(line + 0x10, 0xCAFEF00Du); vm_write64(line + 0x18, 0x0102030405060708ull); vm_write8(line + 0x21, 0x99);
+      assert(be(vm_base + line + 0x10, 4) == 0xCAFEF00Du && vm_read32(line + 0x10) == 0xCAFEF00Du);
+      assert(be(vm_base + line + 0x18, 8) == 0x0102030405060708ull && vm_read64(line + 0x18) == 0x0102030405060708ull);
+      assert(vm_read8(line + 0x21) == 0x99 && spu_coh_quiet_is_plain(line));
+      reserve(); assert(!spu_coh_quiet_is_plain(line));
+      vm_write32(line + 0x10, 0xCAFEF00Du); look(); unpark();   // the same value: still a loss
+      assert(g_spu.resv_valid == 0 && (g_spu.event_status & SPU_EVENT_LR));
+      spu_coh_unregister(&g_spu);
+      puts("quiet lines: plain-mode stores and loads land; a reserved line is back in protocol mode");
+    } else {
+      puts("quiet lines: plain-mode stores and loads land; a reserved line is back in protocol mode");
+    }
   } else if (!strcmp(mode, "force-read")) {
     vm_write32(0x00100100u, 1); assert(vm_read32(0x00100100u) == 0xCAFEu);
     puts("force-read: PPU_FORCE_READ_ADDR still forces its value");
