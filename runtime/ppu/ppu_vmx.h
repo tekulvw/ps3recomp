@@ -300,20 +300,45 @@ VMX_FUN(vmx_vrfiz, truncf(f), 0, 2)
 VMX_FUN(vmx_vrfip, ceilf(f), 1, 2)
 VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
 
+/* x * 2^n, rounded once to float: the value ldexpf(x, n) returns, for every x
+ * (zeros, denormals, infinities, NaNs) and every n, without the C library.
+ * MSVC's ldexpf is (float)ldexp((double)x, n), and its ldexp saves and
+ * restores the FP status word around the scaling (_ctrlfp, _decomp): three
+ * calls per lane, and the int<->float conversions below ran it for every lane.
+ *
+ * Why it is exact: a float has a 24-bit significand and an exponent in
+ * [-149, 127]. For |n| <= 300, x * 2^n lies inside the normal double range
+ * ([2^-449, 2^428]), so the double product is exact and the conversion to
+ * float is the only rounding, as in ldexp. Beyond that range the answer no
+ * longer depends on n: any nonzero finite x times 2^n with n > 300 is past
+ * FLT_MAX, and with n < -300 it is below half the smallest denormal, so both
+ * round to the same infinity or signed zero as at n = +-300. So n is clamped
+ * to [-300, 300]. Zeros, infinities and NaNs pass through the multiply
+ * unchanged (a signalling NaN comes back quiet, as through ldexp). The
+ * rounding is the host's default (to nearest), as everywhere in this file.
+ * runtime/ppu/tests/test_ppu_vmx_scale.c checks it against the C library. */
+VMX_INL float vmx_ldexpf(float x, int n) {
+    if (n > 300) n = 300;
+    else if (n < -300) n = -300;
+    const uint64_t bits = (uint64_t)(1023 + n) << 52;
+    double scale; memcpy(&scale, &bits, 8);
+    return (float)((double)x * scale);
+}
+
 /* int <-> float with a 2^uimm scale */
 VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
-    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
+    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(vmx_ldexpf((float)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
 VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
-    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)(int32_t)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
+    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(vmx_ldexpf((float)(int32_t)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
 VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
-    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * ldexpf(1.0f, (int)uimm); int32_t v;
+    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * vmx_ldexpf(1.0f, (int)uimm); int32_t v;
         if (f != f) v = 0;
         else if (f < -2147483648.0f) { v = INT32_MIN; *vscr |= VMX_SAT; }
         else if (f >= 2147483648.0f) { v = INT32_MAX; *vscr |= VMX_SAT; }
         else v = (int32_t)f;
         vmx_sw(r, i, (uint32_t)v); } VMX_OUT; }
 VMX_INL void vmx_vctuxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
-    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * ldexpf(1.0f, (int)uimm); uint32_t v;
+    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * vmx_ldexpf(1.0f, (int)uimm); uint32_t v;
         if (f != f) v = 0;
         else if (f < 0.0f) { v = 0; *vscr |= VMX_SAT; }
         else if (f >= 4294967296.0f) { v = 0xFFFFFFFFu; *vscr |= VMX_SAT; }
