@@ -63,4 +63,12 @@ static inline int spu_channel_inline_on(void)
     return g_spu_dispatch_gates.channel_inline > 0;
 }
 
+/* --inline-machstat (spu_lifter.py): the machine-status read. Only the
+ * interrupt-enable bit is reported -- spu_rdch answers the same from the same
+ * field -- and nothing else happens: no other state is read or changed. */
+static inline u128 spu_rdch_machstat(const spu_context* ctx)
+{
+    return spu_make_preferred_u32((uint32_t)ctx->int_enable & 1u);
+}
+
 #endif /* SPU_CHANNEL_INLINE_H */

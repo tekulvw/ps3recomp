@@ -19,10 +19,15 @@ and drain under each switch state:
 4. The promoted inline form has no register store or reload in its inline arm
    and keeps the store in its call arm.
 
+5. --inline-machstat additionally reads SPU_RdMachStat inline under the same
+   switch: same results under every switch state and diagnostic, no register
+   traffic in its inline arm.
+
 Bug controls (always run): the guard dropped (the diagnostic then misses the
 latch writes), a latch stored into the wrong field (in the generated code and
 in the shared header), the tag mask dropped, a status read from the wrong
-field, and the call arm's register store removed (the lifter refuses it).
+field, the call arm's register store removed (the lifter refuses it), and the
+machine status read from the wrong bit.
 """
 import os, pathlib, re, shutil, struct, subprocess, sys, tempfile, json
 if os.name == 'nt':
@@ -77,7 +82,7 @@ def program():
     ]
     return struct.pack('>%dI' % len(words), *words)
 
-def lift(tmp, image, name, promote, inline, lifter=None):
+def lift(tmp, image, name, promote, inline, lifter=None, extra=()):
     (tmp / 'bounds.json').write_text(json.dumps([{'start': hex(BASE), 'end': hex(BASE + len(image))}]))
     out = tmp / name
     cmd = [sys.executable, str(lifter or ROOT / 'tools/spu_lifter.py'), str(tmp / 'program.bin'), '--base', hex(BASE),
@@ -86,6 +91,7 @@ def lift(tmp, image, name, promote, inline, lifter=None):
         cmd.append('--promote-regs')
     if inline:
         cmd.append('--inline-channels')
+    cmd += list(extra)
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         return None, r.stdout + r.stderr
@@ -139,6 +145,11 @@ def main():
                 out, src = lift(tmp, image, name, promote, inline)
                 assert out, src
                 lifts[name] = (out, src)
+        for promote in (False, True):
+            name = ('promoted' if promote else 'plain') + '_inline_mach'
+            out, src = lift(tmp, image, name, promote, True, extra=('--inline-machstat',))
+            assert out, src
+            lifts[name] = (out, src)
 
         # 1. The option off is the lifter on main, byte for byte.
         ref = tmp / 'spu_lifter_main.py'
@@ -180,6 +191,15 @@ def main():
             if 'spu_channel_inline_on()' in line:
                 assert 'ctx->gpr' not in line.split('}', 1)[1], 'reload after an inline channel op: ' + line
         print('PASS generated text: 18 inline arms without register traffic, 18 call arms with their stores, 9 calls kept')
+        msrc = lifts['plain_inline_mach'][1]
+        assert re.search(r'if \(spu_channel_inline_on\(\)\) ctx->gpr\[31\] = spu_rdch_machstat\(ctx\); '
+                         r'else \{ ctx->gpr\[31\] = spu_rdch\(ctx, SPU_RdMachStat\); \}', msrc), 'machstat text'
+        assert msrc.replace('if (spu_channel_inline_on()) ctx->gpr[31] = spu_rdch_machstat(ctx); else { ctx->gpr[31] = '
+                            'spu_rdch(ctx, SPU_RdMachStat); }', 'spu_rdch_machstat_site') != msrc
+        pm = lifts['promoted_inline_mach'][1]
+        arm = re.search(r'if \(spu_channel_inline_on\(\)\) (rg31 = [^;]*;) else \{ ((?:ctx->gpr\[\d+\] = SPU_PR_U\(rg\d+\); )+)', pm)
+        assert arm and 'spu_rdch_machstat(ctx)' in arm.group(1) and 'ctx->gpr' not in arm.group(1), 'promoted machstat arm'
+        print('PASS --inline-machstat text: the inline read, its call arm with the register store')
 
         exes = {}
         for name, (out, _) in lifts.items():
@@ -208,7 +228,7 @@ def main():
         plain_h = histograms(run(exes['plain'], SPU_CHHIST='1')[1])
         assert plain_h['chw'][16] == 3 and plain_h['chw'][18] == 3 and plain_h['chw'][20] == 3 and plain_h['chw'][22] == 2, plain_h
         assert plain_h['chr'][24] == 2 and plain_h['chr'][12] == 1 and plain_h['chr'][27] == 2, plain_h
-        for name in ('plain_inline', 'promoted_inline'):
+        for name in ('plain_inline', 'promoted_inline', 'plain_inline_mach', 'promoted_inline_mach'):
             for diag in ({'SPU_CHHIST': '1'}, {'SPU_CHHIST': '1', 'PS3RECOMP_MFC_FAST': '1'}):
                 got, err = run(exes[name], **{SWITCH: '1'}, **diag)
                 assert got.startswith('inline=0 fast=0 '), (name, got)
@@ -272,6 +292,11 @@ def main():
             out, msg = lift(tmp, image, 'bad_' + str(len(old)), True, True, lifter=bad_lifter)
             assert out is None and 'unflushed call' in msg, msg[-800:]
         print('PASS rejected bug control: a call arm without its register store is refused by the lifter')
+        # f. The machine status from the wrong bit (the shared header).
+        got, _ = run(mutant('machstat', lifts['promoted_inline_mach'][1],
+                            ('(uint32_t)ctx->int_enable & 1u);', '((uint32_t)ctx->int_enable & 1u) ^ 1u);')), **{SWITCH: '1'})
+        assert strip_words(got) != strip_words(want), 'bug control not detected: machine status bit'
+        print('PASS rejected bug control: the machine status read from the wrong bit')
     print('PASS inline channel form matches the plain lift under every switch state and diagnostic')
 
 if __name__ == '__main__':

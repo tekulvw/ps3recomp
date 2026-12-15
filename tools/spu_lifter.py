@@ -627,7 +627,8 @@ _PR_CTX_CALL = re.compile(r"\b(\w+)\(ctx\b")
 # out-of-line diagnostics) and never longjmp. The channel helpers are the
 # inline arm of --inline-channels (runtime/spu/spu_channel_inline.h); their
 # call arm keeps its own store marker.
-_PR_INLINE_CTX = {"spu_pr_lq", "spu_pr_stq", "spu_mfc_latch_write", "spu_rdch_latched"}
+_PR_INLINE_CTX = {"spu_pr_lq", "spu_pr_stq", "spu_mfc_latch_write", "spu_rdch_latched",
+                  "spu_rdch_machstat"}
 
 # --inline-channels: the channel numbers whose write (a parameter latch) or
 # read (latched status) lifted code performs itself when the switch is on.
@@ -912,6 +913,53 @@ static inline void spu_pr_stq(spu_context* ctx, uint8_t* ls, uint32_t lsa, u128 
 """
 
 
+# --byte-idioms: the insertion-mask generators and the kind of shufb insertion
+# each one's mask selects (spu_helpers.h, spu_shufb_ins*).
+_INSERT_GEN = {"cbd": "b", "cbx": "b", "chd": "h", "chx": "h",
+               "cwd": "w", "cwx": "w", "cdd": "d", "cdx": "d"}
+# Instructions that end the straight-line run the analysis follows: control
+# can leave or enter, or something outside the instruction stream (a call, a
+# channel, a stop) runs before the next one.
+_INSERT_BARRIER = {"br", "bra", "brsl", "brasl", "bi", "bisl", "bisled", "biz", "binz", "bihz",
+                   "bihnz", "brz", "brnz", "brhz", "brhnz", "iret", "stop", "stopd",
+                   "rdch", "wrch", "rchcnt", "heq", "heqi", "hgt", "hgti", "hlgt", "hlgti"}
+
+
+def compute_insert_shufb(body, labels) -> dict:
+    """{shufb address: "b"|"h"|"w"|"d"} for each shufb in `body` (one lifted
+    function's instructions, in address order) whose control register holds,
+    on every path to it, the mask an insertion generator (cbd/cbx, chd/chx,
+    cwd/cwx, cdd/cdx) wrote: the generator comes earlier in the same
+    straight-line run -- no label between them, no branch, call, channel
+    operation or stop -- and nothing in between writes that register."""
+    fused, gen = {}, {}
+    for insn in body:
+        if insn.addr in labels:
+            gen = {}
+        mn = insn.mnemonic
+        if mn == "shufb":
+            ops = _ops(insn.operands)
+            rc = int(_reg(ops[3]))
+            if rc in gen:
+                fused[insn.addr] = gen[rc]
+        if mn in _INSERT_BARRIER:
+            gen = {}
+            continue
+        if mn in _NO_RT_WRITE:
+            continue
+        # The destination: operand 0 (an RRR form keeps rc, not rt, in the low
+        # bits); both candidates are dropped, which only forgets more.
+        ops = _ops(insn.operands)
+        dest = {insn.raw & 0x7F}
+        if ops and ops[0].startswith("$r"):
+            dest.add(int(_reg(ops[0])))
+        for r in dest:
+            gen.pop(r, None)
+        if mn in _INSERT_GEN and ops and ops[0].startswith("$r"):
+            gen[int(_reg(ops[0]))] = _INSERT_GEN[mn]
+    return fused
+
+
 # lv2 stop-and-signal syscalls that resume at the next instruction (the same
 # set as find_spu_functions.LV2_RESUMING_STOPS, which decides function extents).
 LV2_RESUMING_STOPS = {0x100, 0x110, 0x111}
@@ -920,13 +968,19 @@ class SPULifter:
     def __init__(self, trace: bool = False, prefix: str = "", verified_code_image: int = 0,
                  verified_code_spans: bool = False, connected_regions: bool = False, region_bytes: int = 1024,
                  observe_original_work: bool = False, promote_regs: bool = False,
-                 promote_max_regs: int = 0, inline_channels: bool = False):
+                 promote_max_regs: int = 0, inline_channels: bool = False,
+                 inline_machstat: bool = False, byte_idioms: bool = False):
         if promote_regs and (trace or observe_original_work or connected_regions):
             raise ValueError("--promote-regs cannot be combined with --trace, "
                              "--observe-original-work or --connected-regions")
         self.promote_regs = promote_regs
         self.promote_max_regs = promote_max_regs
         self.inline_channels = inline_channels
+        self.inline_machstat = inline_machstat
+        self.byte_idioms = byte_idioms
+        # --byte-idioms: {shufb address: insertion kind} for the function being lifted.
+        self._fused: dict = {}
+        self.fused_count = 0
         # --const-indirect: {bi-family address: constant target} (compute_const_indirect).
         self.const_bi: dict = {}
         self.functions: list[LiftedFunction] = []
@@ -981,6 +1035,9 @@ class SPULifter:
             if ctgt is not None and start <= ctgt < end and ctgt != insn.addr + 4:
                 internal.add(ctgt)
 
+        if self.byte_idioms:
+            self._fused = compute_insert_shufb([i for i in insns if start <= i.addr < end], internal)
+            self.fused_count += len(self._fused)
         last_insn = None
         promo_items = []
         for insn in insns:
@@ -1236,6 +1293,8 @@ class SPULifter:
             "cwx": "spu_cwx", "cdx": "spu_cdx",
         }
         if mn in rr_bin:
+            if self.byte_idioms and mn in ("rotqby", "shlqby"):
+                return f"{g(rt())} = spu_{mn}_tab({g(ra())}, {g(rb())});"
             return f"{g(rt())} = {rr_bin[mn]}({g(ra())}, {g(rb())});"
 
         # ---- unary (register) ----
@@ -1311,6 +1370,9 @@ class SPULifter:
             return f"{g(rt())} = spu_selb({g(ra())}, {g(rb())}, {g(rc)});"
         if mn == "shufb":
             rc = _reg(ops[3])
+            kind = self._fused.get(addr) if self.byte_idioms else None
+            if kind:
+                return f"{g(rt())} = spu_shufb_ins{kind}({g(ra())}, {g(rb())}, {g(rc)});"
             return f"{g(rt())} = spu_shufb({g(ra())}, {g(rb())}, {g(rc)});"
         if mn in ("fma", "fms", "fnms", "mpya"):
             rc = _reg(ops[3])
@@ -1349,6 +1411,10 @@ class SPULifter:
         # ---- channel ops ----
         if mn == "rdch":
             ch = _chan_number(ops[1])
+            if self.inline_machstat and ch == 13:
+                # The machine status: the interrupt-enable bit (spu_rdch_machstat).
+                return (f"if (spu_channel_inline_on()) {g(rt())} = spu_rdch_machstat(ctx); "
+                        f"else {{ {_F}{g(rt())} = spu_rdch(ctx, SPU_RdMachStat); }}")
             if self.inline_channels and ch in _INLINE_RDCH:
                 # Latched status: read the context field when the switch is on
                 # (spu_channel_inline.h), else today's call. The call arm stores
@@ -1785,6 +1851,18 @@ def main() -> None:
                         "such a branch's next instruction no longer starts a merged group. "
                         "Sony's interrupt-window idiom (`ila $rX,next ; bid $rX`) around "
                         "every DMA wait is the common case.")
+    p.add_argument("--inline-machstat", action="store_true",
+                   help="Read SPU_RdMachStat (the interrupt-enable bit) in the lifted code when "
+                        "the runtime switch PS3RECOMP_SPU_CHANNEL_INLINE=1 is set and no channel "
+                        "diagnostic is armed (runtime/spu/spu_channel_inline.h), with no runtime "
+                        "call and no promoted-register store and reload around it; otherwise "
+                        "today's call. Requires --inline-channels.")
+    p.add_argument("--byte-idioms", action="store_true",
+                   help="Lift a shufb whose control register holds an insertion mask from "
+                        "cbd/cbx, chd/chx, cwd/cwx or cdd/cdx (written earlier in the same "
+                        "straight-line run, not overwritten since) as the insertion it is, and "
+                        "rotqby/shlqby with a register amount as one table-driven byte permute "
+                        "(runtime/spu/spu_helpers.h, spu_shufb_ins*, spu_*_tab).")
     p.add_argument("--promote-max-regs", type=int, default=0, metavar="N",
                    help="With --promote-regs, leave a function unpromoted when it "
                         "names more than N SPU registers (0 = no limit).")
@@ -1809,6 +1887,8 @@ def main() -> None:
         p.error("--promote-regs cannot be combined with --trace, --observe-original-work or --connected-regions")
     if args.promote_max_regs and not args.promote_regs:
         p.error("--promote-max-regs requires --promote-regs")
+    if args.inline_machstat and not args.inline_channels:
+        p.error("--inline-machstat requires --inline-channels")
     if args.connected_regions and not (args.verified_code_image and args.verified_code_spans):
         p.error("--connected-regions requires --verified-code-image and --verified-code-spans")
     if args.auto_functions:
@@ -1929,7 +2009,9 @@ def main() -> None:
                       observe_original_work=args.observe_original_work,
                       promote_regs=args.promote_regs,
                       promote_max_regs=args.promote_max_regs,
-                      inline_channels=args.inline_channels)
+                      inline_channels=args.inline_channels,
+                      inline_machstat=args.inline_machstat,
+                      byte_idioms=args.byte_idioms)
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "
@@ -1976,6 +2058,8 @@ def main() -> None:
               f"(--merge-chunks, max {args.max_group_insns} insns)")
     for s, e in bounds:
         lifter.lift_function(insns, s, groups.get(s, e))
+    if args.byte_idioms:
+        print(f"  {lifter.fused_count} shufb insertion(s) lifted as inserts (--byte-idioms)")
 
     os.makedirs(args.output, exist_ok=True)
     hp = os.path.join(args.output, args.header_name)
