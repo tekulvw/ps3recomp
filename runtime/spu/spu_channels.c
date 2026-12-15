@@ -365,6 +365,18 @@ void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc
 static SPU_TLS jmp_buf s_spu_halt_env;
 static SPU_TLS int     s_spu_halt_armed = 0;
 
+void spu_lean_abandoned(spu_context* ctx, uint32_t kept, const char* where)
+{
+    if (ctx->lean_depth > kept) {
+        static int _n = 0;
+        if (PS3_LOG_FIRST(_n, 16))
+            fprintf(stderr, "[spu] %s abandoned %u --lean-calls frame(s) at 0x%05X img=%d: their callers' "
+                    "registers outside the callees were not stored and are lost (lift without --lean-calls)\n",
+                    where, ctx->lean_depth - kept, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->image_id);
+    }
+    ctx->lean_depth = kept;
+}
+
 /* A non-local return replaces the old host call chain without changing
  * any architectural registers, local store, or pending guest work. */
 void spu_restart_dispatch(spu_context* ctx)
@@ -523,6 +535,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
      * halted at: two frames per quantum for an idle job manager, and the
      * recursion guard halted the SPU at 2000 after a few minutes of idling. */
     ctx->host_depth = 0;
+    ctx->lean_depth = 0;
     ctx->irq_frame = 0;
     ctx->drain_ret_pc = 0;
     /* Nest-safe: a job run synchronously from inside another SPU's execution
@@ -544,6 +557,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
     case 1:
         ctx->region_dispatch_valid=0;
         halted = 1;
+        ctx->lean_depth = 0;   /* a halted run is not resumed */
         g_spu_trampoline_fn = 0;
         break;
     case 2:
@@ -551,6 +565,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         /* A one-way guest stack reset invalidates every lifted host caller.
          * Re-enter its target with the same guest state on the driver stack. */
         ctx->host_depth = 0;
+        spu_lean_abandoned(ctx, 0, "restart");
         g_spu_trampoline_fn = 0;
         spu_indirect_branch(ctx);
         SPU_DRAIN(ctx);
@@ -594,6 +609,7 @@ static int spu_native_service_call_impl(spu_context* ctx,uint32_t entry_pc,uint3
         return -1;
     const uint32_t stack = ctx->gpr[1]._u32[0];
     const uint32_t depth = ctx->host_depth;
+    const uint32_t lean = ctx->lean_depth;
     const uint32_t outer_return = ctx->drain_ret_pc;
     const int image = ctx->image_id;
     const int outer_armed = s_spu_halt_armed;
@@ -610,6 +626,7 @@ static int spu_native_service_call_impl(spu_context* ctx,uint32_t entry_pc,uint3
          * enclosing native POD owner remains below this landing pad. Its
          * effects and state are not recreated or replayed. */
         ctx->host_depth = depth + 1;
+        if (reason) spu_lean_abandoned(ctx, lean, "service restart");
         ctx->irq_frame = 0;
         ctx->region_dispatch_valid = 0;
         if (reason == 0 && entry_pc == return_pc) {
@@ -641,6 +658,7 @@ static int spu_native_service_call_impl(spu_context* ctx,uint32_t entry_pc,uint3
     }
     g_spu_trampoline_fn = 0;
     ctx->host_depth = depth;
+    ctx->lean_depth = lean;
     ctx->irq_frame = 0;
     ctx->drain_ret_pc = outer_return;
     ctx->region_dispatch_valid = 0;
@@ -661,7 +679,7 @@ int spu_native_owner_call(spu_context* ctx, void (*body)(spu_context*))
 {
     if (!ctx || !body || ctx->status != SPU_STATUS_RUNNING) return -1;
     const int outer_armed = s_spu_halt_armed;
-    const uint32_t depth = ctx->host_depth, outer_return = ctx->drain_ret_pc;
+    const uint32_t depth = ctx->host_depth, outer_return = ctx->drain_ret_pc, lean = ctx->lean_depth;
     jmp_buf outer_env;
     if (outer_armed) memcpy(outer_env, s_spu_halt_env, sizeof outer_env);
     s_spu_halt_armed = 1;
@@ -670,6 +688,8 @@ int spu_native_owner_call(spu_context* ctx, void (*body)(spu_context*))
     if (!reason) body(ctx);
     if (reason) {
         ctx->host_depth = depth;
+        if (reason == 2) spu_lean_abandoned(ctx, lean, "owner restart");
+        ctx->lean_depth = lean;
         ctx->drain_ret_pc = outer_return;
         ctx->region_dispatch_valid = 0;
         g_spu_trampoline_fn = 0;
