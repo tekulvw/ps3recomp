@@ -16,6 +16,9 @@
 #include <stdlib.h>
 #include "ps3emu/log_first.h"
 #include "../spu/spurs_latency.h"   /* SPURS_JOB_LATENCY_STATS, SPURS_POLL_WAKE (off) */
+#ifdef _WIN32
+#include "usleep_tsc.h"               /* USLEEP_TSC (off) */
+#endif
 #ifndef _WIN32
 #include <sched.h>
 #endif
@@ -51,6 +54,32 @@ int lv2_deadline_passed(int64_t deadline)
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return now.QuadPart >= deadline;
+}
+
+/* USLEEP_TSC=1: see usleep_tsc.h. Returns the TSC deadline for a sub-ms
+ * usleep of `qpc_wait` QPC ticks, or 0 to keep the QPC loop for this call.
+ * *qpc_start gets the QPC reading either way. */
+static usleep_tsc_anchor s_usleep_tsc_anchor;
+static uint64_t usleep_tsc_deadline_now(int64_t qpc_wait, LARGE_INTEGER* qpc_start)
+{
+    static int s_on = -1;
+    if (s_on < 0) {
+        const char* e = getenv("USLEEP_TSC");
+        const int want = e && !strcmp(e, "1");
+        s_on = want && USLEEP_TSC_AVAILABLE && usleep_tsc_invariant();
+        if (want) fprintf(stderr, "[sys_timer] USLEEP_TSC: %s\n", s_on
+            ? "sub-ms usleep deadlines on the invariant TSC (QPC-calibrated)"
+            : "no invariant TSC on this CPU; QPC kept");
+    }
+    if (!s_on) { QueryPerformanceCounter(qpc_start); return 0; }
+    usleep_tsc_pair p;
+    p.tsc_before = usleep_tsc_read();
+    QueryPerformanceCounter(qpc_start);
+    p.tsc_after = usleep_tsc_read();
+    p.ref = qpc_start->QuadPart;
+    if (usleep_tsc_anchor_offer(&s_usleep_tsc_anchor, &p)) return 0;
+    return usleep_tsc_deadline(&s_usleep_tsc_anchor, &p, qpc_wait,
+                               (int64_t)s_qpc_freq.QuadPart * USLEEP_TSC_MIN_SPAN_S);
 }
 #endif
 
@@ -270,13 +299,20 @@ int64_t sys_timer_usleep(ppu_context* ctx)
          * still gets the core. Mirrors RPCS3's "Usleep Only" TSC busy-tail. */
         ensure_qpc_init();
         LARGE_INTEGER qpc_start, qpc_now;
-        QueryPerformanceCounter(&qpc_start);
-        const int64_t qpc_deadline = qpc_start.QuadPart +
-            (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
+        const int64_t qpc_wait = (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
+        /* USLEEP_TSC=1 (off by default): the same loop against the TSC. */
+        const uint64_t tsc_deadline = usleep_tsc_deadline_now(qpc_wait, &qpc_start);
+        if (tsc_deadline) {
+            do {
+                SwitchToThread();
+            } while (usleep_tsc_read() < tsc_deadline && !LAT_PROGRESSED());
+        } else {
+        const int64_t qpc_deadline = qpc_start.QuadPart + qpc_wait;
         do {
             SwitchToThread();
             QueryPerformanceCounter(&qpc_now);
         } while (qpc_now.QuadPart < qpc_deadline && !LAT_PROGRESSED());
+        }
     }
 #else
     /* PS3RECOMP_USLEEP_SPIN_US=<n> (opt-in, default 0 = off): a usleep shorter
