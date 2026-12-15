@@ -51,6 +51,8 @@ static HANDLE lwm_sem(uint32_t lwmutex) { s_asked = lwmutex; return nullptr; }
 static void ReleaseSemaphore(HANDLE, long, void*) {}
 static void Sleep(unsigned) {}
 static unsigned WaitForSingleObject(HANDLE, unsigned) { return 0; }
+static void lwm_wait_release(uint32_t, HANDLE) {}
+static void lwm_wait_reacquire(uint32_t, HANDLE) {}
 %s
 %s
 int main() {

@@ -469,6 +469,18 @@ static void sys_lwmutex_unlock(ppu_context* ctx)
     ctx->gpr[3] = 0;
 }
 
+/* sys_lwcond_wait's release and blocking reacquire of its lwmutex. */
+static void lwm_wait_release(uint32_t lwm, HANDLE s)
+{
+    if (lwm_fast()) { struct LwmSlot* sl = lwm_slot(lwm); if (sl) lwm_fast_release(sl); }
+    else ReleaseSemaphore(s, 1, NULL);
+}
+static void lwm_wait_reacquire(uint32_t lwm, HANDLE s)
+{
+    if (lwm_fast()) { struct LwmSlot* sl = lwm_slot(lwm); if (sl && !lwm_fast_try(sl)) lwm_fast_block(sl, 0); }
+    else WaitForSingleObject(s, INFINITE);
+}
+
 /* sys_lwcond (sysPrxForUser) — guest-side condition variable, paired with an
  * lwmutex. The CRT and (newly) libsre's cellSpurs create/wait/signal these. Like
  * sys_lwmutex above, model it directly in guest memory so the args stay GUEST
@@ -501,22 +513,15 @@ static void sys_lwcond_wait(ppu_context* ctx)
 {
     uint32_t lwcond  = (uint32_t)ctx->gpr[3];
     uint32_t lwmutex = vm_read32(lwcond + 0x00);
-    struct LwmSlot* sl = lwm_slot(lwmutex);
-    HANDLE s = sl ? sl->sem : nullptr;
+    HANDLE s = lwm_sem(lwmutex);
     if (s) {
         uint32_t own = vm_read32(lwmutex + LWM_OWNER);
         uint32_t rc  = vm_read32(lwmutex + LWM_RECUR);
         vm_write32(lwmutex + LWM_RECUR, 0);
         vm_write32(lwmutex + LWM_OWNER, 0);
-        if (lwm_fast()) {
-            lwm_fast_release(sl);
-            Sleep(1);
-            if (!lwm_fast_try(sl)) lwm_fast_block(sl, 0);
-        } else {
-            ReleaseSemaphore(s, 1, NULL);
-            Sleep(1);
-            WaitForSingleObject(s, INFINITE);
-        }
+        lwm_wait_release(lwmutex, s);
+        Sleep(1);
+        lwm_wait_reacquire(lwmutex, s);
         vm_write32(lwmutex + LWM_OWNER, own);
         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
     }
