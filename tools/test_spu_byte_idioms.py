@@ -63,6 +63,9 @@ def cdx(rt, ra, rb): return rr(0x1D7, rt, ra, rb)
 def rotqby(rt, ra, rb): return rr(0x1DC, rt, ra, rb)
 def shlqby(rt, ra, rb): return rr(0x1DF, rt, ra, rb)
 def stop(code): return code & 0x3FFF
+def a(rt, ra, rb): return rr(0x0C0, rt, ra, rb)
+def shli(rt, ra, i): return ri7(0x07B, rt, ra, i)
+def stqx(rt, ra, rb): return rr(0x144, rt, ra, rb)
 def bi(ra): return rr(0x1A8, 0, ra)
 
 
@@ -103,8 +106,9 @@ def program():
     # negative: a label between the generator and the shufb; the first pass
     # enters at the label with a control that is no insertion mask.
     at(0x0D0, ila(29, 0x10), il(31, 2), br(0x0D8, 0x0E0), cwd(29, 12, 12))
-    at(0x0E0, lqd(1, 12, 192), shufb(2, 5, 1, 29), stqd(2, 12, 192), ai(31, 31, -1), brnz(31, 0x0F0, 0x0DC),
-              stop(0x2001))
+    # Each pass keeps its result in a register and a store of its own.
+    at(0x0E0, lqd(32, 12, 192), shufb(33, 5, 32, 29), shli(34, 31, 4), stqx(33, 12, 34), a(35, 35, 33),
+              ai(31, 31, -1), brnz(31, 0x0F8, 0x0DC), stop(0x2001))
     # a leaf that clobbers the mask register's value (the call case)
     at(0x200, il(25, 0x1F), bi(0))
     starts = [0x000, 0x200]
