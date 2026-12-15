@@ -6,7 +6,8 @@ Builds runtime/spu/tests/test_spu_coh_quiet.c with the test-only window delays
 (COH_QUIET_MUTANT=n, docs/COH_QUIET_LINES.md 9.7), each of which breaks one rule
 of the protocol; every mutant must make the test fail within a few runs:
 
-  1 the plain store drops its fence (mode 1)
+  1 the plain store drops its fence (mode 1); the store-load reordering it allows
+    is only reproduced on arm64, so it is required there and reported elsewhere
   2 a promotion does not wait out announced plain writers
   3 a demotion does not re-check the census after clearing the bit
   4 an attach reads the protocol bit before raising the census
@@ -18,7 +19,7 @@ of the protocol; every mutant must make the test fail within a few runs:
 
 usage: test_coh_quiet_mutants.py [--runs N] [--mult M]
 """
-import argparse, os, subprocess, sys, tempfile
+import argparse, os, platform, subprocess, sys, tempfile
 from pathlib import Path
 
 if os.name == 'nt':
@@ -26,7 +27,10 @@ if os.name == 'nt':
     raise SystemExit(0)
 
 ROOT = Path(__file__).resolve().parents[1]
-NOT_REQUIRED = {5}
+# x86-64 keeps stores in order with later stores and loads with loads; the only
+# reordering it does (a store with a later load) needs a store-buffer window
+# these tests cannot widen from software, so mutant 1 is required on arm64.
+NOT_REQUIRED = {5} | (set() if platform.machine().lower() in ('arm64', 'aarch64') else {1})
 
 def build(out: Path, mutant: int) -> Path:
     exe = out / f'quiet_m{mutant}'

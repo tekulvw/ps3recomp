@@ -28,7 +28,7 @@ void coh_quiet_test_delay(int site);
 #else
 #define QUIET_DELAY(site) ((void)0)
 #endif
-enum { QUIET_SITE_STORE = 1, QUIET_SITE_DEMOTE = 2, QUIET_SITE_GETLLAR = 3 };
+enum { QUIET_SITE_STORE = 1, QUIET_SITE_DEMOTE = 2, QUIET_SITE_GETLLAR = 3, QUIET_SITE_ATTACH = 4 };
 
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -241,9 +241,11 @@ static void quiet_attach(uint32_t ea)
     quiet_census* c = quiet_census_of(l);
 #if COH_QUIET_MUTANT == 4
     const int proto = quiet_proto(l, __ATOMIC_SEQ_CST);
+    QUIET_DELAY(QUIET_SITE_ATTACH);
     __atomic_fetch_add(&c->holders, 1u, __ATOMIC_SEQ_CST);
 #else
     __atomic_fetch_add(&c->holders, 1u, __ATOMIC_SEQ_CST);
+    QUIET_DELAY(QUIET_SITE_ATTACH);
     const int proto = quiet_proto(l, __ATOMIC_SEQ_CST);
 #endif
     COHV_STAT(CS_ATTACH);
