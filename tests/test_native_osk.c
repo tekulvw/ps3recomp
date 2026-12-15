@@ -138,8 +138,27 @@ static int control_case(int enabled){
  puts("Native OSK control consumption / token / open race / cancellation / one-shot checks passed");return 0;
 }
 
+/* OSK_NATIVE_CONTROL_IDLE_SKIP=1: the mailbox is left alone with no dialog
+ * loading or open, and works as before while one is. */
+static int control_idle_case(void){
+ const char* path=getenv("TEST_CONTROL_FILE");assert(path);
+ memset(memory,0,sizeof(memory));vm_write32(0x1000,0x2000);vm_write32(0x1004,0x2100);vm_write32(0x1008,32);
+ put16(0x2000,'N');guest_name();
+ command("confirm 1\n");cellOskDialog_tick();assert(!confirms && !access(path,F_OK)); // idle: untouched
+ for(int i=0;i<5;i++){cellOskDialog_tick();assert(!access(path,F_OK));}
+ assert(!load());uint64_t token=request.token;
+ cellOskDialog_tick();assert(!confirms && access(path,F_OK)); // loading: stale command consumed
+ osk_native_did_open(token);cellOskDialog_tick();assert(!confirms);
+ confirm_command(token);cellOskDialog_tick();assert(confirms==1 && confirmed_token==token && access(path,F_OK));
+ result_at(32);assert(!cellOskDialogGetInputText((void*)0x1200));
+ assert(!cellOskDialogAbort());cellOskDialog_tick();result_at(32);assert(!cellOskDialogUnloadAsync((void*)0x1200));cellOskDialog_tick();
+ confirm_command(token);cellOskDialog_tick();assert(confirms==1 && !access(path,F_OK)); // idle again
+ puts("Native OSK control mailbox skipped while idle, consumed while loading or open");return 0;
+}
+
 int main(int argc,char** argv){
  assert(!osk_native_has_ui_result(0));
+ if(argc==2 && !strcmp(argv[1],"control-idle"))return control_idle_case();
  if(argc==2 && !strcmp(argv[1],"control"))return control_case(1);
  if(argc==2 && !strcmp(argv[1],"control-off"))return control_case(0);
  if(argc==2)return initial_text_case(argv[1]);

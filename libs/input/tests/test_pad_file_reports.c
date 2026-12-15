@@ -79,6 +79,7 @@ int main(int argc,char** argv)
     if(strcmp(mode,"other-inputs"))setenv("PAD_FILE",path,1);
     else{setenv("PAD_SCRIPT","0:0x0020",1);setenv("PAD_STICK","140,150,160,170",1);}
     if(!strcmp(mode,"always"))setenv("PAD_ALWAYS_CHANGE","1",1);
+    if(!strcmp(mode,"poll-ms"))setenv("PAD_FILE_POLL_MS","50",1);
     if(!strncmp(mode,"owned",5)){
         setenv("PAD_FILE_PROTOCOL","D1",1);setenv("PAD_FILE_REQUIRE_FOCUS","1",1);
         setenv("PAD_FILE_ANALOG_NONCE","owned",1);
@@ -147,6 +148,21 @@ int main(int argc,char** argv)
         publish(path,"0x4000 4\n");assert(read_pad(0)==0);
         assert(!file_size(path)); /* admission ACK is not packet consumption */
         drains(200);held_reports(4,CELL_PAD_CTRL_CROSS,0);
+    }else if(!strcmp(mode,"poll-ms")){
+        /* The first read (t=1000) read the empty mailbox; the next is due at 1050. */
+        publish(path,"0x4000 2\n");assert(read_pad(0)==0 && file_size(path)>0);
+        drains(100);assert(file_size(path)>0);
+        for(unsigned k=0;k<12;k++){next_report();assert(read_pad(0)>0 && !buttons() && file_size(path)>0);drains(10);}
+        assert(fake_ms==1048);
+        next_report();assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_CROSS && !file_size(path));drains(100);
+        next_report();assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_CROSS);drains(100);
+        /* The next read is due 50 ms after the last one (1052), held or not. */
+        publish(path,"0x0008 1\n");
+        next_report();assert(read_pad(0)>0 && !buttons() && file_size(path)>0);
+        for(unsigned k=0;k<10;k++){next_report();assert(read_pad(0)>0 && !buttons() && file_size(path)>0);}
+        assert(fake_ms==1100);
+        next_report();assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_START && !file_size(path));
+        next_report();assert(read_pad(0)>0 && !buttons());
     }else if(!strcmp(mode,"default")){
         publish(path,"0x4000\n");assert(read_pad(0)==0);drains(100);
         held_reports(40,CELL_PAD_CTRL_CROSS,0);

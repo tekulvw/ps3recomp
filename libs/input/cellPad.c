@@ -1180,9 +1180,16 @@ skip_inject: ;
      * Windows PAD_FILE_REQUIRE_FOCUS=1 cancels held and queued mailbox input
      * whenever another process (or no window) owns foreground focus. Reacquiring
      * focus requires a fresh command. Default mailbox behavior is unchanged.
+     *
+     * PAD_FILE_POLL_MS=<n> (opt-in, default 0 = every call): open the mailbox
+     * at most once per n ms. The file is opened on every pad read otherwise
+     * -- a few hundred opens a second on the main thread of a title that polls
+     * the pad more than once a frame, which a profile of an automated run then
+     * charges to the game. A press waits at most n ms longer to be admitted.
      */
     { static int s_pf = -1; static char pf_path[512];
       static unsigned held_mask = 0; static int held_n = 0;
+      static unsigned long long pf_poll_ms = 0, pf_last_ms = 0;
 #ifdef _WIN32
       static int require_focus = 0, discard_pending = 0, last_focus = -1;
 #endif
@@ -1196,7 +1203,11 @@ skip_inject: ;
                           s_pf=0;
                       }
 #endif
-                      if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
+                      if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; }
+                      const char* poll = getenv("PAD_FILE_POLL_MS");
+                      const long poll_ms = poll ? strtol(poll, NULL, 10) : 0;
+                      pf_poll_ms = poll_ms > 0 ? (unsigned long long)poll_ms : 0;
+                      if (s_pf && pf_poll_ms) { printf("[cellPad] PAD_FILE read at most every %llu ms\n", pf_poll_ms); fflush(stdout); } }
       if (s_pf && port_no == 0
 #ifndef _WIN32
           && !pad_file_owned_selected()
@@ -1236,8 +1247,15 @@ skip_inject: ;
           }
           analog_allowed=require_focus&&admit;
 #endif
+          /* PAD_FILE_POLL_MS: is the mailbox due for a read? */
+          int pf_due = 1;
+          if (pf_poll_ms) {
+              const unsigned long long now = pad_now_ms();
+              pf_due = !pf_last_ms || now - pf_last_ms >= pf_poll_ms;
+              if (pf_due && held_n <= 0) pf_last_ms = now;
+          }
           if (admit) {
-          if (held_n <= 0) {
+          if (held_n <= 0 && pf_due) {
 #ifdef _WIN32
               if (require_focus) {
                   /* Read and consume the same inspected file before admitting

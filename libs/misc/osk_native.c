@@ -30,8 +30,15 @@ static struct {
 static void lock(void){while(atomic_flag_test_and_set_explicit(&s_lock,memory_order_acquire)){} }
 static void unlock(void){atomic_flag_clear_explicit(&s_lock,memory_order_release);}
 /* Opt-in command mailbox: cache once, bound each read, consume every command
- * (including pre-open/stale commands), and never publish a guest completion. */
-static int s_control_initialized;
+ * (including pre-open/stale commands), and never publish a guest completion.
+ *
+ * OSK_NATIVE_CONTROL_IDLE_SKIP=1 (opt-in, with OSK_NATIVE_CONTROL_FILE): look
+ * at the mailbox only while a dialog is loading or open. Otherwise every
+ * sysutil callback check opens it -- a file open per guest frame on the main
+ * thread for the whole session, while a confirm can only ever land on an open
+ * dialog. A command left while idle is consumed (and, being stale, rejected)
+ * at the next dialog's first tick instead. */
+static int s_control_initialized, s_control_idle_skip;
 static char s_control_path[4096];
 #ifdef _WIN32
 static WCHAR s_control_path_w[4096];
@@ -39,6 +46,7 @@ static WCHAR s_control_path_w[4096];
 static void control_init(void){ /* caller holds lifecycle lock */
  if(s_control_initialized)return;
  s_control_initialized=1;
+ {const char* skip=getenv("OSK_NATIVE_CONTROL_IDLE_SKIP");s_control_idle_skip=skip && !strcmp(skip,"1");}
 #ifdef _WIN32
  DWORD n=GetEnvironmentVariableW(L"OSK_NATIVE_CONTROL_FILE",s_control_path_w,4096);
  if(n && n<4096)s_control_path[0]=1;
@@ -260,7 +268,9 @@ int32_t osk_native_abort(void){
  osk_native_close(token);return 0;
 }
 void cellOskDialog_tick(void){
- lock();uint64_t confirming=control_poll();uint32_t events=s.events;s.events=0;
+ lock();control_init();
+ const int idle=s.state!=LOADING && s.state!=OPEN;
+ uint64_t confirming=(s_control_idle_skip && idle)?0:control_poll();uint32_t events=s.events;s.events=0;
  if(events&4)s.state=FREE;
  unlock();
  if(confirming)osk_native_confirm(confirming);
