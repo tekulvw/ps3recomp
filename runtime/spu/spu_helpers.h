@@ -2664,12 +2664,33 @@ static inline u128 spu_shlqby_tab(u128 a, u128 b) {
     u128 r; vst1q_u8(r._u8, vqtbl1q_u8(vld1q_u8(a._u8), vld1q_u8(spu_byte_idx_tab[16 + (b._u32[0] & 31)]))); return r;
 }
 #else
-#define spu_shufb_insb spu_shufb_insb_ref
-#define spu_shufb_insh spu_shufb_insh_ref
-#define spu_shufb_insw spu_shufb_insw_ref
-#define spu_shufb_insd spu_shufb_insd_ref
-#define spu_rotqby_tab spu_rotqby_tab_ref
-#define spu_shlqby_tab spu_shlqby_tab_ref
+/* Scalar forms: the same insertion rule lane by lane (not shufb), so a build
+ * without vector helpers runs what the vector builds run. */
+static inline u128 spu_shufb_insb(u128 a, u128 b, u128 c) {
+    u128 r = b; for (int i = 0; i < 16; i++) if (c._u8[i] == 3) r._u8[i] = a._u8[0]; return r;
+}
+static inline u128 spu_shufb_insh(u128 a, u128 b, u128 c) {
+    u128 r = b; for (int i = 0; i < 8; i++) if (c._u16[i] == 0x0203) r._u16[i] = a._u16[0]; return r;
+}
+static inline u128 spu_shufb_insw(u128 a, u128 b, u128 c) {
+    u128 r = b; for (int i = 0; i < 4; i++) if (c._u32[i] == 0x00010203u) r._u32[i] = a._u32[0]; return r;
+}
+static inline u128 spu_shufb_insd(u128 a, u128 b, u128 c) {
+    u128 r = b;
+    for (int i = 0; i < 4; i++) {
+        if (c._u32[i] == 0x00010203u) r._u32[i] = a._u32[0];
+        else if (c._u32[i] == 0x04050607u) r._u32[i] = a._u32[1];
+    }
+    return r;
+}
+static inline u128 spu_rotqby_tab(u128 a, u128 b) {
+    const uint8_t* t = spu_byte_idx_tab[b._u32[0] & 15];
+    u128 r; for (int i = 0; i < 16; i++) r._u8[i] = a._u8[t[i]]; return r;
+}
+static inline u128 spu_shlqby_tab(u128 a, u128 b) {
+    const uint8_t* t = spu_byte_idx_tab[16 + (b._u32[0] & 31)];
+    u128 r; for (int i = 0; i < 16; i++) r._u8[i] = t[i] & 0x80 ? 0 : a._u8[t[i]]; return r;
+}
 #endif
 
 #endif /* SPU_HELPERS_H */
