@@ -23,6 +23,7 @@ uint64_t g_spu_atomic_observe_state;
 #include "spu_coh_ops.h"
 #include "spu_line_store.h"
 #include "spu_ppu_read.h"
+#include "spu_coh_quiet.h"
 #include <errno.h>
 
 /* PS3RECOMP_COH_VERSIONS: the version counter scheme's side of the entry points
@@ -30,6 +31,12 @@ uint64_t g_spu_atomic_observe_state;
 static void cohv_notify(uint32_t ea);
 static void cohv_mark(uint32_t ea);
 static inline int cohv_on(void) { return g_spu_coh_ops != 0; }
+/* PS3RECOMP_COH_QUIET_LINES (spu_coh_quiet.inc, included below). */
+static inline int quiet_on(void);
+static void quiet_attach(uint32_t ea);
+static void quiet_detach(uint32_t ea);
+static void quiet_spu_detach_all(spu_context* ctx);
+static void quiet_first_mark(uint32_t l);
 
 #ifdef __cplusplus
 extern "C" {
@@ -552,6 +559,7 @@ void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
     if (cohv_on()) {
         /* A waiter on the line: every completed write calls wake. */
         cohv_mark(ea);
+        if (quiet_on()) quiet_attach(ea);   /* a watched line stays in protocol mode */
         watch->line = ea & ~127u; watch->wake = wake; watch->opaque = opaque; watch->next = NULL;
         spu_cohv_wait_register((spu_cohv_waiter*)(void*)watch->cohv, ea, wake, opaque);
         return;
@@ -568,7 +576,11 @@ void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
 
 void spu_coh_watch_remove(spu_coh_watch* watch)
 {
-    if (cohv_on()) { spu_cohv_wait_unregister((spu_cohv_waiter*)(void*)watch->cohv); return; }
+    if (cohv_on()) {
+        spu_cohv_wait_unregister((spu_cohv_waiter*)(void*)watch->cohv);
+        if (quiet_on()) quiet_detach(watch->line);
+        return;
+    }
     for (spu_coh_watch** link = &s_coh_watches; *link; link = &(*link)->next) {
         if (*link != watch) continue;
         *link = watch->next;
@@ -596,6 +608,7 @@ static void spu_coh_wake_watches(uint32_t line)
 void spu_coh_unregister(spu_context* ctx)
 {
     if (!ctx) return;
+    if (cohv_on() && quiet_on()) quiet_spu_detach_all(ctx);   /* its census attachments */
     /* Under the lock-line lock, which every walker of s_coh_ctxs holds: a
      * notifier that loaded this pointer just before removal would
      * otherwise go on dereferencing it after the job returned and its stack
@@ -941,7 +954,9 @@ _Static_assert(sizeof(((spu_coh_watch*)0)->cohv) >= sizeof(spu_cohv_waiter), "wa
  *                 (PS3RECOMP_PPU_READ_SNAPSHOT=1) instead of taking the line.
  * Off, each site tests one global. */
 enum { CS_LOCK_WAIT, CS_READ_FALLBACK, CS_GETLLAR, CS_PUTLLC_OK, CS_PUTLLC_FAIL, CS_PUTLLUC, CS_LR,
-       CS_WRITES, CS_LOAD_RESERVE, CS_SC_OK, CS_SC_FAIL, CS_SECTIONS, CS_PPU_READS, CS_PPU_READ_SNAPS, CS_N };
+       CS_WRITES, CS_LOAD_RESERVE, CS_SC_OK, CS_SC_FAIL, CS_SECTIONS, CS_PPU_READS, CS_PPU_READ_SNAPS,
+       CS_QUIET_ST, CS_QUIET_LD, CS_PROMOTE, CS_PROMOTE_WIDE, CS_PROMOTE_WAITS, CS_DEMOTE, CS_ATTACH, CS_N };
+static long long s_quiet_plain_lines;
 static int s_cohv_stats;
 static struct { unsigned long long v; char pad[56]; } s_cs[CS_N];
 static unsigned long long s_cs_last[CS_N];
@@ -974,10 +989,15 @@ static __attribute__((noinline)) void cohv_stat_slow(unsigned i)
     }
     fprintf(stderr, "[coh-stats] t=%.1f getllar=%llu putllc_ok=%llu putllc_fail=%llu putlluc=%llu lr=%llu "
                     "writes=%llu load_reserve=%llu sc_ok=%llu sc_fail=%llu sections=%llu lock_waits=%llu "
-                    "read_fallbacks=%llu ppu_reads=%llu ppu_read_snaps=%llu\n",
+                    "read_fallbacks=%llu ppu_reads=%llu ppu_read_snaps=%llu%s",
             (double)(now - start) * 1e-9, d[CS_GETLLAR], d[CS_PUTLLC_OK], d[CS_PUTLLC_FAIL], d[CS_PUTLLUC],
             d[CS_LR], d[CS_WRITES], d[CS_LOAD_RESERVE], d[CS_SC_OK], d[CS_SC_FAIL], d[CS_SECTIONS],
-            d[CS_LOCK_WAIT], d[CS_READ_FALLBACK], d[CS_PPU_READS], d[CS_PPU_READ_SNAPS]);
+            d[CS_LOCK_WAIT], d[CS_READ_FALLBACK], d[CS_PPU_READS], d[CS_PPU_READ_SNAPS], quiet_on() ? "" : "\n");
+    if (quiet_on())
+        fprintf(stderr, " quiet_st=%llu quiet_ld=%llu promote=%llu promote_wide=%llu promote_waits=%llu demote=%llu "
+                        "plain_lines=%lld attach=%llu\n",
+                d[CS_QUIET_ST], d[CS_QUIET_LD], d[CS_PROMOTE], d[CS_PROMOTE_WIDE], d[CS_PROMOTE_WAITS],
+                d[CS_DEMOTE], __atomic_load_n(&s_quiet_plain_lines, __ATOMIC_RELAXED), d[CS_ATTACH]);
 }
 #define COHV_STAT(i) do { if (__builtin_expect(s_cohv_stats, 0)) cohv_stat_slow(i); } while (0)
 
@@ -996,6 +1016,7 @@ static void cohv_mark(uint32_t ea)
     const unsigned char bit = (unsigned char)(1u << (l & 7));
     if (__atomic_load_n(&s_coh_bitmap[l >> 3], __ATOMIC_ACQUIRE) & bit) return;
     spu_cohv_prepare(ea);
+    quiet_first_mark(l);   /* protocol mode before the routing bit (spu_coh_quiet.inc) */
     __atomic_fetch_or(&s_coh_bitmap[l >> 3], bit, __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED)) __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELAXED);
 }
@@ -1005,6 +1026,12 @@ static void cohv_mark(uint32_t ea)
 static SPU_THREAD_LOCAL struct {
     uint32_t first, n;
     int active;
+    /* PS3RECOMP_COH_QUIET_LINES (spu_coh_quiet.inc), kept here so a plain
+     * store reaches all of its thread state with one thread-local access. */
+    uint32_t* quiet_slot;      /* this thread's announce slot, or NULL */
+    int quiet_no_slot;         /* none left: this thread always takes the protocol */
+    unsigned quiet_tick;       /* demotion attempts, every 16th protocol access */
+    uint32_t quiet_ppu_line;   /* line + 1 of this thread's last load-reserve, or 0 */
     uint64_t written[COHV_SECTION_MAX / 64];
 } t_cohv_sec;
 
@@ -1014,6 +1041,9 @@ static inline int cohv_section_index(uint32_t line, uint32_t* i)
     *i = (line - t_cohv_sec.first) >> 7;
     return *i < t_cohv_sec.n;
 }
+
+/* PS3RECOMP_COH_QUIET_LINES: plain mode for marked lines nothing holds. */
+#include "spu_coh_quiet.inc"
 
 static void cohv_section_begin(uint32_t ea, uint32_t len)
 {
@@ -1030,6 +1060,10 @@ static void cohv_section_begin(uint32_t ea, uint32_t len)
     }
     COHV_STAT(CS_SECTIONS);
     for (uint32_t i = 0; i < n; i++) spu_cohv_lock(first + i * 128u);   /* ascending */
+    /* A section reads and writes back: its routed lines leave plain mode. */
+    if (quiet_on())
+        for (uint32_t i = 0; i < n; i++)
+            if (spu_coh_is_reserved(first + i * 128u)) quiet_promote_owned((first >> 7) + i, QUIET_WHY_WIDE);
     t_cohv_sec.first = first;
     t_cohv_sec.n = n;
     memset(t_cohv_sec.written, 0, ((n + 63u) / 64u) * sizeof(uint64_t));
@@ -1085,7 +1119,20 @@ static void cohv_getllar(void* p, uint32_t ea, const void* line, void* ls)
     cohv_settle(c);   /* a loss of the reservation being replaced is still an event */
     cohv_mark(ea);
     COHV_STAT(CS_GETLLAR);
+    /* Quiet lines: the line is counted, and in protocol mode, before it is
+     * read for the reservation (I5). The replaced reservation ends first. */
+    const int quiet = quiet_on();
+    if (quiet) { __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
+#if COH_QUIET_MUTANT != 7
+                 quiet_spu_attach(c, ea);
+#endif
+    }
+    if (quiet) QUIET_DELAY(QUIET_SITE_GETLLAR);
     c->resv_count = spu_cohv_read_line(ea, line, ls);
+#if COH_QUIET_MUTANT == 7
+    if (quiet) QUIET_DELAY(QUIET_SITE_GETLLAR);
+    if (quiet) quiet_spu_attach(c, ea);
+#endif
     memcpy(c->resv_line, ls, 128);
     c->resv_ea = ea;
     __atomic_store_n(&c->resv_valid, 1, __ATOMIC_RELAXED);
@@ -1117,7 +1164,16 @@ static void cohv_putlluc(void* p, uint32_t ea, void* line, const void* ls)
     __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
     cohv_mark(ea);
     COHV_STAT(CS_PUTLLUC);
-    spu_cohv_putlluc(ea, line, ls);
+    if (quiet_on()) {   /* a whole-line write: protocol mode under the same ownership */
+        spu_cohv_lock(ea);
+#if COH_QUIET_MUTANT != 6
+        quiet_promote_owned(ea >> 7, QUIET_WHY_WIDE);
+#endif
+        spu_cohv_copy_line(line, ls);
+        spu_cohv_unlock_written(ea);
+    } else {
+        spu_cohv_putlluc(ea, line, ls);
+    }
     cohv_old_ppu_break(ea);
 }
 
@@ -1160,14 +1216,22 @@ static void cohv_write(uint32_t ea, void* dst, const void* src, uint32_t n, cons
             cohv_copy(d, s, chunk);
             t_cohv_sec.written[i >> 6] |= 1ull << (i & 63u);
         } else if (spu_coh_is_reserved(line)) {
+            /* Quiet lines: one aligned value to a plain-mode line goes
+             * straight to memory (spu_coh_quiet.inc, 5.1). */
+            const int quiet = quiet_on();
+            if (quiet && s && quiet_try_store(a, d, s, chunk)) { off += chunk; continue; }
             COHV_STAT(CS_WRITES);
             const uint32_t before = spu_cohv_lock(line);
+#if COH_QUIET_MUTANT != 6
+            if (quiet && !(s && quiet_narrow(a, chunk))) quiet_promote_owned(line >> 7, QUIET_WHY_WIDE);
+#endif
             cohv_copy(d, s, chunk);
             const uint32_t after = spu_cohv_unlock_written(line);
             /* An SPU's own MFC write does not cost it its reservation. */
             if (me && me->resv_valid && (me->resv_ea & ~127u) == line && me->resv_count == before)
                 ((spu_context*)me)->resv_count = after;
             cohv_old_ppu_break(line);
+            if (quiet && !me) quiet_consider(line >> 7);
         } else {
             cohv_copy(d, s, chunk);
             /* Marked while we copied: a reservation taken meanwhile may hold
@@ -1183,6 +1247,7 @@ static uint32_t cohv_load_reserve(uint32_t ea, const void* p, unsigned size, uin
 {
     cohv_mark(ea);
     COHV_STAT(CS_LOAD_RESERVE);
+    if (quiet_on()) quiet_ppu_attach(ea);   /* counted, in protocol mode, before the read (I5) */
     return spu_cohv_read_value(ea, p, size, raw);
 }
 
@@ -1250,6 +1315,16 @@ int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size)
     if(!src||!dst||!size||size>16u||(uint64_t)ea+size>0x100000000ull)return -1;
     if(cohv_on()) {
         COHV_STAT(CS_PPU_READS);
+        if(quiet_on()) {
+            /* Quiet lines (spu_coh_quiet.inc, 5.2): one aligned value of a
+             * plain-mode line is a plain load; a wider load first puts each
+             * routed line it touches back in protocol mode. */
+            if(quiet_try_load(ea,src,dst,size))return 0;
+            if(!quiet_narrow(ea,size)) {
+                if(spu_coh_is_reserved(ea))quiet_widen(ea);
+                if(spu_coh_is_reserved(ea+size-1u))quiet_widen(ea+size-1u);
+            }
+        }
         if(s_ppu_read_snapshot&&spu_coh_is_reserved(ea)&&spu_cohv_try_read(ea,src,dst,size)) {
             COHV_STAT(CS_PPU_READ_SNAPS);
             return 0;
@@ -1279,6 +1354,7 @@ int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size)
         }
         memcpy((uint8_t*)dst+off,(const uint8_t*)src+off,n);
         if(acquire)spu_cohv_unlock_unchanged(line);
+        if(acquire&&quiet_on())quiet_consider(line>>7);
         off+=n;
     }
     return 0;
@@ -1299,6 +1375,7 @@ __attribute__((constructor)) static void spu_coh_versions_init(void)
 {
     if (!spu_cohv_enabled()) return;
     g_spu_coh_ops = &s_cohv_ops;
+    quiet_init_from_env();
     const char* e = getenv("PS3RECOMP_COH_STATS");
     s_cohv_stats = e && !strcmp(e, "1");
     if (s_cohv_stats) { fprintf(stderr, "[coh-stats] on (every 2 s, counts since the previous line)\n"); fflush(stderr); }

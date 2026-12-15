@@ -63,6 +63,7 @@ void ps3_jobio_event(struct spu_context* c, uint32_t k, uint32_t cmd, uint32_t l
 
 #include "../spu_channels.c"
 #include "../../ppu/ppu_memory.h"
+#include "../spu_coh_quiet.h"
 #include "../spu_ppu_read.h"
 
 static int g_pass, g_fail;
@@ -108,6 +109,28 @@ static uint32_t spu_atomic(spu_context* ctx, uint32_t cmd)
 
 static void wait_go(void) { while (!atomic_load_explicit(&g_go, memory_order_acquire)) { } }
 
+/* Quiet coherence lines (PS3RECOMP_COH_QUIET_LINES): the SPU contexts detach
+ * after each commit and pause now and then, and a demoter thread puts the line
+ * in plain mode whenever nothing holds it, so plain stores and loads race the
+ * promotions back to the protocol. */
+static int g_quiet;
+static atomic_int g_qstop;
+static atomic_uint g_qdemotes;
+static unsigned long long g_qd_total, g_qp_total;
+static void* demoter_thread(void* arg)
+{
+    (void)arg;
+    while (!atomic_load_explicit(&g_qstop, memory_order_acquire))
+        if (spu_coh_quiet_force_demote(g_line)) atomic_fetch_add(&g_qdemotes, 1);
+    return NULL;
+}
+static void quiet_after_commit(spu_context* ctx, unsigned i)
+{
+    if (!g_quiet) return;
+    spu_coh_unregister(ctx);
+    if ((i & 7u) == 0) { static volatile unsigned sink; (void)sink; for (unsigned k = (i * 2654435761u) >> 18; k; k--) sink = k; }
+}
+
 static void publish_max(atomic_uint* p, uint32_t n)
 {
     uint32_t cur = atomic_load_explicit(p, memory_order_relaxed);
@@ -127,6 +150,7 @@ static void* spu_thread(void* arg)
             for (unsigned k = 0; k < SPU_WORDS; k++) w[k] = pack(n + 1);   /* the PPU word is kept */
             if (spu_atomic(ctx, MFC_PUTLLC_CMD) == 0) { publish_max(&g_spu_done, n + 1); break; }
         }
+        quiet_after_commit(ctx, i);
     }
     atomic_fetch_sub(&g_writers_left, 1);
     return NULL;
@@ -225,8 +249,19 @@ static void race(const char* scheme, uint32_t line, unsigned mult)
     for (unsigned i = 0; i < NSPU; i++) pthread_create(&t[i], NULL, spu_thread, &g_spu[i]);
     pthread_create(&t[NSPU], NULL, ppu_store_thread, NULL);
     for (unsigned i = 0; i < NREAD; i++) pthread_create(&t[NSPU + 1 + i], NULL, reader_thread, (void*)(uintptr_t)i);
+    pthread_t dem;
+    const unsigned long long q_d0 = spu_coh_quiet_demotions(), q_p0 = spu_coh_quiet_promotions();
+    atomic_store(&g_qstop, 0);
+    if (g_quiet) pthread_create(&dem, NULL, demoter_thread, NULL);
     atomic_store_explicit(&g_go, 1, memory_order_release);
     for (unsigned i = 0; i < NSPU + 1 + NREAD; i++) pthread_join(t[i], NULL);
+    atomic_store_explicit(&g_qstop, 1, memory_order_release);
+    if (g_quiet) {
+        pthread_join(dem, NULL);
+        const unsigned long long qd = spu_coh_quiet_demotions() - q_d0, qp = spu_coh_quiet_promotions() - q_p0;
+        printf("%s: %llu demotions, %llu promotions\n", scheme, qd, qp);
+        g_qd_total += qd; g_qp_total += qp;   /* coverage, checked over the rounds in main */
+    }
 
     uint32_t n;
     snprintf(name, sizeof name, "%s: every SPU commit and PPU store landed", scheme);
@@ -256,6 +291,23 @@ int main(int argc, char** argv)
     ps3_spu_ppu_read_snapshot_force(1);
     race("version counters, lock-free snapshot loads", 0x00030800u, mult);
     ps3_spu_ppu_read_snapshot_force(0);
+    /* Quiet lines, modes 1 and 2 (mode 2 runs as mode 1 without a process-wide
+     * barrier), with protocol-mode loads taking the line and then snapshots. */
+    g_quiet = 1;
+    race(spu_coh_quiet_force(1) == 1 ? "version counters, quiet lines mode 1" : "quiet lines off?", 0x00030C00u, mult);
+    ps3_spu_ppu_read_snapshot_force(1);
+    race(spu_coh_quiet_force(2) == 2 ? "version counters, quiet lines mode 2, snapshot loads"
+                                     : "version counters, quiet lines mode 2 (ran as 1), snapshot loads", 0x00031000u, mult);
+    /* A loaded host may give the demoter few chances in one round: more rounds,
+     * on fresh lines, until the races have crossed demotion and promotion
+     * often enough to mean something. */
+    for (uint32_t r = 0; r < 6 && (g_qd_total < 100 || g_qp_total < 100); r++)
+        race("version counters, quiet lines (extra round)", 0x00031400u + r * 0x400u, mult);
+    TEST("quiet lines: the lines went quiet and came back during the races");
+    CHECK_EQ_U32(g_qd_total >= 100 && g_qp_total >= 100, 1);
+    ps3_spu_ppu_read_snapshot_force(0);
+    spu_coh_quiet_force(0);
+    g_quiet = 0;
     spu_coh_versions_install(0);
 
     printf("\nPPU marked-line load race tests: %d passed, %d failed\n", g_pass, g_fail);

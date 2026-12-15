@@ -790,6 +790,7 @@ extern "C" void spu_coh_ppu_live_drop(uint32_t addr);
 /* PS3RECOMP_COH_VERSIONS (spu_coh_ops.h): NULL unless per-line version
  * counters are on; then reservations are a line count, not an epoch. */
 #include "../spu/spu_coh_ops.h"
+#include "../spu/spu_coh_quiet.h"
 extern "C" uint32_t ppu_vm_size;
 static inline bool ppu_cohv_ok(uint32_t addr, unsigned size)
 {
@@ -1969,7 +1970,8 @@ static struct VmInlineStoreInit {
  * critical-write watch, and neither its first nor its last byte is on a line
  * the coherency bitmap marks. A marked line (an SPU reservation or watch, or a
  * PPU load-reserve) keeps the full VM_WRITE_COH path: shard or lock-line,
- * notify, epoch. The bitmap is read without a lock exactly as
+ * notify, epoch -- unless PS3RECOMP_COH_QUIET_LINES has that line in plain
+ * mode, when spu_coh_quiet_store writes the aligned value directly. The bitmap is read without a lock exactly as
  * spu_coh_is_reserved reads it today. */
 #if defined(PS3RECOMP_VM_FAST_ACCESSORS) && PS3RECOMP_VM_FAST_ACCESSORS && !defined(VM_SAMPLE_READS)
 #define VM_FAST_ACCESSORS 1
@@ -2004,13 +2006,17 @@ static inline int vm_coh_marked(uint32_t ea)
     const uint32_t l = ea >> 7;
     return (g_spu_coh_bitmap[l >> 3] >> (l & 7)) & 1u;
 }
-static inline int vm_fast_store(uint32_t ea, uint32_t n)
+/* The store fast path's conditions other than the coherence bitmap. */
+static inline int vm_fast_store_gate(uint32_t ea, uint32_t n)
 {
     if (!__builtin_expect(s_vm_fast_store, 1) || g_barrier_sync_watch || g_null_sweep_hi) return 0;
     if (!vm_fast_window(ea, n) || ea == g_gcm_consumer_put_wake_ea) return 0;
     if (ps3_critical_write_watched(ea, n)) return 0;
-    if (*g_spu_coh_armed && (vm_coh_marked(ea) || vm_coh_marked(ea + n - 1))) return 0;
     return 1;
+}
+static inline int vm_fast_store_marked(uint32_t ea, uint32_t n)
+{
+    return *g_spu_coh_armed && (vm_coh_marked(ea) || vm_coh_marked(ea + n - 1));
 }
 static inline uint8_t vm_swap8(uint8_t v) { return v; }
 /* The accessors below are compiled under _slow names and wrapped: a fast path
@@ -2471,8 +2477,14 @@ void vm_write64(uint64_t a, uint64_t v) {
 #define VM_FAST_LOAD_FN(T, name, swap, n) T name(uint64_t a) { const uint32_t ea = (uint32_t)a; \
     if (__builtin_expect(vm_fast_read(ea, n), 1)) { T v; vm_scalar_read_copy(ea,&v,n); return swap(v); } \
     return name##_slow(a); }
+/* A marked line's store gets one more chance before the full path: in plain
+ * mode (PS3RECOMP_COH_QUIET_LINES, spu_coh_quiet.h) the value goes straight to
+ * memory after the line's announce-and-check. The full path's extra work for
+ * a marked line is the coherence write itself, so nothing else is skipped. */
 #define VM_FAST_STORE_FN(T, name, swap, n) void name(uint64_t a, T v) { const uint32_t ea = (uint32_t)a; \
-    if (__builtin_expect(vm_fast_store(ea, n), 1)) { const T w = swap(v); memcpy(vm_base + ea, &w, n); return; } \
+    if (__builtin_expect(vm_fast_store_gate(ea, n), 1)) { const T w = swap(v); \
+        if (__builtin_expect(!vm_fast_store_marked(ea, n), 1)) { memcpy(vm_base + ea, &w, n); return; } \
+        if (spu_coh_quiet_store(ea, vm_base + ea, &w, n)) return; } \
     name##_slow(a, v); }
 VM_FAST_LOAD_FN(uint8_t,  vm_read8,  vm_swap8, 1)
 VM_FAST_LOAD_FN(uint16_t, vm_read16, __builtin_bswap16, 2)

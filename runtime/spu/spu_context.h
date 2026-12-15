@@ -425,6 +425,12 @@ typedef struct spu_context {
     /* Native policy-module services (spurs_native_pm.h): NULL unless a native
      * policy run installed its table for the run. */
     const struct spurs_native_services* native_services;
+    /* PS3RECOMP_COH_QUIET_LINES (spu_coh_quiet.inc): the lines (line number
+     * + 1, 0 = empty) this context counts in the holder census, at most four;
+     * a GETLLAR of another line replaces the oldest. Owner thread only;
+     * spu_coh_unregister releases them. */
+    uint32_t coh_attach[4];
+    uint32_t coh_attach_next;
 } spu_context;
 
 /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
