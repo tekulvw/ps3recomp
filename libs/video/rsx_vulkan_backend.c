@@ -1264,7 +1264,16 @@ static void vk_invalidate(vk_buffer* b)
  *   - the native lease (try_begin) reports -4, so no other native submission
  *     can overtake held original work.
  * Every submit() entry also ends a hold whose submissions failed: the failure
- * latches like any other, and nothing is left held. */
+ * latches like any other, and nothing is left held.
+ *
+ * Opt-in deadline and arrival reservations (docs/native-queue-order-at-arrival.md,
+ * rsx_vulkan_backend_queue_order_v2 or PS3RECOMP_VK_ORDER_HOLD_TIMEOUT_MS):
+ * a hold then carries a deadline, every wait for it ends there, and the first
+ * thread past it releases the held work itself; the expired token's submit is
+ * refused and further reservations are refused for the owner lifetime. An
+ * arrival reservation starts the hold on the FIFO consumer at a ring watch's
+ * arrival, so its release never depends on the consumer advancing. Without
+ * the opt-in, deadline_ns stays 0 and every wait below is the untimed one. */
 typedef struct {
     VkFence fence;
     uint32_t nwait, ncb, nsig;
@@ -1275,6 +1284,11 @@ static struct {
     uint64_t token, next_token;
     vk_held_submit* q; uint32_t n, cap;
     uint64_t reservations, held, abandoned, failures;
+    /* Opt-in deadline (0: none; untimed waits, as before). */
+    uint64_t deadline_ns, env_timeout_ns, v2_timeout_ns;
+    int timeout_read, latched;
+    uint64_t latched_generation, expired_token;
+    uint64_t arrival_reservations, untaken, timeouts;
 } s_hold;
 static pthread_cond_t s_hold_cv = PTHREAD_COND_INITIALIZER;
 /* The native boundary's bounded wait for a held original submission. */
@@ -1309,6 +1323,37 @@ static VkResult vk_hold_push(const VkSubmitInfo* si, VkFence fence)
     return VK_SUCCESS;
 }
 
+/* queue_mu held: the deadline a new hold gets, if the opt-in set one. */
+#define VK_HOLD_TIMEOUT_MAX_MS 60000u
+static uint64_t vk_hold_timeout_ns_locked(void)
+{
+    if (!s_hold.timeout_read) {
+        s_hold.timeout_read = 1;
+        const char* e = getenv("PS3RECOMP_VK_ORDER_HOLD_TIMEOUT_MS");
+        const long ms = e ? strtol(e, NULL, 10) : 0;
+        if (ms > 0 && ms <= (long)VK_HOLD_TIMEOUT_MAX_MS) s_hold.env_timeout_ns = (uint64_t)ms * 1000000ull;
+        else if (e && *e && strcmp(e, "0"))
+            VK_LOG("PS3RECOMP_VK_ORDER_HOLD_TIMEOUT_MS=%s ignored (1..%u ms)\n", e, VK_HOLD_TIMEOUT_MAX_MS);
+    }
+    return s_hold.v2_timeout_ns ? s_hold.v2_timeout_ns : s_hold.env_timeout_ns;
+}
+/* queue_mu held, right after a hold starts. */
+static void vk_hold_started_locked(void)
+{
+    const uint64_t timeout = vk_hold_timeout_ns_locked();
+    s_hold.deadline_ns = timeout ? vkpt_now() + timeout : 0;
+}
+/* queue_mu held: a reservation is refused after a deadline expired in this
+ * owner lifetime. */
+static int vk_hold_latched_locked(void)
+{
+    return s_hold.latched && s_hold.latched_generation == s_vulkan_owner.generation;
+}
+static int vk_hold_overdue_locked(void)
+{
+    return s_hold.active && s_hold.deadline_ns && vkpt_now() >= s_hold.deadline_ns;
+}
+
 /* queue_mu held: every held submission onto the queue, in order; ends the hold. */
 static void vk_show_kick(void);
 static void vk_hold_release_locked(void)
@@ -1327,15 +1372,46 @@ static void vk_hold_release_locked(void)
         free(h->wait); free(h->stage); free(h->cb); free(h->sig);
     }
     s_hold.n = 0;
-    s_hold.active = 0; s_hold.token = 0;
+    s_hold.active = 0; s_hold.token = 0; s_hold.deadline_ns = 0;
     pthread_cond_broadcast(&s_hold_cv);
     vk_show_kick();
 }
 
-/* queue_mu held: until no reservation holds original submissions. */
-static void vk_hold_wait_locked(void)
+/* queue_mu held: the hold is past its deadline. Release the held work in
+ * order, remember the token (its submit is refused: the native batch has lost
+ * its place) and refuse reservations for the rest of the owner lifetime. */
+static void vk_hold_expire_locked(const char* where)
 {
-    while (s_hold.active) pthread_cond_wait(&s_hold_cv, &s_vk.queue_mu);
+    s_hold.timeouts++;
+    s_hold.expired_token = s_hold.token;
+    s_hold.latched = 1; s_hold.latched_generation = s_vulkan_owner.generation;
+    if (s_hold.timeouts <= 8 || s_hold.timeouts % 256 == 0)
+        VK_LOG("queue-order hold %llu passed its %llu ms deadline at %s; %u held submissions released, reservations refused for this owner lifetime (timeouts=%llu)\n",
+               (unsigned long long)s_hold.token, (unsigned long long)(vk_hold_timeout_ns_locked() / 1000000ull),
+               where, s_hold.n, (unsigned long long)s_hold.timeouts);
+    vk_hold_release_locked();
+}
+/* queue_mu held: one wait for the hold to change. Without a deadline, the
+ * untimed condition wait; with one, the wait ends there, and the hold is
+ * released if it is still the one past its deadline. */
+static void vk_hold_cond_wait_locked(const char* where)
+{
+    if (!s_hold.deadline_ns) { pthread_cond_wait(&s_hold_cv, &s_vk.queue_mu); return; }
+    const uint64_t now = vkpt_now();
+    if (now < s_hold.deadline_ns) {
+        const uint64_t left = s_hold.deadline_ns - now;
+        struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += (time_t)(left / 1000000000ull);
+        until.tv_nsec += (long)(left % 1000000000ull);
+        until.tv_sec += until.tv_nsec / 1000000000L; until.tv_nsec %= 1000000000L;
+        (void)pthread_cond_timedwait(&s_hold_cv, &s_vk.queue_mu, &until);
+    }
+    if (vk_hold_overdue_locked()) vk_hold_expire_locked(where);
+}
+/* queue_mu held: until no reservation holds original submissions. */
+static void vk_hold_wait_locked(const char* where)
+{
+    while (s_hold.active) vk_hold_cond_wait_locked(where);
 }
 
 /* A fence of a held submission is not on the queue yet, and the releasing
@@ -1358,7 +1434,7 @@ static VkResult vk_fence_status(VkFence f)
 static VkResult vk_fence_wait(VkFence f)
 {
     pthread_mutex_lock(&s_vk.queue_mu);
-    while (vk_hold_has_locked(f)) pthread_cond_wait(&s_hold_cv, &s_vk.queue_mu);
+    while (vk_hold_has_locked(f)) vk_hold_cond_wait_locked("fence wait");
     pthread_mutex_unlock(&s_vk.queue_mu);
     return pvkWaitForFences(s_vk.device, 1, &f, VK_TRUE, UINT64_MAX);
 }
@@ -1366,6 +1442,7 @@ static VkResult vk_fence_wait(VkFence f)
 static VkResult vk_queue_submit(const VkSubmitInfo* si, VkFence fence)
 {
     pthread_mutex_lock(&s_vk.queue_mu);
+    if (s_hold.deadline_ns && vk_hold_overdue_locked()) vk_hold_expire_locked("original submission");
     const VkResult r = s_hold.active ? vk_hold_push(si, fence) : pvkQueueSubmit(s_vk.queue, 1, si, fence);
     vulkan_owner_submitted(r);
     if(vulkan_owner_enabled()&&r==VK_SUCCESS&&s_vulkan_owner_thread.original_depth&&!s_vulkan_owner.failed){
@@ -1477,7 +1554,7 @@ static VkResult vk_queue_present_core(const VkPresentInfoKHR* pi)
 {
     pthread_mutex_lock(&s_vk.queue_mu);
     const uint64_t th = s_vkpt_on > 0 ? vkpt_now() : 0;
-    vk_hold_wait_locked();               /* it waits on a semaphore a held submission signals */
+    vk_hold_wait_locked("present");     /* it waits on a semaphore a held submission signals */
     vkpt_add(VKPT_HOLD, th);
     const VkResult r = pvkQueuePresentKHR(s_vk.queue, pi);
     pthread_mutex_unlock(&s_vk.queue_mu);
@@ -1488,7 +1565,7 @@ static void vk_device_idle(void)
 {
     if (!s_vk.device || !pvkDeviceWaitIdle) return;
     pthread_mutex_lock(&s_vk.queue_mu);
-    vk_hold_wait_locked();               /* held work is not on the queue yet */
+    vk_hold_wait_locked("device idle"); /* held work is not on the queue yet */
     VkResult status=pvkDeviceWaitIdle(s_vk.device);
     if(status!=VK_SUCCESS)vulkan_owner_fault();
     pthread_mutex_unlock(&s_vk.queue_mu);
@@ -3126,10 +3203,18 @@ static int vk_hold_active(void)
     pthread_mutex_unlock(&s_vk.queue_mu);
     return active;
 }
+/* Weak off Windows: fixtures that link the backend without cellGcmSys reach
+ * vk_hold_release_locked through the opt-in hold deadline, and never kick. */
+#ifdef _WIN32
+extern void cellGcm_fifo_kick_notify(void);
+#define vk_fifo_kick_linked() 1
+#else
+extern void cellGcm_fifo_kick_notify(void) __attribute__((weak));
+#define vk_fifo_kick_linked() (cellGcm_fifo_kick_notify != NULL)
+#endif
 static void vk_show_kick(void)
 {
-    extern void cellGcm_fifo_kick_notify(void);
-    if (__atomic_load_n(&s_show.pending, __ATOMIC_ACQUIRE)) cellGcm_fifo_kick_notify();
+    if (__atomic_load_n(&s_show.pending, __ATOMIC_ACQUIRE) && vk_fifo_kick_linked()) cellGcm_fifo_kick_notify();
 }
 /* Whether the pending show's capture has reached the queue. */
 static int vk_show_capture_queued(void)
@@ -4271,7 +4356,7 @@ static int vk_pt_show(void* user, uint32_t slot, rsx_present_show_timing* timing
     }
     /* The stage must reach the queue first: wait out a hold it is behind. */
     pthread_mutex_lock(&s_vk.queue_mu);
-    while (vk_hold_has_locked(s_vpt.slot_fence[slot])) pthread_cond_wait(&s_hold_cv, &s_vk.queue_mu);
+    while (vk_hold_has_locked(s_vpt.slot_fence[slot])) vk_hold_cond_wait_locked("present-thread stage");
     pthread_mutex_unlock(&s_vk.queue_mu);
     u32 idx = 0;
     int window = s_vk.windowed && s_vk.swapchain;
@@ -8086,8 +8171,9 @@ static int vulkan_order_reserve(void* user, uint64_t life, uint64_t* token)
     if (s_vulkan_owner_thread.gate != &s_vulkan_owner || !s_vulkan_owner_thread.native) return -4;
     if (s_vulkan_owner.failed || atomic_load(&s_vk_eng_failed)) return -6;
     if (s_hold.active) return -4;
-    if (s_hold.next_token == UINT64_MAX) return -6;
+    if (s_hold.next_token == UINT64_MAX || vk_hold_latched_locked()) return -6;
     s_hold.active = 1; s_hold.token = ++s_hold.next_token; s_hold.reservations++;
+    vk_hold_started_locked();
     *token = s_hold.token;
     return 0;
 }
@@ -8095,7 +8181,12 @@ static int vulkan_order_submit(void* user, uint64_t life, uint64_t token, const 
 {
     if (user != &s_vulkan_owner || !life || life != s_vulkan_owner.generation) return -3;
     pthread_mutex_lock(&s_vk.queue_mu);
-    if (!s_hold.active || !token || token != s_hold.token) { pthread_mutex_unlock(&s_vk.queue_mu); return -3; }
+    if (!s_hold.active || !token || token != s_hold.token) {
+        /* A hold that passed its deadline released its work without the batch. */
+        const int expired = token && token == s_hold.expired_token;
+        pthread_mutex_unlock(&s_vk.queue_mu);
+        return expired ? RSX_NATIVE_QUEUE_ORDER_EXPIRED : -3;
+    }
     VkResult r = VK_SUCCESS;
     if (submit_info) {
         r = pvkQueueSubmit(s_vk.queue, 1, (const VkSubmitInfo*)submit_info, (VkFence)fence);
@@ -8113,6 +8204,188 @@ int rsx_vulkan_backend_queue_order(rsx_native_queue_order* out)
     *out = (rsx_native_queue_order){ .abi_version = RSX_NATIVE_QUEUE_ORDER_ABI, .struct_size = sizeof(*out),
         .lifetime = s_vulkan_owner.generation, .userdata = &s_vulkan_owner,
         .reserve = vulkan_order_reserve, .submit = vulkan_order_submit };
+    return 0;
+}
+
+/* ---- Arrival reservations (rsx_vulkan_backend_queue_order_v2) -------------
+ *
+ * docs/native-queue-order-at-arrival.md. The host arms a ring watch's cookie;
+ * when that watch reports ARRIVED, cellGcmSys calls vulkan_order_watch_observed
+ * on the FIFO consumer before the host's consume. There, inside an original
+ * scope, everything recorded before the header goes to the queue and the hold
+ * starts; consume takes the token with take_arrival. The arm table's mutex is
+ * a leaf: nothing else is locked while it is held. */
+#ifdef _WIN32
+extern int cellGcm_native_handoff_set_watch_observer(rsx_native_watch_observer_fn, void*);
+#define vk_watch_observer_linked() 1
+#else
+extern int cellGcm_native_handoff_set_watch_observer(rsx_native_watch_observer_fn, void*) __attribute__((weak));
+#define vk_watch_observer_linked() (cellGcm_native_handoff_set_watch_observer != NULL)
+#endif
+#define VK_ARRIVAL_SLOTS 64u
+enum { VK_ARRIVAL_ARMED = 1, VK_ARRIVAL_STARTING, VK_ARRIVAL_REPORTED, VK_ARRIVAL_TAKEN };
+static struct { uint64_t cookie, lifetime, token; int state, status; } s_arrival[VK_ARRIVAL_SLOTS];
+static pthread_mutex_t s_arrival_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int s_arrival_observer;
+/* Atomic: a refusal because this thread holds the native lease (and with it
+ * queue_mu) must not take queue_mu again. */
+static atomic_ullong s_arrival_refusals;
+
+/* s_arrival_mu held. */
+static int vk_arrival_find_locked(uint64_t cookie)
+{
+    for (uint32_t i = 0; i < VK_ARRIVAL_SLOTS; i++)
+        if (s_arrival[i].state && s_arrival[i].cookie == cookie) return (int)i;
+    return -1;
+}
+static int vulkan_order_arm_arrival(void* user, uint64_t life, uint64_t cookie)
+{
+    if (!cookie) return -1;
+    if (user != &s_vulkan_owner || !life || life != s_vulkan_owner.generation) return -3;
+    if (!atomic_load(&s_arrival_observer)) return -2;
+    pthread_mutex_lock(&s_arrival_mu);
+    int status = -4;
+    if (vk_arrival_find_locked(cookie) < 0) {
+        for (uint32_t i = 0; i < VK_ARRIVAL_SLOTS; i++) {
+            /* An arm of an earlier owner lifetime that never reported is stale. */
+            if (s_arrival[i].state && !(s_arrival[i].state == VK_ARRIVAL_ARMED && s_arrival[i].lifetime != life)) continue;
+            s_arrival[i].cookie = cookie; s_arrival[i].lifetime = life; s_arrival[i].token = 0;
+            s_arrival[i].status = 0; s_arrival[i].state = VK_ARRIVAL_ARMED;
+            status = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s_arrival_mu);
+    return status;
+}
+/* On the FIFO consumer at the arrival: make the queue current up to the header
+ * and start the hold. The same guards as the native boundary, without its
+ * fence checkpoint: nothing native runs here, the position is only fixed. */
+static int vk_arrival_start_hold(uint64_t life, uint64_t* token)
+{
+    *token = 0;
+    if (!vulkan_owner_begin(0)) {                    /* this thread holds the native lease */
+        atomic_fetch_add(&s_arrival_refusals, 1);
+        return -4;
+    }
+    int status = 0;
+    if (!s_vk.device || !s_vk.queue || !life || life != s_vulkan_owner.generation || s_vulkan_owner.closing) status = -3;
+    else if (s_vulkan_owner.failed || atomic_load(&s_vk_eng_failed) || atomic_load(&s_vulkan_unscoped_submit)) status = -6;
+    else if (s_vulkan_partial_primitives || s_vk.frontend_recording) status = -4;
+    else if (s_vk.eng_active) {
+        uint32_t method = NV4097_SET_BEGIN_END, value = 0;
+        const int guard = rsx_draw_engine_native_registers(&method, &value, 1);
+        if (guard) status = guard == -3 || guard == -6 ? guard : -4;
+        else if (s_bat_on && vk_bat_flush(0)) { vulkan_owner_fault(); status = -6; }
+        else if (s_vk.frontend_recording) status = -4;
+    }
+    pthread_mutex_lock(&s_vk.queue_mu);
+    if (!status) {
+        if (s_hold.active) status = -4;
+        else if (s_hold.next_token == UINT64_MAX || vk_hold_latched_locked()) status = -6;
+        else {
+            s_hold.active = 1; s_hold.token = ++s_hold.next_token;
+            s_hold.reservations++; s_hold.arrival_reservations++;
+            vk_hold_started_locked();
+            *token = s_hold.token;
+        }
+    }
+    pthread_mutex_unlock(&s_vk.queue_mu);
+    if (status) atomic_fetch_add(&s_arrival_refusals, 1);
+    vulkan_owner_finish(1);
+    return status;
+}
+static void vulkan_order_watch_observed(void* user, uint64_t cookie, int32_t status, uint32_t phase)
+{
+    if (user != &s_vulkan_owner || !cookie) return;
+    pthread_mutex_lock(&s_arrival_mu);
+    const int i = vk_arrival_find_locked(cookie);
+    if (i < 0) { pthread_mutex_unlock(&s_arrival_mu); return; }
+    const uint64_t life = s_arrival[i].lifetime;
+    if (phase == RSX_NATIVE_WATCH_BEFORE_CONSUME) {
+        if (s_arrival[i].state != VK_ARRIVAL_ARMED || status != RSX_NATIVE_WATCH_ARRIVED) {
+            memset(&s_arrival[i], 0, sizeof s_arrival[i]);   /* no hold for any other outcome */
+            pthread_mutex_unlock(&s_arrival_mu);
+            return;
+        }
+        s_arrival[i].state = VK_ARRIVAL_STARTING;
+        pthread_mutex_unlock(&s_arrival_mu);
+        uint64_t token = 0;
+        const int started = vk_arrival_start_hold(life, &token);
+        pthread_mutex_lock(&s_arrival_mu);
+        s_arrival[i].token = token; s_arrival[i].status = started; s_arrival[i].state = VK_ARRIVAL_REPORTED;
+        pthread_mutex_unlock(&s_arrival_mu);
+        return;
+    }
+    /* After consume: the arm is over; a hold nobody took is abandoned. */
+    const uint64_t untaken = s_arrival[i].state == VK_ARRIVAL_REPORTED ? s_arrival[i].token : 0;
+    memset(&s_arrival[i], 0, sizeof s_arrival[i]);
+    pthread_mutex_unlock(&s_arrival_mu);
+    if (untaken) {
+        pthread_mutex_lock(&s_vk.queue_mu);
+        if (s_hold.active && s_hold.token == untaken) {
+            s_hold.untaken++; s_hold.abandoned++;
+            vk_hold_release_locked();
+        }
+        pthread_mutex_unlock(&s_vk.queue_mu);
+    }
+}
+static int vulkan_order_take_arrival(void* user, uint64_t life, uint64_t cookie, uint64_t* token)
+{
+    if (!token) return -1;
+    *token = 0;
+    if (!cookie) return -1;
+    if (user != &s_vulkan_owner || !life || life != s_vulkan_owner.generation) return -3;
+    pthread_mutex_lock(&s_arrival_mu);
+    int status = -3;
+    const int i = vk_arrival_find_locked(cookie);
+    if (i >= 0 && s_arrival[i].lifetime == life) {
+        switch (s_arrival[i].state) {
+        case VK_ARRIVAL_ARMED:    memset(&s_arrival[i], 0, sizeof s_arrival[i]); break;   /* disarmed */
+        case VK_ARRIVAL_STARTING: status = -4; break;
+        case VK_ARRIVAL_REPORTED:
+            status = s_arrival[i].status;
+            if (!status) *token = s_arrival[i].token;
+            s_arrival[i].token = 0; s_arrival[i].state = VK_ARRIVAL_TAKEN;
+            break;
+        default: break;
+        }
+    }
+    pthread_mutex_unlock(&s_arrival_mu);
+    return status;
+}
+static int vulkan_order_stats(void* user, uint64_t life, rsx_native_queue_order_stats* out)
+{
+    if (!out || out->abi_version != RSX_NATIVE_QUEUE_ORDER_V2_ABI || out->struct_size != sizeof(*out)) return -1;
+    if (user != &s_vulkan_owner || !life || life != s_vulkan_owner.generation) return -3;
+    pthread_mutex_lock(&s_vk.queue_mu);
+    *out = (rsx_native_queue_order_stats){ .abi_version = RSX_NATIVE_QUEUE_ORDER_V2_ABI, .struct_size = sizeof(*out),
+        .reservations = s_hold.reservations, .arrival_reservations = s_hold.arrival_reservations,
+        .arrival_refusals = atomic_load(&s_arrival_refusals), .held = s_hold.held, .abandoned = s_hold.abandoned,
+        .untaken = s_hold.untaken, .timeouts = s_hold.timeouts, .failures = s_hold.failures,
+        .latched = (uint32_t)vk_hold_latched_locked(),
+        .hold_timeout_ms = (uint32_t)(vk_hold_timeout_ns_locked() / 1000000ull) };
+    pthread_mutex_unlock(&s_vk.queue_mu);
+    return 0;
+}
+int rsx_vulkan_backend_queue_order_v2(rsx_native_queue_order_v2* out)
+{
+    if (!out || out->abi_version != RSX_NATIVE_QUEUE_ORDER_V2_ABI || out->struct_size != sizeof(*out) ||
+        !out->hold_timeout_ms || out->hold_timeout_ms > VK_HOLD_TIMEOUT_MAX_MS || out->reserved) return -1;
+    rsx_native_queue_order base = { .abi_version = RSX_NATIVE_QUEUE_ORDER_ABI, .struct_size = sizeof(base) };
+    const int status = rsx_vulkan_backend_queue_order(&base);
+    if (status) return status;
+    pthread_mutex_lock(&s_vk.queue_mu);
+    s_hold.v2_timeout_ns = (uint64_t)out->hold_timeout_ms * 1000000ull;
+    pthread_mutex_unlock(&s_vk.queue_mu);
+    /* Without cellGcmSys (a backend-only build) arm_arrival reports -2. */
+    if (vk_watch_observer_linked() &&
+        cellGcm_native_handoff_set_watch_observer(vulkan_order_watch_observed, &s_vulkan_owner) == 0)
+        atomic_store(&s_arrival_observer, 1);
+    out->base = base;
+    out->arm_arrival = vulkan_order_arm_arrival;
+    out->take_arrival = vulkan_order_take_arrival;
+    out->stats = vulkan_order_stats;
     return 0;
 }
 #endif /* !_WIN32 || PS3RECOMP_RSX_VULKAN */

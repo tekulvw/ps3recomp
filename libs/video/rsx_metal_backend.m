@@ -6854,6 +6854,9 @@ static void metal_borrow_end(void* user,uint64_t life){
     if(user==&s_metal_owner&&s_metal_owner_thread.gate==&s_metal_owner&&s_metal_owner_thread.native&&life==s_metal_owner.generation)
         rsx_owner_native_end(&s_metal_owner,&s_metal_owner_thread);
 }
+int rsx_metal_backend_queue_order_v2(rsx_native_queue_order_v2* out){
+    (void)out;return -2;   /* no CPU hold on Metal: docs/native-queue-order-at-arrival.md */
+}
 int rsx_metal_backend_borrow_owner(rsx_native_owner* out){
     if(!out||out->abi_version!=1||out->struct_size!=sizeof(*out))return -1;
     if(!metal_owner_enabled())return -2;

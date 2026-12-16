@@ -278,6 +278,12 @@ The native Vulkan backend uses it behind `MAG_RENDER_VULKAN_RESERVED_COMMIT=1`.
 - an abandoned reservation releases the held clear;
 - the native lease is refused while the hold is active.
 
+A hold has no deadline by default, and its release must never depend on the
+FIFO consumer advancing. The opt-in version 2 (`rsx_vulkan_backend_queue_order_v2`,
+or only the deadline with `PS3RECOMP_VK_ORDER_HOLD_TIMEOUT_MS`) bounds every
+hold and lets the runtime start one at a ring watch's arrival, on the consumer,
+without the lease: [native-queue-order-at-arrival.md](native-queue-order-at-arrival.md).
+
 `PS3RECOMP_RSX_INFLIGHT_LOG=1` also prints:
 
 ```

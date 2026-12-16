@@ -55,6 +55,42 @@ typedef struct rsx_native_queue_order {
     int (*reserve)(void *userdata,uint64_t lifetime,uint64_t *token);
     int (*submit)(void *userdata,uint64_t lifetime,uint64_t token,const void *submit_info,void *fence);
 } rsx_native_queue_order;
+/* Opt-in version 2 (docs/native-queue-order-at-arrival.md). Request it with
+ * abi_version 2 and hold_timeout_ms 1..60000; the getter fills base and the
+ * functions below, and from then on every hold of the backend has that
+ * deadline. A hold past its deadline is ended by the first thread that would
+ * wait for it or be held by it: the held original work reaches the queue in
+ * order, submit with that token returns RSX_NATIVE_QUEUE_ORDER_EXPIRED without
+ * submitting the native batch, and reservations are refused with -6 until the
+ * owner lifetime changes.
+ *   arm_arrival: any thread, no lease, after the ring watch `watch_cookie` is
+ *     armed and before its writer can run. When that watch reports ARRIVED the
+ *     runtime itself, on the FIFO consumer and before the report, puts every
+ *     earlier original submission on the queue and starts the hold.
+ *     0 armed, -1 invalid, -2 no watch observer, -3 stale, -4 duplicate/full.
+ *   take_arrival: from that watch's consume callback. 0 with the token when
+ *     the hold started there (pass it exactly once to base.submit, with a batch
+ *     or NULL to abandon); the refusal status when it did not (-3 stale, -4
+ *     busy, -6 failed); -3 when the cookie was not armed or did not arrive.
+ *     Before the report it disarms the cookie (-3). A hold not taken when
+ *     consume returns is abandoned.
+ *   stats: counters since the process opted in. */
+#define RSX_NATIVE_QUEUE_ORDER_V2_ABI 2u
+#define RSX_NATIVE_QUEUE_ORDER_EXPIRED (-5)
+typedef struct rsx_native_queue_order_stats {
+    uint32_t abi_version,struct_size;
+    uint64_t reservations,arrival_reservations,arrival_refusals;
+    uint64_t held,abandoned,untaken,timeouts,failures;
+    uint32_t latched,hold_timeout_ms;
+} rsx_native_queue_order_stats;
+typedef struct rsx_native_queue_order_v2 {
+    uint32_t abi_version,struct_size;
+    rsx_native_queue_order base;
+    uint32_t hold_timeout_ms,reserved;
+    int (*arm_arrival)(void *userdata,uint64_t lifetime,uint64_t watch_cookie);
+    int (*take_arrival)(void *userdata,uint64_t lifetime,uint64_t watch_cookie,uint64_t *token);
+    int (*stats)(void *userdata,uint64_t lifetime,rsx_native_queue_order_stats *out);
+} rsx_native_queue_order_v2;
 #ifdef __cplusplus
 }
 #endif
