@@ -25,6 +25,7 @@ void spu_coh_notify_write(uint32_t a) {(void)a;}
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 void edat_add_klicensee(const uint8_t klic[16]) {(void)klic;}
+void sys_fs_translate_path(const char* p, char* h, int n) { if (n > 0) { (void)p; h[0] = 0; } }   /* sceNpDrmIsAvailable */
 void cellOskDialog_tick(void) {}
 void cellMsgDialog_tick(void) {}
 void cellGameUpdate_tick(void) {}

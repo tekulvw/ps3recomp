@@ -18,6 +18,22 @@
 #include "../system/cellSysutil.h"
 #include "../filesystem/edat.h"
 #include "np_entitlement_policy.h"
+#include "ps3emu/error_codes.h"
+#include "sceNpDrm.h"   /* SCE_NP_DRM_ERROR_* */
+#include <sys/stat.h>
+#ifdef _WIN32
+#define NP_DRM_STAT _stat64
+#define NP_DRM_STAT_T struct __stat64
+#define NP_DRM_IS_REG(m) (((m) & _S_IFREG) != 0)
+#else
+#define NP_DRM_STAT stat
+#define NP_DRM_STAT_T struct stat
+#define NP_DRM_IS_REG(m) S_ISREG(m)
+#endif
+
+/* runtime/syscalls/sys_fs.c: the guest-path translation the title's own file
+ * opens use (PS3_HDD0_ROOT, its overlay, the disc layout fallbacks). */
+void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size);
 
 
 /* ---------------------------------------------------------------------------
@@ -758,15 +774,50 @@ s32 sceNpScoreTerm(void)
  * reader (libs/filesystem/edat.c), which verifies it against each file's
  * dev_hash before using it. The two calls differ only in licence-check details
  * that do not apply here.
+ *
+ * The answer is for the file the title names. A path that resolves to no
+ * ordinary file answers CELL_ENOENT, as the title's own open of it would, and
+ * records no klicensee. Titles use this to decide what content is installed: a
+ * licence-only EDAT for each add-on pack that is present only when the pack is
+ * (docs/np-entitlement-grants.md). A present file is available; its licence is
+ * not verified, so an installed pack needs no console licence (RIF/RAP).
  * -----------------------------------------------------------------------*/
+
+/* A miss is looked up again a few times before it is final: Windows stat()
+ * can transiently fail for a file that exists (see sys_fs_translate_path). */
+static int np_drm_file_present(const char* path, char* host_path, size_t host_size)
+{
+    sys_fs_translate_path(path, host_path, (int)host_size);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        NP_DRM_STAT_T st;
+        if (NP_DRM_STAT(host_path, &st) == 0) return NP_DRM_IS_REG(st.st_mode);
+        if (errno != ENOENT && errno != ENOTDIR) break;
+#ifdef _WIN32
+        Sleep(5);
+#else
+        { struct timespec delay = { 0, 5 * 1000 * 1000 }; nanosleep(&delay, NULL); }
+#endif
+    }
+    return 0;
+}
 
 static s32 np_drm_is_available(const u8* k_licensee, const char* drm_path)
 {
     const u8* k = GUEST_PTR(k_licensee, const u8*);
     const char* path = GUEST_PTR(drm_path, const char*);
+    if (!path || !*path) {
+        fprintf(stderr, "[sceNp] DRM availability check: (no path) -> INVALID_PARAM\n");
+        return SCE_NP_DRM_ERROR_INVALID_PARAM;
+    }
+    char host_path[1024];
+    if (!np_drm_file_present(path, host_path, sizeof host_path)) {
+        fprintf(stderr, "[sceNp] DRM availability check: %s -> not installed (CELL_ENOENT, %s)\n",
+                path, host_path);
+        return (s32)CELL_ENOENT;
+    }
     /* A NULL klicensee is legal for content that needs none; nothing to record. */
     if (k) edat_add_klicensee(k);
-    fprintf(stderr, "[sceNp] DRM availability check: %s\n", path ? path : "(null)");
+    fprintf(stderr, "[sceNp] DRM availability check: %s -> available\n", path);
     return CELL_OK;
 }
 
