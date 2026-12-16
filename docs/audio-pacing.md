@@ -69,6 +69,33 @@ A build with `PS3RECOMP_AUDIO_USE_SDL2` on Windows uses the SDL parameters. Test
 WASAPI shape against a simulated device: 480-frame pulls every 10 ms and 1 ms polling. The shape has
 not yet been measured against a real Windows endpoint.
 
+### The output and device loss
+
+The WASAPI backend plays to the default output (`eRender`, `eConsole`) through a shared-mode stream
+of 48 kHz stereo float, and asks Windows to convert it to the output's own mix format
+(`AUTOCONVERTPCM`), so an output that mixes 8 channels or 44.1 kHz, as virtual mixers often do,
+takes the same stream. When it opens, it logs the output's name, its mix format and the stream:
+
+```
+[cellAudio] WASAPI output "Speakers (Example)", mix format 8 ch 44100 Hz 32-bit float; stream 2 ch 48000 Hz float, converted by Windows; buffer 1920 frames, event-driven
+```
+
+When it cannot, it logs the step that failed, its HRESULT, and, once it got that far, the output
+and its mix format, for example
+`[cellAudio] WASAPI Initialize failed: 0x88890008 (output "...", mix format ...)`.
+
+A shared-mode stream stays bound to the output it opened on. Once Windows invalidates it
+(`AUDCLNT_E_DEVICE_INVALIDATED`: the output was removed or disabled, its format changed, a virtual
+mixer restarted its engine, the audio service restarted), every call on it fails. The loop then
+paces on the clock, as with no device, and logs `GetCurrentPadding failed 0x... -- clock pacing,
+reopening the output`. The mixing thread, which alone uses the stream while it runs, closes the dead
+stream and opens the default output again: at once, then every 2 s while that fails. Each attempt
+that fails is logged for the first three and every 30th after, and a success logs
+`WASAPI output reopened (attempt n)` and the output it opened. The same retry covers an output that
+failed to open at `cellAudioInit`, for example one that did not exist yet. Before this, either case
+left the title silent for the rest of the session. A change of default output that leaves the old
+one working does not move the stream.
+
 ## Host timing counters
 
 The mixing thread always counts the timing events above, so an embedding application can report a
@@ -85,7 +112,7 @@ period and never per sample, and they are cumulative for the process.
 | `dropped_periods` | the backlog after a stall or suspension longer than four periods was dropped (every pacing, every host), counted in periods; or WASAPI had no room for all of a submission (one per trimmed submission) |
 | `device_errors` | host backend initialisation failed at `cellAudioInit`, `SDL_QueueAudio` returned an error, or WASAPI's `GetCurrentPadding` started failing (once per failing spell) |
 | `clock_frames`, `clock_ns` | 256 frames per guest block read after the first, and the monotonic time from the first read to the latest. `clock_frames - clock_ns * 48000 / 1e9` is the guest audio clock's drift against 48 kHz |
-| `backend` | `sdl2`, `dummy` (SDL's dummy driver), `wasapi`, or `none` when no device opened |
+| `backend` | `sdl2`, `dummy` (SDL's dummy driver), `wasapi`, or `none` when no device opened; `none` becomes `wasapi` when the mixing thread opens the output later |
 
 The struct and the getter share one name, as `struct stat` and `stat()` do, so the type is written
 `struct ps3recomp_audio_host_stats` in both C and C++. `tools/test_posix_audio_pacing.py` checks the
@@ -129,3 +156,11 @@ two-block pulls:
 Mode 11 drives `audio_pace` alone with the shape of a WASAPI endpoint. Mode 12 wakes the pacer
 0 to 3 ms late at every wait and checks that reads stay at least half a period apart and keep the
 long-run rate.
+
+`python tools/test_wasapi_device_recovery.py` runs the real Windows mixing thread and WASAPI
+backend against fake COM objects, with no audio device. An output that refuses the stream format
+must be reported with its name and mix format and leave nothing open; a stream Windows invalidates
+must be reopened on the default output once it returns, and play on; an output refused at
+`cellAudioInit` must open once it accepts; and `cellAudioQuit` must release every COM object. The
+scenarios run on Windows; elsewhere the script only builds the fixture with a MinGW cross compiler
+when one is installed.
