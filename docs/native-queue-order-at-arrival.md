@@ -233,3 +233,25 @@ opt-in a hold still waits untimed and no observer is registered.
 `tools/test_gcm_native_handoff.py` checks that the GCM observer sees each
 watch outcome once, before and after `consume`, and that without an observer
 the report is unchanged.
+
+## Future work
+
+**Inline submit at arrival (option (d)).** Not planned for now. If a host's
+native batch is regularly encoded before the consumer reaches the header, a
+later version could let the host hand the runtime a finished batch (command
+buffer, signal semaphores and fence) when it arms the watch. On `ARRIVED` the
+runtime would submit that batch itself, on the consumer, at the point where it
+would otherwise start the hold, so no hold and no deadline would be needed for
+that frame. It would build on the arrival reservation above rather than replace
+it:
+
+- a batch that is not ready at arrival falls back to the hold and token;
+- a batch handed over for a watch that then fails, is cancelled or is taken in
+  a later owner lifetime must be returned to the host unsubmitted, with a
+  status the host can tell apart from a refusal, because its fence would
+  otherwise never be signalled;
+- the hand-over needs an ownership rule for the command buffer and semaphores
+  between arming and arrival, and must not need the native lease.
+
+Measure first: it is worth adding only if holds started at arrival show up as
+a cost in the host's own timings.
