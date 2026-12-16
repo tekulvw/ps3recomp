@@ -2405,6 +2405,13 @@ int rsx_d3d12_backend_queue_order(rsx_native_queue_order* out)
         .reserve = e12_order_reserve, .submit = e12_order_submit };
     return 0;
 }
+/* docs/native-queue-order-at-arrival.md: hold deadlines and arrival
+ * reservations are implemented for Vulkan only. */
+int rsx_d3d12_backend_queue_order_v2(rsx_native_queue_order_v2* out)
+{
+    (void)out;
+    return -2;
+}
 
 static void owner_e12_submit_and_wait(void* user, u32 reason)
 {

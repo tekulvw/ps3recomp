@@ -85,6 +85,10 @@ int rsx_metal_backend_native_boundary(uint64_t *original_ticket);
 
 /* Borrow existing native ownership only; no device/queue is created. */
 int rsx_metal_backend_borrow_owner(rsx_native_owner *);
+/* Metal orders native work on the GPU (an enqueued command buffer), so it has
+ * no CPU hold to bound or start at an arrival: always -2
+ * (docs/native-queue-order-at-arrival.md). */
+int rsx_metal_backend_queue_order_v2(rsx_native_queue_order_v2 *);
 int rsx_metal_backend_borrow_image(uint64_t owner_lifetime,uint32_t backend_surface,rsx_native_image *);
 /* Existing HostImage identity/lifetime; call only under its native owner lease.
  * Checks actual queued full clears after the ordered original boundary. */

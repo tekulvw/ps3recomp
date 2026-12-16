@@ -84,6 +84,9 @@ typedef struct rsx_native_d3d12_submit {
 } rsx_native_d3d12_submit;
 struct rsx_native_queue_order;
 int rsx_d3d12_backend_queue_order(struct rsx_native_queue_order* out);
+/* Version 2 (hold deadline, arrival reservations) is Vulkan only: always -2. */
+struct rsx_native_queue_order_v2;
+int rsx_d3d12_backend_queue_order_v2(struct rsx_native_queue_order_v2* out);
 
 /* Force a present (useful for debugging). */
 void rsx_d3d12_backend_present(void);

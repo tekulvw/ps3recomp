@@ -171,6 +171,10 @@ int rsx_vulkan_backend_native_boundary(uint64_t *original_ticket);
 /* Reserved queue order for native submissions (rsx_native_owner.h); -2 when
  * the native owner is not enabled. */
 int rsx_vulkan_backend_queue_order(rsx_native_queue_order *out);
+/* Opt-in version 2: hold deadline and arrival reservations
+ * (docs/native-queue-order-at-arrival.md). -1 invalid request (abi 2,
+ * hold_timeout_ms 1..60000), -2 owner off, -3 not ready. */
+int rsx_vulkan_backend_queue_order_v2(rsx_native_queue_order_v2 *out);
 
 #ifdef __cplusplus
 }

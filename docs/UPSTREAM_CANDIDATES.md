@@ -635,7 +635,7 @@ The user approved sending architectural changes that bring generic performance g
 - **Upstream issue title:** "RFC: ordered, completion-checked RSX report and label publication for async backends"
 
 **A2. A native-owner seam: let a host renderer replace RSX work**
-- **Fork work:** `rsx_native_owner.h`, `rsx_native_owner_gate.h`, `rsx_native_handoff.h`, `rsx_native_{image,frame}.h`, `rsx_frontend*.c` and `docs/FRONTEND_COMPUTE.md` (fork PR #14, codex/render-frontend-api); Vulkan reserved queue order c7823158; Metal queue order on `feat/metal-queue-order`; D3D12 owner and target leases on `claude/d3d12-native-owner` and `-native-targets`.
+- **Fork work:** `rsx_native_owner.h`, `rsx_native_owner_gate.h`, `rsx_native_handoff.h`, `rsx_native_{image,frame}.h`, `rsx_frontend*.c` and `docs/FRONTEND_COMPUTE.md` (fork PR #14, codex/render-frontend-api); Vulkan reserved queue order c7823158, with its opt-in hold deadline and arrival reservations on `feat/vk-queue-order-at-arrival` (`docs/native-queue-order-at-arrival.md`); Metal queue order on `feat/metal-queue-order`; D3D12 owner and target leases on `claude/d3d12-native-owner` and `-native-targets`.
 - **Related:** mag-recomp `mag_render_host_bridge` (the consumer side); mag_decomp's RSX state-preamble encoder and completion-receipt ideas (clean-room rewrite only).
 - **Pitch:**
   - Ports that want to render some passes natively need four things from the SDK: borrow its device and queue with lifetime and generation checks; lease its colour and depth targets; reserve a spot in its queue order; and take over a published command span at an exact FIFO position.
