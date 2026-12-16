@@ -671,6 +671,44 @@ def _pr_regs(mask: int):
     return [i for i in range(128) if mask >> i & 1]
 
 
+def _lean_successors(items):
+    """Per instruction of a function, the instructions control can go to next
+    inside it (gotos and fall-through), as promote_function follows them, and
+    whether it can fall off the end."""
+    index = {insn.addr: i for i, (insn, _, _) in enumerate(items)}
+    succs = []
+    for i, (insn, _, c) in enumerate(items):
+        s = {index[int(a, 16)] for a in _PR_GOTO.findall(c) if int(a, 16) in index}
+        mn = insn.mnemonic
+        falls = "/* const-indirect */" in c or not (mn in _PR_NO_FALLTHROUGH
+                     or (mn in ("br", "bra") and "TODO" not in c)
+                     or (mn == "stop" and "SPU_STATUS_RUNNING" not in c))
+        if falls:
+            s.add(i + 1)
+        succs.append(s)
+    return succs
+
+
+def _lean_reachable(items, suffix):
+    """The texts of a function's instructions reachable from its entry, and
+    its fall-through tail if control can reach the end (--lean-calls: dead
+    code after a return names no register and no target)."""
+    if not items:
+        return [suffix] if suffix else []
+    succs = _lean_successors(items)
+    seen, work = {0}, [0]
+    while work:
+        for j in succs[work.pop()]:
+            if j not in seen and j <= len(items):
+                seen.add(j)
+                if j < len(items):
+                    work.append(j)
+    texts = [items[i][2] for i in sorted(seen) if i < len(items)]
+    if suffix and len(items) in seen:
+        texts.append(suffix)
+    return texts
+
+
 def promote_function(items, suffix, max_regs=0, lean=None):
     """Rewrite one function's instructions to keep SPU registers in locals.
 
@@ -1179,6 +1217,9 @@ class SPULifter:
     _LEAN_GPR = re.compile(r"ctx->gpr\[(\d+)\]")
     _LEAN_RET_REG = re.compile(r"SPU_RET_REG\(ctx, (\d+)\)")
     _LEAN_CALL = re.compile(r"spu_func_([0-9A-F]{8})\(ctx\)")
+    # A direct transfer (trampoline) to another lifted function, the
+    # fall-through chaining included.
+    _LEAN_TRANSFER = re.compile(r"g_spu_trampoline_fn = \w*spu_func_([0-9A-F]{8});")
     _LEAN_CONST = re.compile(r"ctx->pc = 0x([0-9A-F]+); g_spu_trampoline_fn = spu_indirect_branch;")
     # Anything that can run code this image does not name, or hand the
     # register file to the runtime as architectural state: the call then
@@ -1198,7 +1239,7 @@ class SPULifter:
         for f in self.functions:
             if f.lean_pending is not None:
                 items, suffix = f.lean_pending
-                texts = [c for _, _, c in items] + ([suffix] if suffix else [])
+                texts = _lean_reachable(items, suffix)
             else:
                 texts = list(f.body_lines)
             mask, out = (1 << 0) | (1 << 1), set()
@@ -1208,6 +1249,8 @@ class SPULifter:
                 for m in self._LEAN_RET_REG.finditer(t):
                     mask |= 1 << int(m.group(1))
                 for m in self._LEAN_CALL.finditer(t):
+                    out.add(int(m.group(1), 16))
+                for m in self._LEAN_TRANSFER.finditer(t):
                     out.add(int(m.group(1), 16))
                 rest = t
                 for m in self._LEAN_CONST.finditer(t):

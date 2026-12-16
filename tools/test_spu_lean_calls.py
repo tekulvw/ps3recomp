@@ -80,7 +80,7 @@ def program():
     at(0x400, *[il(r, 3 * r + 1) for r in list(range(50, 80)) + list(range(82, 112))], br(0x400 + 4 * 60, 0x040))
     at(0x040, a(40, 40, 10), ai(41, 41, 3), brsl(0x048, 0x200),         # leaf
               a(42, 42, 3), ai(80, 80, 1), brsl(0x054, 0x240),         # nested (L2 -> L3 -> L3b)
-              a(43, 43, 46), brsl(0x05C, 0x300),                       # indirect call inside: full sync
+              a(43, 46, 47), brsl(0x05C, 0x300),                       # indirect call inside: full sync
               a(44, 44, 3), ai(46, 46, 7), brsl(0x068, 0x380),         # enables interrupts
               a(47, 47, 3), a(81, 81, 40), stqd(40, 12, 0), stqd(46, 12, 16),
               ai(10, 10, -1), br(0x080, 0x0E0))
@@ -101,7 +101,7 @@ def program():
               ai(3, 3, 1), bi(0))
     # L3: changes r46 (main keeps it live) and continues in another function.
     at(0x280, a(3, 3, 3), ai(46, 46, 1000), br(0x288, 0x2C0))
-    at(0x2C0, ai(3, 3, -1), bi(0))
+    at(0x2C0, ai(3, 3, -1), ai(47, 47, 77), bi(0))   # changes r47 (main reads it after L2)
     # L4: an indirect call (to L1): its closure is every register.
     at(0x300, stqd(0, 1, 16), ai(1, 1, -32), ila(2, X(0x200)), bisl(0, 2), ai(1, 1, 32), lqd(0, 1, 16),
               bi(0))
@@ -130,19 +130,22 @@ import spu_lifter
 # Bug control: a closure that is only the callee's own registers.
 import re
 orig = spu_lifter.SPULifter.lean_summaries
+NAMES = sys.argv.pop(1).split(",")
 def own_only(self):
-    saved = (self._LEAN_CALL, self._LEAN_CONST)
-    self._LEAN_CALL = self._LEAN_CONST = re.compile(r"(?!)")
+    saved = {n: getattr(self, n) for n in NAMES}
+    for n in NAMES:
+        setattr(self, n, re.compile(r"(?!)"))
     try:
         return orig(self)
     finally:
-        self._LEAN_CALL, self._LEAN_CONST = saved
+        for n, v in saved.items():
+            setattr(self, n, v)
 spu_lifter.SPULifter.lean_summaries = own_only
 sys.argv[0] = spu_lifter.__file__
 spu_lifter.main()
 '''
 
-def lift(tmp, image, starts, extra, name, options, analysis_mutant=False):
+def lift(tmp, image, starts, extra, name, options, analysis_mutant=None):
     ends = starts[1:] + [len(image)]
     bounds = [{'start': hex(BASE + s), 'end': hex(BASE + e)} for s, e in zip(starts, ends)]
     (tmp / 'bounds.json').write_text(json.dumps(bounds))
@@ -150,7 +153,7 @@ def lift(tmp, image, starts, extra, name, options, analysis_mutant=False):
     lifter = [str(ROOT / 'tools/spu_lifter.py')]
     if analysis_mutant:
         (tmp / 'blind.py').write_text(MUTANT_ANALYSIS)
-        lifter = [str(tmp / 'blind.py'), str(ROOT / 'tools')]
+        lifter = [str(tmp / 'blind.py'), str(ROOT / 'tools'), analysis_mutant]
     cmd = [sys.executable, *lifter, str(tmp / 'program.bin'), '--base', hex(BASE),
            '--functions', str(tmp / 'bounds.json'), '--symbol-prefix', 'ci_test_', '--output', str(out),
            '--extra-funcs', ','.join(hex(BASE + x) for x in sorted(set(extra) | set(starts[1:]))), *options]
@@ -262,11 +265,14 @@ def main():
             build(tmp, d, d / 'm.exe')
             assert any(run(d / 'm.exe', irq) != outcomes[irq] for irq in (0, 1)), 'bug control not detected: ' + name
             print('PASS rejected bug control:', name, flush=True)
-        blind, _ = lift(tmp, image, starts, extra, 'blind', VARIANTS['merged_lean'], analysis_mutant=True)
-        build(tmp, blind, tmp / 'blind.exe')
-        assert any(run(tmp / 'blind.exe', irq) != outcomes[irq] for irq in (0, 1)), \
-            'bug control not detected: closure without edges'
-        print('PASS rejected bug control: closure without call and transfer edges', flush=True)
+        for label, names in (('call and transfer edges', '_LEAN_CALL,_LEAN_TRANSFER,_LEAN_CONST'),
+                             ('transfer edges', '_LEAN_TRANSFER')):
+            blind, _ = lift(tmp, image, starts, extra, 'blind_' + names.count(',').__str__(), VARIANTS['merged_lean'],
+                            analysis_mutant=names)
+            exe = tmp / ('blind_%d.exe' % names.count(','))
+            build(tmp, blind, exe)
+            assert any(run(exe, irq) != outcomes[irq] for irq in (0, 1)), 'bug control not detected: closure without ' + label
+            print('PASS rejected bug control: closure without ' + label, flush=True)
         if runs:
             bench(tmp, image, starts, extra, runs)
     print('PASS lean calls match the full-sync lift and the interpreter')
