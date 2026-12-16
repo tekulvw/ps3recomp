@@ -3203,10 +3203,18 @@ static int vk_hold_active(void)
     pthread_mutex_unlock(&s_vk.queue_mu);
     return active;
 }
+/* Weak off Windows: fixtures that link the backend without cellGcmSys reach
+ * vk_hold_release_locked through the opt-in hold deadline, and never kick. */
+#ifdef _WIN32
+extern void cellGcm_fifo_kick_notify(void);
+#define vk_fifo_kick_linked() 1
+#else
+extern void cellGcm_fifo_kick_notify(void) __attribute__((weak));
+#define vk_fifo_kick_linked() (cellGcm_fifo_kick_notify != NULL)
+#endif
 static void vk_show_kick(void)
 {
-    extern void cellGcm_fifo_kick_notify(void);
-    if (__atomic_load_n(&s_show.pending, __ATOMIC_ACQUIRE)) cellGcm_fifo_kick_notify();
+    if (__atomic_load_n(&s_show.pending, __ATOMIC_ACQUIRE) && vk_fifo_kick_linked()) cellGcm_fifo_kick_notify();
 }
 /* Whether the pending show's capture has reached the queue. */
 static int vk_show_capture_queued(void)
