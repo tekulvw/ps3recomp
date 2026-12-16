@@ -31,6 +31,7 @@ int np_psnr_enabled(void) { return 0; }
 const char* np_psnr_online_id(void) { return "PS3Player"; }
 s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8]) { (void)opd; (void)args; return 0; }
 void edat_add_klicensee(const uint8_t klic[16]) { (void)klic; }
+void sys_fs_translate_path(const char* p, char* h, int n) { if (n > 0) { (void)p; h[0] = 0; } }   /* sceNpDrmIsAvailable */
 void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*)) { (void)nid; (void)name; (void)fn; }
 
 typedef int32_t (*flat2_t)(uint64_t, uint64_t);
