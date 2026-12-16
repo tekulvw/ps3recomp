@@ -211,6 +211,64 @@ static void ring_watch_checks(void) {
     w=watch_at(0x120200);assert(cellGcm_native_handoff_ring_watch(&w,&cookie)==-4&&cookie==0);
     for(unsigned i=0;i<64;i++)assert(cellGcm_native_handoff_cancel(cookies[i])==0);
 }
+/* Watch observer (docs/native-queue-order-at-arrival.md): a backend sees each
+ * outcome once immediately before consume, at the header, and once after it;
+ * without one, reports are unchanged (ring_watch_checks runs without). */
+static unsigned observer_calls,observer_calls_at_consume;
+static struct { uint64_t cookie; int32_t status; uint32_t phase; u32 get; unsigned watch_calls; } observed[8];
+static void observe(void* user,uint64_t cookie,int32_t status,uint32_t phase) {
+    assert(user==&observer_calls&&observer_calls<8);
+    assert(cellGcm_native_handoff_cancel(cookie)==-4); /* outside the registry lock, entry held */
+    observed[observer_calls].cookie=cookie;observed[observer_calls].status=status;
+    observed[observer_calls].phase=phase;observed[observer_calls].get=s_fifo_getoff;
+    observed[observer_calls].watch_calls=watch_calls;observer_calls++;
+}
+static void other_observer(void* user,uint64_t cookie,int32_t status,uint32_t phase) {
+    (void)user;(void)cookie;(void)status;(void)phase;assert(!"replaced observer must not run");
+}
+static void consume_watch_observed(void* user,const rsx_native_handoff_ring_event* e,int32_t status) {
+    observer_calls_at_consume=observer_calls;consume_watch(user,e,status);
+}
+static void watch_observer_checks(void) {
+    assert(cellGcm_native_handoff_set_watch_observer(observe,&observer_calls)==0);
+    assert(cellGcm_native_handoff_set_watch_observer(observe,&observer_calls)==0);       /* same: kept */
+    assert(cellGcm_native_handoff_set_watch_observer(other_observer,NULL)==-4);          /* one owner */
+    assert(cellGcm_native_handoff_set_watch_observer(observe,&watch_calls)==-4);
+    uint64_t cookie=0;
+    rsx_native_handoff_ring_watch w=watch_at(0x120000);w.consume=consume_watch_observed;
+    /* ARRIVED: before consume, at the header, then after it. */
+    clear_ring();raw32(0x120000,0x00041d6c);raw32(0x120004,0x480);
+    assert(cellGcm_native_handoff_ring_watch(&w,&cookie)==0);
+    observer_calls=watch_calls=0;cellGcm_syscall_set_fifo(0x20008,0x20000);cellGcm_rsx_process_fifo();
+    assert(watch_calls==1&&watch_status==RSX_NATIVE_WATCH_ARRIVED&&observer_calls==2&&observer_calls_at_consume==1);
+    assert(observed[0].cookie==cookie&&observed[0].status==RSX_NATIVE_WATCH_ARRIVED);
+    assert(observed[0].phase==RSX_NATIVE_WATCH_BEFORE_CONSUME&&observed[0].get==0x20000&&observed[0].watch_calls==0);
+    assert(observed[1].cookie==cookie&&observed[1].status==RSX_NATIVE_WATCH_ARRIVED);
+    assert(observed[1].phase==RSX_NATIVE_WATCH_AFTER_CONSUME&&observed[1].get==0x20000&&observed[1].watch_calls==1);
+    assert(s_fifo_getoff==0x20008&&cellGcm_native_handoff_cancel(cookie)==-3);
+    /* MISMATCH at arrival, and SKIPPED from a sweep: same pair, their status. */
+    clear_ring();assert(cellGcm_native_handoff_ring_watch(&w,&cookie)==0);
+    observer_calls=watch_calls=0;cellGcm_syscall_set_fifo(0x20008,0x20000);cellGcm_rsx_process_fifo();
+    assert(watch_calls==1&&observer_calls==2&&observer_calls_at_consume==1);
+    assert(observed[0].status==RSX_NATIVE_WATCH_MISMATCH&&observed[1].status==RSX_NATIVE_WATCH_MISMATCH);
+    clear_ring();assert(cellGcm_native_handoff_ring_watch(&w,&cookie)==0);
+    {u32 get=0x20000;observer_calls=watch_calls=0;gcm_fifo_resync_why("observer-test",&get,0x20030);}
+    assert(watch_calls==1&&observer_calls==2&&observer_calls_at_consume==1);
+    assert(observed[0].cookie==cookie&&observed[0].status==RSX_NATIVE_WATCH_SKIPPED&&observed[0].phase==RSX_NATIVE_WATCH_BEFORE_CONSUME);
+    assert(observed[1].status==RSX_NATIVE_WATCH_SKIPPED&&observed[1].phase==RSX_NATIVE_WATCH_AFTER_CONSUME);
+    /* A cancelled watch is never observed. */
+    clear_ring();assert(cellGcm_native_handoff_ring_watch(&w,&cookie)==0&&cellGcm_native_handoff_cancel(cookie)==0);
+    raw32(0x120000,0x00041d6c);raw32(0x120004,0x480);
+    observer_calls=watch_calls=0;cellGcm_syscall_set_fifo(0x20008,0x20000);cellGcm_rsx_process_fifo();
+    assert(watch_calls==0&&observer_calls==0);
+    /* Cleared: reports go on exactly as without one. */
+    assert(cellGcm_native_handoff_set_watch_observer(NULL,NULL)==0);
+    assert(cellGcm_native_handoff_ring_watch(&w,&cookie)==0);
+    observer_calls=watch_calls=0;cellGcm_syscall_set_fifo(0x20008,0x20000);cellGcm_rsx_process_fifo();
+    assert(watch_calls==1&&watch_status==RSX_NATIVE_WATCH_ARRIVED&&observer_calls==0);
+    assert(cellGcm_native_handoff_set_watch_observer(other_observer,NULL)==0);           /* free again */
+    assert(cellGcm_native_handoff_set_watch_observer(NULL,NULL)==0);
+}
 int main(void) {
     vm_base=mmap(NULL,0x100000000ULL,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
     assert(vm_base!=MAP_FAILED);ppu_vm_size=0x4000000;ppu_hle_inject_base=0x3000000;
@@ -260,5 +318,6 @@ int main(void) {
     ring_writer_checks();
     wrapped_ring_writer_checks();
     ring_watch_checks();
-    puts("PASS: exact FIFO source publication, pre-header barrier, replay/mutation/VM rejection, bounded capacity and cancellation; ring watch reports arrival, mismatch, skip, expiry and VM retirement once");return 0;
+    watch_observer_checks();
+    puts("PASS: exact FIFO source publication, pre-header barrier, replay/mutation/VM rejection, bounded capacity and cancellation; ring watch reports arrival, mismatch, skip, expiry and VM retirement once; a watch observer sees each outcome before and after consume");return 0;
 }

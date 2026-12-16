@@ -114,6 +114,17 @@ typedef struct rsx_native_handoff_ring_watch {
     rsx_native_handoff_watch_fn consume;
 } rsx_native_handoff_ring_watch;
 int cellGcm_native_handoff_ring_watch(const rsx_native_handoff_ring_watch*, uint64_t* cookie);
+/* Runtime-internal observer of ring-watch outcomes, for a backend that acts at
+ * the exact report boundary (docs/native-queue-order-at-arrival.md). Unset by
+ * default. It is called on the consumer, outside the registry lock, once with
+ * RSX_NATIVE_WATCH_BEFORE_CONSUME immediately before a watch's consume and
+ * once with RSX_NATIVE_WATCH_AFTER_CONSUME immediately after it, with the
+ * watch's cookie and status. Same callback rules as consume. Set returns 0, or
+ * -4 when a different observer is already set; NULL clears it. */
+#define RSX_NATIVE_WATCH_BEFORE_CONSUME 0u
+#define RSX_NATIVE_WATCH_AFTER_CONSUME 1u
+typedef void (*rsx_native_watch_observer_fn)(void*, uint64_t cookie, int32_t status, uint32_t phase);
+int cellGcm_native_handoff_set_watch_observer(rsx_native_watch_observer_fn, void* userdata);
 /* Read-only actual dispatch decoder snapshot; caller holds consumer lease.
  * Returns 1 for a qualified existing color-A allocation; otherwise 0. */
 int rsx_draw_engine_native_source_target(rsx_native_source_target* out);

@@ -308,6 +308,19 @@ int cellGcm_native_handoff_ring_watch(const rsx_native_handoff_ring_watch* w, ui
     ReleaseSRWLockExclusive(&s_native_handoff_lock);
     return result;
 }
+/* Optional backend observer of watch outcomes (registry lock). */
+static rsx_native_watch_observer_fn s_native_watch_observer;
+static void* s_native_watch_observer_user;
+int cellGcm_native_handoff_set_watch_observer(rsx_native_watch_observer_fn fn, void* userdata)
+{
+    int result = 0;
+    AcquireSRWLockExclusive(&s_native_handoff_lock);
+    if (fn && s_native_watch_observer &&
+        (s_native_watch_observer != fn || s_native_watch_observer_user != userdata)) result = -4;
+    else { s_native_watch_observer = fn; s_native_watch_observer_user = fn ? userdata : NULL; }
+    ReleaseSRWLockExclusive(&s_native_handoff_lock);
+    return result;
+}
 /* One watch outcome, copied under the registry lock with its entry held in
  * phase 3, and reported outside it. */
 typedef struct gcm_native_watch_report {
@@ -316,6 +329,8 @@ typedef struct gcm_native_watch_report {
     int32_t status;
     rsx_native_handoff_ring_watch watch;
     uint32_t header, argument;
+    rsx_native_watch_observer_fn observer;
+    void* observer_user;
 } gcm_native_watch_report;
 static void gcm_native_watch_take(unsigned i, int32_t status, uint32_t header,
     uint32_t argument, gcm_native_watch_report* out)
@@ -323,6 +338,7 @@ static void gcm_native_watch_take(unsigned i, int32_t status, uint32_t header,
     s_native_handoffs[i].phase = 3;
     out->cookie = s_native_handoffs[i].cookie; out->slot = i; out->status = status;
     out->watch = s_native_handoffs[i].watch; out->header = header; out->argument = argument;
+    out->observer = s_native_watch_observer; out->observer_user = s_native_watch_observer_user;
 }
 static void gcm_native_watch_report_one(const gcm_native_watch_report* r, u32 get, u32 put)
 {
@@ -339,7 +355,9 @@ static void gcm_native_watch_report_one(const gcm_native_watch_report* r, u32 ge
     owned.writer_state_ea = r->watch.writer_state_ea;
     owned.ring_begin_ea = r->watch.ring_begin_ea; owned.ring_bytes = r->watch.ring_bytes;
     rsx_fifo_busy_enter(RSX_FIFO_BUSY_HANDOFF);
+    if (r->observer) r->observer(r->observer_user, r->cookie, r->status, RSX_NATIVE_WATCH_BEFORE_CONSUME);
     r->watch.consume(r->watch.userdata, &owned, r->status);
+    if (r->observer) r->observer(r->observer_user, r->cookie, r->status, RSX_NATIVE_WATCH_AFTER_CONSUME);
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_HANDOFF);
     AcquireSRWLockExclusive(&s_native_handoff_lock);
     if (s_native_handoffs[r->slot].cookie == r->cookie) gcm_native_handoff_remove(r->slot);
