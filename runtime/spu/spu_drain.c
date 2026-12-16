@@ -26,6 +26,7 @@ typedef struct spu_irq_frame {
     jmp_buf               env;
     struct spu_irq_frame* prev;
     uint32_t              depth;
+    uint32_t              lean_depth;
     int                   image_id;
 } spu_irq_frame;
 
@@ -560,7 +561,7 @@ int spu_region_local_step(spu_context* ctx, void (*target)(spu_context*))
 typedef void (*spu_drain_fn)(spu_context*);
 extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
 
-static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t return_pc);
+static SPU_DRAIN_NOINLINE int spu_drain_call_loop(spu_context* ctx, uint32_t return_pc, int lean);
 /* SPU_DISPATCH_KIND_STATS=1 (with spu_channels.c's lookup kinds): what the
  * call drains do, per thread -- calls that returned natively (leaf), calls
  * that entered the loop, transfers it ran (to the indirect-branch dispatcher
@@ -614,10 +615,32 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         return;
     }
     if (__builtin_expect(s_drain_stats != 0, 0) && spu_drain_stats_on()) { t_ds.loop++; spu_drain_stats_tick(); }
-    spu_drain_call_loop(ctx, return_pc);
+    (void)spu_drain_call_loop(ctx, return_pc, 0);
 }
 
-static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t return_pc)
+/* --lean-calls (spu_lifter.py): the drain of a call whose caller stored only
+ * the registers its callee's closure names. 0: the same as spu_drain_call, and
+ * control is back at return_pc. 1: the chain ended anywhere else -- where
+ * spu_drain_call would resume at, or restart dispatch from, that pc -- and
+ * nothing has been done about it: the caller stores its other registers and
+ * calls spu_drain_call, which then does exactly that. */
+int spu_drain_call_lean(spu_context* ctx, uint32_t return_pc)
+{
+    const uint32_t limit = g_spu_depth_guard_limit;
+    if (!g_spu_trampoline_fn && !((ctx->pc ^ return_pc) & SPU_LS_MASK) &&
+        limit && ctx->host_depth < limit / 2) {
+        ctx->region_dispatch_valid = 0;
+        ctx->drain_ret_pc = 0;
+        if (__builtin_expect(s_drain_stats != 0, 0) && spu_drain_stats_on()) { t_ds.leaf++; spu_drain_stats_tick(); }
+        return 0;
+    }
+    if (__builtin_expect(s_drain_stats != 0, 0) && spu_drain_stats_on()) { t_ds.loop++; spu_drain_stats_tick(); }
+    return spu_drain_call_loop(ctx, return_pc, 1);
+}
+
+/* The drain loop. With `lean` (spu_drain_call_lean) a chain that ends away from
+ * return_pc returns 1 instead of resuming or restarting there. */
+static SPU_DRAIN_NOINLINE int spu_drain_call_loop(spu_context* ctx, uint32_t return_pc, int lean)
 {
     ctx->region_dispatch_valid=0;
     spu_depth_guard_check(ctx);
@@ -626,7 +649,7 @@ static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t re
      * running as trampolines of this loop -- until its iret fires or the
      * loop exits, whichever first. */
     spu_irq_frame f;
-    f.prev = 0; f.depth = 0; f.image_id = 0;
+    f.prev = 0; f.depth = 0; f.lean_depth = 0; f.image_id = 0;
     /* The pending-transfer slot is thread-local, and on Darwin every access
      * to a thread-local is a call to the TLV resolver. The slot's address is
      * fixed for the life of this host thread, and a drain never leaves its
@@ -643,7 +666,7 @@ static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t re
                 if (s_drain_stats > 0) t_ds.ret_short++;
                 *tramp = 0;
                 SPU_DRAIN_POP_IRQ();
-                return;
+                return 0;
             }
             void (*fn)(spu_context*) = *tramp;
             *tramp = 0;
@@ -672,6 +695,7 @@ static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t re
                     if (ctx->irq_frame != &f) {
                         f.prev = (spu_irq_frame*)ctx->irq_frame;
                         f.depth = ctx->host_depth;
+                        f.lean_depth = ctx->lean_depth;
                         f.image_id = ctx->image_id;
                         ctx->irq_frame = &f;
                     }
@@ -682,6 +706,7 @@ static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t re
                         ctx->region_dispatch_valid=0;
                         /* iret fired deeper: registers restored, pc = srr0 */
                         ctx->host_depth = f.depth;
+                        ctx->lean_depth = f.lean_depth;   /* only the handler's frames are gone */
                         ctx->image_id = f.image_id;
                         (*tramp) = spu_indirect_branch;
                         SPU_DRAIN_POP_IRQ();
@@ -693,7 +718,21 @@ static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t re
         }
         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
             SPU_DRAIN_POP_IRQ();
-            return;
+            return 0;
+        }
+        if (lean) {
+            if (ctx->irq_frame != &f) {
+                SPU_DRAIN_POP_IRQ();
+                return 1;
+            }
+            /* An interrupt taken in this loop is still being handled: its
+             * iret must find this frame, so the loop goes on as
+             * spu_drain_call's would -- with the caller's registers outside
+             * its callee's closure not stored. Unsupported; say so. */
+            { static int _n = 0; if (PS3_LOG_FIRST(_n, 8))
+                fprintf(stderr, "[spu] lean call: chain left return_pc=0x%05X at 0x%05X inside an interrupt; "
+                        "registers outside the callee may be stale (lift without --lean-calls)\n",
+                        (unsigned)(return_pc & SPU_LS_MASK), (unsigned)(ctx->pc & SPU_LS_MASK)); }
         }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
@@ -713,7 +752,7 @@ static SPU_DRAIN_NOINLINE void spu_drain_call_loop(spu_context* ctx, uint32_t re
             extern void spu_restart_dispatch(spu_context*);
             SPU_DRAIN_POP_IRQ();
             spu_restart_dispatch(ctx);
-            return;
+            return 0;
         }
     }
 #undef SPU_DRAIN_POP_IRQ

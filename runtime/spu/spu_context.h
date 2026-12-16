@@ -315,6 +315,11 @@ typedef struct spu_context {
      * persistent workload-module image adopted at LS 0xA00, re-applied at
      * dispatch after a call-bracket image restore. */
     uint32_t host_depth;
+    /* Live --lean-calls frames (spu_lifter.py): lifted calls whose caller keeps
+     * registers outside its callee's closure in host locals, not in gpr[]. A
+     * restart that abandons such a frame loses those registers; the execution
+     * drivers report it (spu_lean_abandoned). */
+    uint32_t lean_depth;
 
     /* Trampoline steps taken since this context started running. Only needed
      * to tell a job's INITIAL entry at LS 0 from a later return to LS 0, which
@@ -1105,6 +1110,10 @@ void (*spu_take_interrupt(spu_context* ctx,
 
 /* Drain a translated call up to its explicit architectural return PC. */
 void spu_drain_call(spu_context* ctx, uint32_t return_pc);
+int spu_drain_call_lean(spu_context* ctx, uint32_t return_pc);
+/* A restart landed with --lean-calls frames above `kept` abandoned: report it
+ * (their callers' registers outside the callees are lost) and drop them. */
+void spu_lean_abandoned(spu_context* ctx, uint32_t kept, const char* where);
 /* Connected-region direct boundary. Returns zero to use the original drain
  * whenever live frames or IRQ/compatibility/diagnostic state need the drain. */
 int spu_region_local_step(spu_context* ctx, void (*target)(spu_context*));

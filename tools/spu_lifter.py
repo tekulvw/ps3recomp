@@ -213,6 +213,7 @@ class LiftedFunction:
     region_suffix: list[str] = field(default_factory=list)
     region_eligible: bool = True
     promoted: bool = False
+    lean_pending: object = None
 
 
 # Mnemonics whose last operand is a branch target address (0x...).
@@ -590,10 +591,15 @@ _R = "@R@"
 # call may change ctx->gpr (a serviced stop, a halt that returns), so storing
 # the locals again there would undo it.
 _X = "@X@"
+# --lean-calls: in a lean call's fallback (spu_drain_call_lean returned 1), the
+# store of the dirty registers OUTSIDE the callee's closure, and the reload of
+# the live ones outside it (finish_lean_calls, promote_function).
+_FL = "@FL@"
+_RL = "@RL@"
 
 
 def _strip_markers(c: str) -> str:
-    return c.replace(_F, "").replace(_R, "").replace(_X, "")
+    return c.replace(_F, "").replace(_R, "").replace(_X, "").replace(_FL, "").replace(_RL, "")
 
 
 # ---------------------------------------------------------------------------
@@ -651,6 +657,9 @@ def _chan_number(token: str):
 _PR_NO_FALLTHROUGH = {"bi", "iret", "stopd"}
 
 
+_ALL_REGS = (1 << 128) - 1
+
+
 def _pr_mask(regs) -> int:
     m = 0
     for r in regs:
@@ -662,12 +671,58 @@ def _pr_regs(mask: int):
     return [i for i in range(128) if mask >> i & 1]
 
 
-def promote_function(items, suffix, max_regs=0):
+def _lean_successors(items):
+    """Per instruction of a function, the instructions control can go to next
+    inside it (gotos and fall-through), as promote_function follows them, and
+    whether it can fall off the end."""
+    index = {insn.addr: i for i, (insn, _, _) in enumerate(items)}
+    succs = []
+    for i, (insn, _, c) in enumerate(items):
+        s = {index[int(a, 16)] for a in _PR_GOTO.findall(c) if int(a, 16) in index}
+        mn = insn.mnemonic
+        falls = "/* const-indirect */" in c or not (mn in _PR_NO_FALLTHROUGH
+                     or (mn in ("br", "bra") and "TODO" not in c)
+                     or (mn == "stop" and "SPU_STATUS_RUNNING" not in c))
+        if falls:
+            s.add(i + 1)
+        succs.append(s)
+    return succs
+
+
+def _lean_reachable(items, suffix):
+    """The texts of a function's instructions reachable from its entry, and
+    its fall-through tail if control can reach the end (--lean-calls: dead
+    code after a return names no register and no target)."""
+    if not items:
+        return [suffix] if suffix else []
+    succs = _lean_successors(items)
+    seen, work = {0}, [0]
+    while work:
+        for j in succs[work.pop()]:
+            if j not in seen and j <= len(items):
+                seen.add(j)
+                if j < len(items):
+                    work.append(j)
+    texts = [items[i][2] for i in sorted(seen) if i < len(items)]
+    if suffix and len(items) in seen:
+        texts.append(suffix)
+    return texts
+
+
+def promote_function(items, suffix, max_regs=0, lean=None):
     """Rewrite one function's instructions to keep SPU registers in locals.
 
     `items` is [(insn, has_label, marked_c)], `suffix` the marked fall-through
     tail (or None). Returns the new body lines, or None when the function cannot
-    be promoted (it is then emitted unpromoted, which is always correct)."""
+    be promoted (it is then emitted unpromoted, which is always correct).
+
+    `lean` (--lean-calls) maps an item index to a register mask: the only
+    registers the out-of-line call in that item can read or write (the
+    callee's closure, SPULifter.lean_summaries). Its store then writes only the
+    dirty registers in the mask, and its reload re-reads only the live ones in
+    it; every other local stays as it is across the call, still dirty if it
+    was."""
+    lean = lean or {}
     texts = []
     for insn, _, c in items:
         t = _GPR_REF.sub(lambda m: "rg" + m.group(1), c)
@@ -713,6 +768,9 @@ def promote_function(items, suffix, max_regs=0):
         if falls and i + 1 < n:
             s.add(i + 1)
         succs.append(s)
+    def writes_of(text):
+        return _pr_mask(_PR_ASSIGN.findall(text))
+
     writes = [_pr_mask(_PR_ASSIGN.findall(t)) for t in texts[:n]]
     after_sync = [(_pr_mask(_PR_ASSIGN.findall(t.split(_R)[-1])) if _R in t else None)
                   for t in texts[:n]]
@@ -721,9 +779,15 @@ def promote_function(items, suffix, max_regs=0):
     work = [0] if n else []
     if n:
         seen[0] = True
+    def dirty_out(i):
+        if i in lean:
+            before, after = texts[i].split(_R, 1)
+            return ((dirty_in[i] | writes_of(before)) & ~lean[i]) | writes_of(after)
+        return after_sync[i] if after_sync[i] is not None else dirty_in[i] | writes[i]
+
     while work:
         i = work.pop()
-        out = after_sync[i] if after_sync[i] is not None else dirty_in[i] | writes[i]
+        out = dirty_out(i)
         for j in succs[i]:
             merged = dirty_in[j] | out
             if merged != dirty_in[j] or not seen[j]:
@@ -734,7 +798,7 @@ def promote_function(items, suffix, max_regs=0):
     # written a local before them.
     last_out = 0
     if n:
-        last_out = after_sync[-1] if after_sync[-1] is not None else dirty_in[-1] | writes[-1]
+        last_out = dirty_out(n - 1)
 
     used = set()
     for t in texts:
@@ -755,11 +819,8 @@ def promote_function(items, suffix, max_regs=0):
     def reads(text):
         return _pr_mask(_PR_READ.findall(text))
 
-    def uses(text, dirty):
-        return reads(text) | ((dirty | writes_of(text)) if _F in text else 0)
-
-    def writes_of(text):
-        return _pr_mask(_PR_ASSIGN.findall(text))
+    def uses(text, dirty, mask=_ALL_REGS):
+        return reads(text) | (((dirty | writes_of(text)) & mask) if _F in text else 0)
 
     live_out = [0] * n
     live_in = [0] * n
@@ -776,7 +837,15 @@ def promote_function(items, suffix, max_regs=0):
         for j in succs[i]:
             out |= live_in[j]
         live_out[i] = out
-        if _R in t:
+        if i in lean:
+            # The callee's store reads the dirty registers in its closure, the
+            # fallback's store the dirty ones outside it; the live registers
+            # outside it pass through the call.
+            before, after = t.split(_R, 1)
+            through = (out & ~writes_of(after)) | reads(after)
+            new_in = (reads(before) | dirty_in[i] | writes_of(before)
+                      | (through & ~lean[i] & ~writes_of(before)))
+        elif _R in t:
             before = t.split(_R)[0]
             new_in = uses(before, dirty_in[i])
         else:
@@ -791,18 +860,22 @@ def promote_function(items, suffix, max_regs=0):
     def reload(mask):
         return "".join(f"rg{r} = ctx->gpr[{r}]; " for r in _pr_regs(mask & used_mask)) + "ls = ctx->ls; "
 
-    def expand(t, dirty, after_reload):
+    def expand(t, dirty, after_reload, mask=_ALL_REGS):
         out = []
-        for part in re.split(r"(@F@|@R@|@X@)", t):
+        for part in re.split(r"(@F@|@R@|@X@|@FL@|@RL@)", t):
             if part == _X:
                 pass
+            elif part == _FL:
+                out.append(store(dirty & ~mask))
+            elif part == _RL:
+                out.append(reload(after_reload & ~mask))
             elif part == _F:
                 # Not cleared: a store inside a conditional exit leaves the
                 # path that does not exit as dirty as before it.
-                out.append(store(dirty))
+                out.append(store(dirty & mask))
             elif part == _R:
-                out.append(reload(after_reload))
-                dirty = 0
+                out.append(reload(after_reload & mask))
+                dirty &= ~mask
             else:
                 dirty |= _pr_mask(_PR_ASSIGN.findall(part))
                 out.append(part)
@@ -814,7 +887,7 @@ def promote_function(items, suffix, max_regs=0):
         if label:
             body.append(f"loc_{insn.addr:08X}:")
         after = live_out[i] | (reads(texts[i].split(_R, 1)[1]) if _R in texts[i] else 0)
-        body.append("    " + expand(texts[i], dirty_in[i], after).rstrip())
+        body.append("    " + expand(texts[i], dirty_in[i], after, lean.get(i, _ALL_REGS)).rstrip())
     if suffix is not None:
         body.append("    " + expand(texts[-1], last_out, 0))
     # The locals are a plain vector type, converted at every use: as the u128
@@ -969,18 +1042,22 @@ class SPULifter:
                  verified_code_spans: bool = False, connected_regions: bool = False, region_bytes: int = 1024,
                  observe_original_work: bool = False, promote_regs: bool = False,
                  promote_max_regs: int = 0, inline_channels: bool = False,
-                 inline_machstat: bool = False, byte_idioms: bool = False):
+                 lean_calls: bool = False, inline_machstat: bool = False,
+                 byte_idioms: bool = False):
         if promote_regs and (trace or observe_original_work or connected_regions):
             raise ValueError("--promote-regs cannot be combined with --trace, "
                              "--observe-original-work or --connected-regions")
+        if lean_calls and not promote_regs:
+            raise ValueError("--lean-calls requires --promote-regs")
         self.promote_regs = promote_regs
-        self.promote_max_regs = promote_max_regs
-        self.inline_channels = inline_channels
+        self.lean_calls = lean_calls
         self.inline_machstat = inline_machstat
         self.byte_idioms = byte_idioms
         # --byte-idioms: {shufb address: insertion kind} for the function being lifted.
         self._fused: dict = {}
         self.fused_count = 0
+        self.promote_max_regs = promote_max_regs
+        self.inline_channels = inline_channels
         # --const-indirect: {bi-family address: constant target} (compute_const_indirect).
         self.const_bi: dict = {}
         self.functions: list[LiftedFunction] = []
@@ -1123,7 +1200,11 @@ class SPULifter:
                         witnesses.append("    ps3_original_lost(1);")
                     func.body_lines = witnesses + func.body_lines
 
-        if self.promote_regs and not halt_idiom:
+        if self.promote_regs and self.lean_calls and not halt_idiom:
+            # Promoted once every function is lifted: a call's register set
+            # is its callee's closure (finish_lean_calls).
+            func.lean_pending = (promo_items, promo_suffix)
+        elif self.promote_regs and not halt_idiom:
             promoted = promote_function(promo_items, promo_suffix, self.promote_max_regs)
             if promoted is not None:
                 func.body_lines = promoted
@@ -1131,6 +1212,116 @@ class SPULifter:
         self.functions.append(func)
         return func
 
+    # ------------------------------------------------------------------ #
+    # --lean-calls
+    _LEAN_GPR = re.compile(r"ctx->gpr\[(\d+)\]")
+    _LEAN_RET_REG = re.compile(r"SPU_RET_REG\(ctx, (\d+)\)")
+    _LEAN_CALL = re.compile(r"spu_func_([0-9A-F]{8})\(ctx\)")
+    # A direct transfer (trampoline) to another lifted function, the
+    # fall-through chaining included.
+    _LEAN_TRANSFER = re.compile(r"g_spu_trampoline_fn = \w*spu_func_([0-9A-F]{8});")
+    _LEAN_CONST = re.compile(r"ctx->pc = 0x([0-9A-F]+); g_spu_trampoline_fn = spu_indirect_branch;")
+    # Anything that can run code this image does not name, or hand the
+    # register file to the runtime as architectural state: the call then
+    # keeps today's full store and reload.
+    _LEAN_OPAQUE = ("spu_indirect_branch", "SPU_IB_DISPATCH", "spu_stop(", "spu_unsupported(",
+                    "TODO spu", "spu_trace_", "PS3_ORIGINAL", "spu_verified_code_enter")
+
+    def lean_summaries(self) -> dict:
+        """{function start: register mask} -- every register the function, or
+        anything it can call or transfer to before control comes back, names.
+        A function that can reach code outside the lift (an indirect branch
+        with a computed target, a stop, an unsupported instruction) or an
+        address with no lifted function gets the full set."""
+        full = _ALL_REGS
+        by_start = {f.start_addr: f for f in self.functions}
+        own, edges = {}, {}
+        for f in self.functions:
+            if f.lean_pending is not None:
+                items, suffix = f.lean_pending
+                texts = _lean_reachable(items, suffix)
+            else:
+                texts = list(f.body_lines)
+            mask, out = (1 << 0) | (1 << 1), set()
+            for t in texts:
+                for m in self._LEAN_GPR.finditer(t):
+                    mask |= 1 << int(m.group(1))
+                for m in self._LEAN_RET_REG.finditer(t):
+                    mask |= 1 << int(m.group(1))
+                for m in self._LEAN_CALL.finditer(t):
+                    out.add(int(m.group(1), 16))
+                for m in self._LEAN_TRANSFER.finditer(t):
+                    out.add(int(m.group(1), 16))
+                rest = t
+                for m in self._LEAN_CONST.finditer(t):
+                    # A constant-target transfer through the dispatcher (to
+                    # take a pending interrupt there): its target is known.
+                    out.add(int(m.group(1), 16))
+                rest = self._LEAN_CONST.sub("", rest)
+                if any(k in rest for k in self._LEAN_OPAQUE):
+                    mask = full
+            if f.lean_pending is None and "spu_pr_v rg" not in "".join(texts):
+                # Unpromoted fallback (or halt idiom): it names ctx->gpr directly.
+                pass
+            own[f.start_addr] = mask
+            edges[f.start_addr] = out
+        for a, out in edges.items():
+            if any(t not in by_start for t in out):
+                own[a] = full
+        closure = dict(own)
+        changed = True
+        while changed:
+            changed = False
+            for a, out in edges.items():
+                m = closure[a]
+                if m == full:
+                    continue
+                for t in out:
+                    m |= closure[t]
+                if m != closure[a]:
+                    closure[a] = m
+                    changed = True
+        return closure
+
+    def finish_lean_calls(self) -> None:
+        """Promote the functions lift_function deferred (--lean-calls): a
+        direct call (brsl/brasl) stores and reloads only the registers in its
+        callee's closure (lean_summaries)."""
+        closure = self.lean_summaries()
+        full = _ALL_REGS
+        self.lean_sites = 0
+        for f in self.functions:
+            if f.lean_pending is None:
+                continue
+            items, suffix = f.lean_pending
+            f.lean_pending = None
+            lean = {}
+            for i, (insn, _, c) in enumerate(items):
+                if insn.mnemonic not in ("brsl", "brasl") or _F not in c:
+                    continue
+                tgt = self._branch_target(insn)
+                m = self._LEAN_CALL.search(c)
+                if tgt is None or not m or int(m.group(1), 16) != tgt:
+                    continue
+                mask = closure.get(tgt, full)
+                ret = f"spu_drain_call(ctx, 0x{insn.addr + 4:X}); "
+                if mask == full or c.count(ret) != 1 or c.count("ctx->host_depth++; ") != 1:
+                    continue
+                lean[i] = mask
+                # The drain tells a chain that came back from one that ended
+                # elsewhere; only for that one are the other registers stored
+                # (and re-read) before spu_drain_call resumes or restarts there.
+                c = (c.replace("ctx->host_depth++; ", "ctx->host_depth++; ctx->lean_depth++; ")
+                      .replace(ret, f"{{ int _ln = spu_drain_call_lean(ctx, 0x{insn.addr + 4:X}); "
+                                    f"ctx->lean_depth--; if (__builtin_expect(_ln, 0)) {{ {_FL}{ret}{_RL}}} }} "))
+                items[i] = (items[i][0], items[i][1], c)
+            promoted = promote_function(items, suffix, self.promote_max_regs, lean)
+            if promoted is not None:
+                f.body_lines = promoted
+                f.promoted = True
+                self.lean_sites += len(lean)
+
+    # ------------------------------------------------------------------ #
     @staticmethod
     def _branch_target(insn: SPUInstruction):
         """The literal target of a direct branch, or None if it has none.
@@ -1851,18 +2042,25 @@ def main() -> None:
                         "such a branch's next instruction no longer starts a merged group. "
                         "Sony's interrupt-window idiom (`ila $rX,next ; bid $rX`) around "
                         "every DMA wait is the common case.")
-    p.add_argument("--inline-machstat", action="store_true",
-                   help="Read SPU_RdMachStat (the interrupt-enable bit) in the lifted code when "
-                        "the runtime switch PS3RECOMP_SPU_CHANNEL_INLINE=1 is set and no channel "
-                        "diagnostic is armed (runtime/spu/spu_channel_inline.h), with no runtime "
-                        "call and no promoted-register store and reload around it; otherwise "
-                        "today's call. Requires --inline-channels.")
+    p.add_argument("--lean-calls", action="store_true",
+                   help="With --promote-regs, a direct call (brsl) stores before it and "
+                        "re-reads after it only the SPU registers its callee, or anything "
+                        "the callee can call or branch to, names; other registers stay in "
+                        "the caller's locals across the call. A callee that can reach an "
+                        "indirect branch, a stop or code outside the lift keeps the full "
+                        "store and reload.")
     p.add_argument("--byte-idioms", action="store_true",
                    help="Lift a shufb whose control register holds an insertion mask from "
                         "cbd/cbx, chd/chx, cwd/cwx or cdd/cdx (written earlier in the same "
                         "straight-line run, not overwritten since) as the insertion it is, and "
                         "rotqby/shlqby with a register amount as one table-driven byte permute "
                         "(runtime/spu/spu_helpers.h, spu_shufb_ins*, spu_*_tab).")
+    p.add_argument("--inline-machstat", action="store_true",
+                   help="Read SPU_RdMachStat (the interrupt-enable bit) in the lifted code when "
+                        "the runtime switch PS3RECOMP_SPU_CHANNEL_INLINE=1 is set and no channel "
+                        "diagnostic is armed (runtime/spu/spu_channel_inline.h), with no runtime "
+                        "call and no promoted-register store and reload around it; otherwise "
+                        "today's call. Requires --inline-channels.")
     p.add_argument("--promote-max-regs", type=int, default=0, metavar="N",
                    help="With --promote-regs, leave a function unpromoted when it "
                         "names more than N SPU registers (0 = no limit).")
@@ -1887,6 +2085,8 @@ def main() -> None:
         p.error("--promote-regs cannot be combined with --trace, --observe-original-work or --connected-regions")
     if args.promote_max_regs and not args.promote_regs:
         p.error("--promote-max-regs requires --promote-regs")
+    if args.lean_calls and not args.promote_regs:
+        p.error("--lean-calls requires --promote-regs")
     if args.inline_machstat and not args.inline_channels:
         p.error("--inline-machstat requires --inline-channels")
     if args.connected_regions and not (args.verified_code_image and args.verified_code_spans):
@@ -2010,6 +2210,7 @@ def main() -> None:
                       promote_regs=args.promote_regs,
                       promote_max_regs=args.promote_max_regs,
                       inline_channels=args.inline_channels,
+                      lean_calls=args.lean_calls,
                       inline_machstat=args.inline_machstat,
                       byte_idioms=args.byte_idioms)
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
@@ -2060,6 +2261,10 @@ def main() -> None:
         lifter.lift_function(insns, s, groups.get(s, e))
     if args.byte_idioms:
         print(f"  {lifter.fused_count} shufb insertion(s) lifted as inserts (--byte-idioms)")
+    if args.lean_calls:
+        lifter.finish_lean_calls()
+        print(f"  {lifter.lean_sites} call(s) store and reload only their callee's registers "
+              f"(--lean-calls)")
 
     os.makedirs(args.output, exist_ok=True)
     hp = os.path.join(args.output, args.header_name)
