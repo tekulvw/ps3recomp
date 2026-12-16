@@ -554,22 +554,88 @@ static IAudioClient*        s_wasapi_client = NULL;
 static IAudioRenderClient*  s_wasapi_render = NULL;
 static HANDLE               s_wasapi_event  = NULL;
 static UINT32               s_wasapi_buf_frames = 0;
+/* Why the latest open failed (the step, its HRESULT, the output and its mix
+ * format), for the log. */
+static char                 s_wasapi_error[320];
+/* With no output open, how long the mixing thread waits between attempts to
+ * open the default output again (audio_backend_recover). */
+static u64                  s_wasapi_retry_ns = 2000000000ull;
 
-static int audio_backend_init(void)
+#ifndef STGM_READ
+#define STGM_READ 0x00000000L
+#endif
+/* PKEY_Device_FriendlyName, defined here like the GUIDs above. */
+static const PROPERTYKEY ps3r_PKEY_Device_FriendlyName =
+    { { 0xA45C254E, 0xDF1C, 0x4EFD, { 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0 } }, 14 };
+
+/* The output's name as Windows shows it, in UTF-8; "?" when it has none. */
+static void audio_wasapi_device_name(IMMDevice* device, char* out, size_t n)
+{
+    snprintf(out, n, "?");
+    IPropertyStore* props = NULL;
+    if (FAILED(device->lpVtbl->OpenPropertyStore(device, STGM_READ, &props)) || !props) return;
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    if (SUCCEEDED(props->lpVtbl->GetValue(props, &ps3r_PKEY_Device_FriendlyName, &value)) &&
+        value.vt == VT_LPWSTR && value.pwszVal &&
+        !WideCharToMultiByte(CP_UTF8, 0, value.pwszVal, -1, out, (int)n, NULL, NULL))
+        snprintf(out, n, "?");
+    PropVariantClear(&value);
+    props->lpVtbl->Release(props);
+}
+
+/* "8 ch 44100 Hz 32-bit float". WAVE_FORMAT_EXTENSIBLE keeps the sample type in
+ * its SubFormat GUID (at byte 24), whose first field is the plain format tag. */
+static void audio_wasapi_format_text(const WAVEFORMATEX* f, char* out, size_t n)
+{
+    unsigned tag = f->wFormatTag;
+    if (tag == 0xFFFE && f->cbSize >= 22) {
+        DWORD sub;
+        memcpy(&sub, (const BYTE*)f + 24, sizeof(sub));
+        tag = (unsigned)sub;
+    }
+    char kind[24];
+    if (tag == WAVE_FORMAT_IEEE_FLOAT) snprintf(kind, sizeof(kind), "float");
+    else if (tag == 1) snprintf(kind, sizeof(kind), "PCM");
+    else snprintf(kind, sizeof(kind), "format 0x%X", tag);
+    snprintf(out, n, "%u ch %lu Hz %u-bit %s", (unsigned)f->nChannels,
+             (unsigned long)f->nSamplesPerSec, (unsigned)f->wBitsPerSample, kind);
+}
+
+static void audio_wasapi_close(void)
+{
+    if (s_wasapi_client) {
+        s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
+    }
+    if (s_wasapi_render) {
+        s_wasapi_render->lpVtbl->Release(s_wasapi_render);
+        s_wasapi_render = NULL;
+    }
+    if (s_wasapi_client) {
+        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
+        s_wasapi_client = NULL;
+    }
+    if (s_wasapi_event) {
+        CloseHandle(s_wasapi_event);
+        s_wasapi_event = NULL;
+    }
+    s_wasapi_buf_frames = 0;
+}
+
+/* Open the default output for a shared-mode stream and start it. 0, or -1 with
+ * nothing left open and s_wasapi_error saying why. Logs the output it opened.
+ * The calling thread has COM initialised. */
+static int audio_wasapi_open(void)
 {
     HRESULT hr;
-
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
-        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
-        return -1;
-    }
+    s_wasapi_error[0] = 0;
 
     IMMDeviceEnumerator* enumerator = NULL;
     hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
                           &IID_IMMDeviceEnumerator, (void**)&enumerator);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to create device enumerator: 0x%08lX\n", hr);
+        snprintf(s_wasapi_error, sizeof(s_wasapi_error),
+                 "creating the device enumerator failed: 0x%08lX", (unsigned long)hr);
         return -1;
     }
 
@@ -578,16 +644,31 @@ static int audio_backend_init(void)
                                                       eConsole, &device);
     enumerator->lpVtbl->Release(enumerator);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get default audio endpoint: 0x%08lX\n", hr);
+        snprintf(s_wasapi_error, sizeof(s_wasapi_error),
+                 "no default output: 0x%08lX", (unsigned long)hr);
         return -1;
     }
 
+    char name[128];
+    audio_wasapi_device_name(device, name, sizeof(name));
     hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
                                    NULL, (void**)&s_wasapi_client);
     device->lpVtbl->Release(device);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to activate audio client: 0x%08lX\n", hr);
+        s_wasapi_client = NULL;
+        snprintf(s_wasapi_error, sizeof(s_wasapi_error),
+                 "activating output \"%s\" failed: 0x%08lX", name, (unsigned long)hr);
         return -1;
+    }
+
+    /* The format the output mixes in, for the log: a virtual mixer's output
+     * often runs 8 channels, or 44.1 kHz. */
+    char mix[64];
+    snprintf(mix, sizeof(mix), "unknown");
+    WAVEFORMATEX* mix_format = NULL;
+    if (SUCCEEDED(s_wasapi_client->lpVtbl->GetMixFormat(s_wasapi_client, &mix_format)) && mix_format) {
+        audio_wasapi_format_text(mix_format, mix, sizeof(mix));
+        CoTaskMemFree(mix_format);
     }
 
     WAVEFORMATEX wfx;
@@ -630,16 +711,15 @@ static int audio_backend_init(void)
             s_wasapi_client,
             AUDCLNT_SHAREMODE_SHARED,
             convert, buf_duration, 0, &wfx, NULL);
+        if (s_wasapi_event) CloseHandle(s_wasapi_event);
+        s_wasapi_event = NULL;
         if (FAILED(hr)) {
-            printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
-            s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-            s_wasapi_client = NULL;
-            CloseHandle(s_wasapi_event);
-            s_wasapi_event = NULL;
+            snprintf(s_wasapi_error, sizeof(s_wasapi_error),
+                     "Initialize failed: 0x%08lX (output \"%s\", mix format %s)",
+                     (unsigned long)hr, name, mix);
+            audio_wasapi_close();
             return -1;
         }
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
     } else {
         s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event);
     }
@@ -649,33 +729,80 @@ static int audio_backend_init(void)
     hr = s_wasapi_client->lpVtbl->GetService(
         s_wasapi_client, &IID_IAudioRenderClient, (void**)&s_wasapi_render);
     if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get render client: 0x%08lX\n", hr);
-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-        s_wasapi_client = NULL;
+        s_wasapi_render = NULL;
+        snprintf(s_wasapi_error, sizeof(s_wasapi_error),
+                 "getting the render client failed: 0x%08lX (output \"%s\")", (unsigned long)hr, name);
+        audio_wasapi_close();
         return -1;
     }
 
-    s_wasapi_client->lpVtbl->Start(s_wasapi_client);
+    hr = s_wasapi_client->lpVtbl->Start(s_wasapi_client);
+    if (FAILED(hr)) {
+        snprintf(s_wasapi_error, sizeof(s_wasapi_error),
+                 "Start failed: 0x%08lX (output \"%s\")", (unsigned long)hr, name);
+        audio_wasapi_close();
+        return -1;
+    }
+    printf("[cellAudio] WASAPI output \"%s\", mix format %s; stream 2 ch %u Hz float, "
+           "converted by Windows; buffer %u frames, %s\n", name, mix, (unsigned)CELL_AUDIO_SAMPLE_RATE,
+           (unsigned)s_wasapi_buf_frames, s_wasapi_event ? "event-driven" : "polled");
+    return 0;
+}
+
+static int audio_backend_init(void)
+{
+    HRESULT hr;
+
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
+        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
+        return -1;
+    }
+    if (audio_wasapi_open() < 0) {
+        printf("[cellAudio] WASAPI %s\n", s_wasapi_error);
+        return -1;
+    }
     return 0;
 }
 
 static void audio_backend_shutdown(void)
 {
-    if (s_wasapi_client) {
-        s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
+    audio_wasapi_close();
+}
+
+/* No output open: the default output failed to open at cellAudioInit, or the
+ * stream died. A shared-mode stream stays bound to the output it opened on; once
+ * Windows invalidates it (AUDCLNT_E_DEVICE_INVALIDATED: the output was removed or
+ * disabled, its format changed, a virtual mixer restarted its engine, the audio
+ * service restarted) every call on it fails, and the title played silence for
+ * the rest of the session. The mixing thread, which alone uses the stream while
+ * it runs, closes the dead stream and opens the default output again: at once,
+ * then at most once per s_wasapi_retry_ns. */
+static void audio_backend_recover(u64 now_ns)
+{
+    static u64 next_ns;
+    static unsigned attempts;
+    static int com;  /* this thread's COM: 1 ready, -1 unavailable */
+    if (next_ns && now_ns < next_ns) return;
+    next_ns = now_ns + s_wasapi_retry_ns;
+    if (!com) {
+        const HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        com = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE ? 1 : -1;
+        if (com < 0) printf("[cellAudio] mixing thread CoInitializeEx failed: 0x%08lX -- output not reopened\n",
+                            (unsigned long)hr);
     }
-    if (s_wasapi_render) {
-        s_wasapi_render->lpVtbl->Release(s_wasapi_render);
-        s_wasapi_render = NULL;
+    if (com < 0) return;
+    audio_wasapi_close();
+    attempts++;
+    if (audio_wasapi_open() == 0) {
+        printf("[cellAudio] WASAPI output reopened (attempt %u)\n", attempts);
+        attempts = 0;
+        if (strcmp(s_stats_backend, "wasapi")) snprintf(s_stats_backend, sizeof(s_stats_backend), "wasapi");
+        return;
     }
-    if (s_wasapi_client) {
-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-        s_wasapi_client = NULL;
-    }
-    if (s_wasapi_event) {
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
-    }
+    if (attempts <= 3 || attempts % 30 == 0)
+        printf("[cellAudio] WASAPI reopen attempt %u: %s; retrying every %llu ms\n", attempts,
+               s_wasapi_error, (unsigned long long)(s_wasapi_retry_ns / 1000000ull));
 }
 
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
@@ -720,9 +847,10 @@ static int audio_backend_room(void)
     failing = FAILED(hr);
     if (FAILED(hr)) {
         /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
-         * change, sleep, ...): pace on the clock rather than spin. */
+         * change, sleep, ...): pace on the clock rather than spin, while the
+         * mixing thread opens the default output again (audio_backend_recover). */
         static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
-            fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+            fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing, reopening the output%c", (unsigned long)hr, 10);
         return -1;
     }
     return (int)(s_wasapi_buf_frames - padding);
@@ -1119,7 +1247,13 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         int had = -1;
         while (s_mix_thread_running) {
             const u64 now_ns = audio_win32_now_ns(qf);
-            const long long queued = audio_backend_queue_frames();
+            long long queued = audio_backend_queue_frames();
+#if AUDIO_BACKEND_WASAPI
+            if (queued < 0) {   /* no output: open the default one again */
+                audio_backend_recover(now_ns);
+                queued = audio_backend_queue_frames();
+            }
+#endif
             const int have_device = queued >= 0;
             if (have_device != had) { pacer.primed = 0; had = have_device; }
             if (have_device) {
@@ -1167,6 +1301,10 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         const int room = audio_backend_room();
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
         if (room < 0) {
+#if AUDIO_BACKEND_WASAPI
+            audio_backend_recover(audio_win32_now_ns(qf));   /* no output: open the default one again */
+            if (audio_backend_room() >= 0) continue;
+#endif
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const long long due = q0.QuadPart +
                 (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
