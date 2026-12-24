@@ -77,6 +77,24 @@ is open. Two changes stop that from repeating every frame:
 
 The readback itself, a GPU-to-CPU wait for each store, is unchanged.
 
+## Noticing a small write
+
+The engine has no record of CPU stores, so at its first use in a frame a cached texture is compared
+with guest memory. For one over 16 KiB that check reads 64 bytes in every 2 KiB, and all its bytes only
+every eighth frame (counted in presents). A small write between the sampled bytes could therefore show
+up to seven presents late: a letter just added to a glyph cache was missing from the text. These are
+now read in full every frame:
+
+- a texture with one uncompressed 2D level of at most 4 MiB, which is what a glyph cache is (about
+  0.09 ms a MiB on an Apple M-series CPU);
+- a texture with a small write the sampled check missed, for 1800 frames after the last one;
+- a texture an NV0039 copy landed in after the frame's first check.
+
+Compressed and mipmapped textures, most of what a scene samples, keep the sampled check.
+`PS3RECOMP_ENG_TEXHASH_PARTIAL=0` (engine init) turns this off, and `PS3RECOMP_ENG_TEXHASH_FULL=1`
+reads every texture in full every frame. `RSX_TEXCACHE_STATS=1` prints the bytes read in full
+(`full_MB`) and the small writes the sampled check missed (`partial`), per second.
+
 ## Counters
 
 Build stats version 2 (`docs/RSX_BUILD_STATS.md`) counts uploads as new or changed (and in
