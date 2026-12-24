@@ -4921,6 +4921,8 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     return handle;
 }
 
+#include "rsx_flash_probe.inc"
+
 static void sink_end_core(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
@@ -5031,6 +5033,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     if (!pipeline) {ENG_CHECKED_FAIL();return;}
     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
     if (fp_hash) eng_vtx_probe(fp_hash, pipeline, prim, rs.blend_enable, &layout);
+    if (fp_hash && eng_flash_on()) eng_flash_draw(fp_hash, &rs, &layout, tex_used);
 
     /* Textures before any pipeline or target binding: a cache refresh can
      * replace a resource, and the backend is free to submit while doing it. */
@@ -5380,6 +5383,7 @@ static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
 {
     (void)user; (void)r;
     g.last_flip_buffer = arg & 7u;
+    if (s_flash_on > 0) eng_flash_flip();
     if (eng_churn_enabled()) { s_churn_flips++; eng_churn_flip(); }
     /* RSX_ENG_COUNTS=1: engine resource slots every 600 flips, to see a
      * long session approach a capacity limit. */
