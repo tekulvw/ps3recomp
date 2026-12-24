@@ -1399,6 +1399,8 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
  *    are compressed or have mip levels, and keep the sparse check;
  *  - any texture whose bytes changed without the sparse check noticing, for
  *    ENG_TEXHASH_PARTIAL_FOR frames after the last such change.
+ * The check is at a texture's first use in a frame, so a CPU write after that
+ * use is still seen one frame late.
  * PS3RECOMP_ENG_TEXHASH_PARTIAL=0 (read at engine init) turns both off. */
 static int s_texhash_partial = 1;
 static int eng_texture_plain(const eng_texture* e, u32 span, u32 levels)

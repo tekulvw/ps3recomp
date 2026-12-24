@@ -90,7 +90,15 @@ now read in full every frame:
 - a texture with a small write the sampled check missed, for 1800 frames after the last one;
 - a texture an NV0039 copy landed in after the frame's first check.
 
-Compressed and mipmapped textures, most of what a scene samples, keep the sampled check.
+Two delays remain. A CPU write that lands after the texture's first use in a frame is seen at its first
+use in the next frame, so one frame late. Compressed and mipmapped textures, most of what a scene
+samples, keep the sampled check until it has missed a small write once.
+
+In MAG retail 2.12 on Linux at 60 Hz neither of two spawn countdowns had a gap, against two gaps in
+each countdown without this. New pictures per second did not change (31.2 with it, 31.2 and 31.3
+without). Bytes read in full rose from about 401 to 423 MB per second in a match and from 60-110 to
+130-205 MB per second in the main menu.
+
 `PS3RECOMP_ENG_TEXHASH_PARTIAL=0` (engine init) turns this off, and `PS3RECOMP_ENG_TEXHASH_FULL=1`
 reads every texture in full every frame. `RSX_TEXCACHE_STATS=1` prints the bytes read in full
 (`full_MB`) and the small writes the sampled check missed (`partial`), per second.
