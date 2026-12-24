@@ -626,6 +626,11 @@ if(PS3RECOMP_BUILD_TESTS)
         add_test(NAME ppu_hle_toc
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_toc.py")
+        add_test(NAME frame_clock_input_pump
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_frame_clock_input_pump.py")
+        set_tests_properties(frame_clock_input_pump PROPERTIES
+            TIMEOUT 180 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
         add_test(NAME spinlock_word_width
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spinlock_word_width.py")
