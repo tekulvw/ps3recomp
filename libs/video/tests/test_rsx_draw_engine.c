@@ -994,19 +994,41 @@ static void test_texture_override(void)
     engine_down();
 }
 
-/* A 128x128 A8R8G8B8 linear texture on unit 0: 64 KB, past the size that is
- * hashed in full every frame. */
+/* A 128x128 A8R8G8B8 linear texture on unit 0: 64 KB, past the size at which
+ * every texture is hashed in full every frame. `levels` is what the unit
+ * advertises: with more than one it is a material, not a glyph cache. */
 #define BIG_TEX_OFFSET 0x00100000u
 #define BIG_TEX_DIM    128u
 #define BIG_TEX_BYTES  (BIG_TEX_DIM * BIG_TEX_DIM * 4u)
-static void bind_big_texture(void)
+static void bind_big_texture_levels(u32 levels)
 {
     m(M_TEX_UNIT + 0x00, BIG_TEX_OFFSET);
-    m(M_TEX_UNIT + 0x04, 2u | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
+    m(M_TEX_UNIT + 0x04, 2u | (2u << 4) | ((0x85u | 0x20u) << 8) | (levels << 16));
     m(M_TEX_UNIT + 0x0C, 0x80000000u);
     m(M_TEX_UNIT + 0x10, 0xAAE4u);
     m(M_TEX_UNIT + 0x18, (BIG_TEX_DIM << 16) | BIG_TEX_DIM);
     m(0x1840 /* control3: pitch */, BIG_TEX_DIM * 4u);
+}
+
+static void bind_big_texture(void) { bind_big_texture_levels(1u); }
+
+/* A 1024x512 8-bit linear texture on unit 0: a glyph cache. */
+#define GLYPH_TEX_OFFSET 0x00200000u
+#define GLYPH_TEX_W      1024u
+#define GLYPH_TEX_H      512u
+static void bind_glyph_texture(void)
+{
+    m(M_TEX_UNIT + 0x00, GLYPH_TEX_OFFSET);
+    m(M_TEX_UNIT + 0x04, 2u | (2u << 4) | ((0x81u | 0x20u) << 8) | (1u << 16));
+    m(M_TEX_UNIT + 0x0C, 0x80000000u);
+    m(M_TEX_UNIT + 0x10, 0xAAE4u);
+    m(M_TEX_UNIT + 0x18, (GLYPH_TEX_W << 16) | GLYPH_TEX_H);
+    m(0x1840 /* control3: pitch */, GLYPH_TEX_W);
+}
+static void write_glyph(u32 x, u32 y, u32 w, u32 h, u8 value)
+{
+    for (u32 row = 0; row < h; row++)
+        memset(vm_base + GLYPH_TEX_OFFSET + (y + row) * GLYPH_TEX_W + x, value, w);
 }
 
 /* Draw once a frame until the cache re-decodes the texture: how many
@@ -1027,31 +1049,39 @@ static void test_texture_sparse_rehash(void)
     printf("-- texture re-hash\n");
     u8* tex = vm_base + BIG_TEX_OFFSET;
     engine_up();
-    bind_big_texture();
-    memset(tex, 0x11, BIG_TEX_BYTES);
+    bind_big_texture_levels(2u);
+    memset(tex, 0x11, BIG_TEX_BYTES * 2u);
     draw_triangle();
     CHECK(stub.n_texture_create == 1, "the big texture is uploaded");
 
     /* What the per-frame sparse check sees is noticed in the next frame:
      * a whole rewrite, a byte inside one of the sampled 64-byte blocks (one
-     * per 2 KB), a byte of the tail. */
+     * per 2 KB). */
     rsx_draw_engine_present();
-    memset(tex, 0x22, BIG_TEX_BYTES);
+    memset(tex, 0x22, BIG_TEX_BYTES * 2u);
     CHECK(frames_to_notice(0) == 0, "a rewrite of the whole texture is noticed at once");
     rsx_draw_engine_present();
     tex[3 * 2048 + 5] ^= 0xFF;
     CHECK(frames_to_notice(0) == 0, "a write in a sampled block is noticed at once");
-    rsx_draw_engine_present();
-    tex[BIG_TEX_BYTES - 1] ^= 0xFF;
-    CHECK(frames_to_notice(0) == 0, "a write to the last 64 bytes is noticed at once");
 
-    /* A byte between the sampled blocks waits for the full hash, which comes
-     * 8 frames after the last one: the last full hash was the frame above,
-     * so this one is seen 7 presents later, and not before. */
+    /* A byte between the sampled blocks of a mipmapped texture waits for the
+     * full hash, which comes 8 frames after the last one: the last full hash
+     * was the frame above, so this one is seen 7 presents later, and not before. */
     rsx_draw_engine_present();
     tex[3 * 2048 + 100] ^= 0xFF;
     const int late = frames_to_notice(10);
     CHECK(late == 7, "a write between the sampled blocks is noticed by the full hash (%d frames)", late);
+
+    /* Such a write shows the sparse check cannot follow this texture: the next
+     * ones are seen in the next frame, until none has come for 1800 frames. */
+    rsx_draw_engine_present();
+    tex[5 * 2048 + 100] ^= 0xFF;
+    CHECK(frames_to_notice(0) == 0, "the next such write is noticed at once");
+    for (int i = 0; i < 1800; i++) { rsx_draw_engine_present(); draw_triangle(); }
+    rsx_draw_engine_present();
+    tex[5 * 2048 + 100] ^= 0xFF;
+    const int again = frames_to_notice(10);
+    CHECK(again > 0 && again <= 7, "after a long time without one it waits again (%d frames)", again);
 
     /* A small texture is still hashed in full every frame. */
     rsx_draw_engine_present();
@@ -1062,16 +1092,78 @@ static void test_texture_sparse_rehash(void)
     CHECK(frames_to_notice(0) == 0, "a small texture is hashed in full every frame");
     engine_down();
 
-    /* PS3RECOMP_ENG_TEXHASH_FULL=1: the full hash every frame, as before. */
-    setenv("PS3RECOMP_ENG_TEXHASH_FULL", "1", 1);
+    /* One uncompressed level: the last 64 bytes and everything else. */
     engine_up();
     bind_big_texture();
+    draw_triangle();
+    rsx_draw_engine_present();
+    tex[BIG_TEX_BYTES - 1] ^= 0xFF;
+    CHECK(frames_to_notice(0) == 0, "a write to the last 64 bytes is noticed at once");
+    rsx_draw_engine_present();
+    tex[3 * 2048 + 100] ^= 0xFF;
+    CHECK(frames_to_notice(0) == 0, "a small write to a one-level texture is noticed at once");
+    engine_down();
+
+    /* PS3RECOMP_ENG_TEXHASH_FULL=1: the full hash every frame for all. */
+    setenv("PS3RECOMP_ENG_TEXHASH_FULL", "1", 1);
+    engine_up();
+    bind_big_texture_levels(2u);
     draw_triangle();
     rsx_draw_engine_present();
     tex[5 * 2048 + 100] ^= 0xFF;
     CHECK(frames_to_notice(0) == 0, "PS3RECOMP_ENG_TEXHASH_FULL=1 hashes everything every frame");
     engine_down();
     unsetenv("PS3RECOMP_ENG_TEXHASH_FULL");
+}
+
+/* Text: the CPU writes one new letter into a glyph cache and draws it in the
+ * same frame. None of the letter's bytes is in a sampled block (column 0-63 of
+ * every second row), and the draw must still show it. */
+static void test_texture_glyph_cache(void)
+{
+    printf("-- glyph cache\n");
+    engine_up();
+    bind_glyph_texture();
+    memset(vm_base + GLYPH_TEX_OFFSET, 0, GLYPH_TEX_W * GLYPH_TEX_H);
+    draw_triangle();
+    int shown = 0;
+    for (u32 i = 0; i < 20; i++) {   /* any distance from the last full hash */
+        rsx_draw_engine_present();
+        write_glyph(100u + i * 40u, 64u, 24u, 32u, 0xFF);
+        shown += frames_to_notice(0) == 0;
+        for (u32 k = 0; k < i % 9u; k++) { rsx_draw_engine_present(); draw_triangle(); }
+    }
+    CHECK(shown == 20, "every new letter shows in the picture it is written for (%d of 20)", shown);
+    engine_down();
+
+    /* PS3RECOMP_ENG_TEXHASH_PARTIAL=0: the sparse check, as before. */
+    setenv("PS3RECOMP_ENG_TEXHASH_PARTIAL", "0", 1);
+    engine_up();
+    bind_glyph_texture();
+    draw_triangle();
+    rsx_draw_engine_present();
+    write_glyph(100u, 200u, 24u, 32u, 0xFF);
+    const int first = frames_to_notice(10);
+    rsx_draw_engine_present();
+    write_glyph(200u, 200u, 24u, 32u, 0xFF);
+    const int second = frames_to_notice(10);
+    CHECK(first > 0 && second == 7, "PS3RECOMP_ENG_TEXHASH_PARTIAL=0 leaves a letter to the eighth frame (%d, %d frames)",
+          first, second);
+    engine_down();
+    unsetenv("PS3RECOMP_ENG_TEXHASH_PARTIAL");
+
+    /* An NV0039 copy into a mipmapped texture this frame has drawn already. */
+    engine_up();
+    bind_big_texture_levels(2u);
+    draw_triangle();
+    rsx_draw_engine_present();
+    draw_triangle();
+    const int before = stub.n_texture_create;
+    vm_base[BIG_TEX_OFFSET + 3 * 2048 + 100] ^= 0xFF;
+    rsx_draw_engine_mark_guest_dirty(BIG_TEX_OFFSET + 3 * 2048 + 100, 1);
+    draw_triangle();
+    CHECK(stub.n_texture_create == before + 1, "a small copy the engine is told about shows in the next draw");
+    engine_down();
 }
 
 /* ---- 4. the pipeline key ------------------------------------------------- */
@@ -2585,6 +2677,7 @@ int main(int argc, char** argv)
     test_texture_cache_budget();
     test_rewritten_surface_identical();
     test_texture_sparse_rehash();
+    test_texture_glyph_cache();
     test_texture_override();
     test_pipeline_key();
     test_build_counters();
