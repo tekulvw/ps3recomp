@@ -60,6 +60,7 @@
 
 #include "rsx_vulkan_backend.h"
 #include "rsx_fifo_busy.h"
+#include "rsx_pass_cost.h"
 #include "rsx_ppm.h"
 #include "rsx_present_guard.h"
 #include "rsx_frontend_vulkan.h"
@@ -1433,10 +1434,13 @@ static VkResult vk_fence_status(VkFence f)
 }
 static VkResult vk_fence_wait(VkFence f)
 {
+    if (rsx_pass_enabled) rsx_pass_wait(1);
     pthread_mutex_lock(&s_vk.queue_mu);
     while (vk_hold_has_locked(f)) vk_hold_cond_wait_locked("fence wait");
     pthread_mutex_unlock(&s_vk.queue_mu);
-    return pvkWaitForFences(s_vk.device, 1, &f, VK_TRUE, UINT64_MAX);
+    const VkResult result = pvkWaitForFences(s_vk.device, 1, &f, VK_TRUE, UINT64_MAX);
+    if (rsx_pass_enabled) rsx_pass_wait(0);
+    return result;
 }
 
 static VkResult vk_queue_submit(const VkSubmitInfo* si, VkFence fence)
@@ -1564,11 +1568,13 @@ static VkResult vk_queue_present_core(const VkPresentInfoKHR* pi)
 static void vk_device_idle(void)
 {
     if (!s_vk.device || !pvkDeviceWaitIdle) return;
+    if (rsx_pass_enabled) rsx_pass_wait(1);
     pthread_mutex_lock(&s_vk.queue_mu);
     vk_hold_wait_locked("device idle"); /* held work is not on the queue yet */
     VkResult status=pvkDeviceWaitIdle(s_vk.device);
     if(status!=VK_SUCCESS)vulkan_owner_fault();
     pthread_mutex_unlock(&s_vk.queue_mu);
+    if (rsx_pass_enabled) rsx_pass_wait(0);
 }
 
 /* A full execution and memory dependency on everything submitted before

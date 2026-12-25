@@ -30,6 +30,7 @@ void rsx_draw_engine_set_owner_hooks(const rsx_original_owner_hooks* hooks){
 #include "rsx_vp_decompiler.h"
 #include "rsx_engine_phases.h"
 #include "rsx_fifo_busy.h"
+#include "rsx_pass_cost.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -4923,7 +4924,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     return handle;
 }
 
-static void sink_end_core(void* user, const rsx_dispatch* r)
+static void sink_end_core(void* user, const rsx_dispatch* r, int sample)
 {
     (void)user; (void)r;
     /* Diagnostic B consumes every geometry source at END before layout,
@@ -5000,6 +5001,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     }
     DRAW_OBSERVER_STAGE("zero_geometry");
     if (!n_draw) return;
+    if (sample) rsx_pass_stage(RP_ENCODE);
 
     rsx_be_render_state rs;
     rsx_draw_engine_decode_render_state(&g.rsx, &rs);
@@ -5034,6 +5036,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
     if (fp_hash) eng_vtx_probe(fp_hash, pipeline, prim, rs.blend_enable, &layout);
 
+    if (sample) rsx_pass_stage(RP_BIND);
     /* Textures before any pipeline or target binding: a cache refresh can
      * replace a resource, and the backend is free to submit while doing it. */
     u32 textures[RSX_BE_MAX_TEXTURES];
@@ -5055,6 +5058,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     if(!rsx_picture_ready()){ENG_CHECKED_FAIL();return;}
 
     DRAW_OBSERVER_STAGE("index_allocation");
+    if (sample) rsx_pass_stage(RP_VERTEX);
     if (indexed && !host) {
         if (!dc_reserve_indices(n_draw)) {ENG_CHECKED_FAIL();return;}
         rsx_draw_engine_write_topology_indices(
@@ -5063,6 +5067,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
             g.indices);
     }
 
+    if (sample) rsx_pass_stage(RP_BIND);
     /* The transform constant block, then the viewport epilogue the vertex
      * program's tail multiplies by: RSX window coordinates mapped into the
      * host's clip space (rsx_live_draw.c:6143-6156). */
@@ -5113,6 +5118,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
       alpha[0] = rsx_fp_alpha_ref(rs.alpha_ref_raw, rs.alpha_ref_format);
       alpha[1] = alpha[2] = alpha[3] = 0.0f; }
 
+    if (sample) rsx_pass_stage(RP_ENCODE);
     pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
 
     /* The depth attachment is cleared the first time it is bound, so a title
@@ -5134,6 +5140,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
         uploaded,indexed ? n_draw : 0,fp_bytes,&rs,&sf,&vp);
     g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
     g.be->bind_pipeline(g.be->user, pipeline);
+    if (sample) rsx_pass_stage(RP_BIND);
     /* The bound copy serves again only if it holds every row this program
      * reads (a copy staged for another program's rows may not). */
     int covered = g.vs_bound_all;
@@ -5162,6 +5169,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
+    if (sample) rsx_pass_stage(RP_ENCODE);
     g.be->set_viewport(g.be->user, 0.0f, 0.0f, W, H);
 
     /* The guest scissor intersected with the surface. The nv40 reset is a
@@ -5224,6 +5232,22 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     }
 }
 
+static void pass_draw_target(const rsx_dispatch* r)
+{
+    if (rsx_pass_after_main()) {
+        rsx_dsp_surface sf;
+        rsx_dsp_get_surface(r, &sf);
+        if (sf.color_target != 1) return;
+        int display = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const eng_display_buffer* d = &g.display_buffers[i];
+            if (d->valid && d->location == sf.color_location[0] &&
+                d->offset == sf.color_offset[0] && d->pitch == sf.color_pitch[0]) display = 1;
+        }
+        rsx_pass_target(display, rsx_dsp_reg(r, M_BLEND_ENABLE) & 1);
+    }
+}
+
 static void sink_end(void* user, const rsx_dispatch* r)
 {
     ENG_PH_BEGIN(ph_draw);
@@ -5231,7 +5255,10 @@ static void sink_end(void* user, const rsx_dispatch* r)
     draw_observer_begin();
     s_dtex_valid = 0; s_dtex_on = 1;
     s_dprog.valid = 0;
-    sink_end_core(user, r);
+    const int sample = rsx_pass_enabled && rsx_pass_draw_begin();
+    if (sample) pass_draw_target(r);
+    sink_end_core(user, r, sample);
+    if (sample) rsx_pass_draw_end();
     s_dtex_on = 0;
     draw_observer_finish();
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_DRAW);

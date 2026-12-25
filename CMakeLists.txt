@@ -537,6 +537,8 @@ if(PS3RECOMP_BUILD_TESTS)
     add_executable(test_log_first tests/test_log_first.c)
     target_include_directories(test_log_first PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME log_first COMMAND test_log_first)
+    add_executable(test_rsx_pass_cost libs/video/tests/test_rsx_pass_cost.c)
+    add_test(NAME rsx_pass_cost COMMAND test_rsx_pass_cost)
     # Opt-in RSX FIFO busy accounting (PS3RECOMP_RSX_FIFO_BUSY) on a scripted clock.
     if(NOT WIN32)
         add_executable(test_rsx_fifo_busy libs/video/tests/test_rsx_fifo_busy.c libs/video/rsx_fifo_busy.c)

@@ -70,6 +70,8 @@ static uint64_t default_clock(void)
 #endif
 }
 
+#include "rsx_pass_cost.inc"
+
 static void default_sink(const char* line) { fprintf(stderr, "%s\n", line); }
 
 static void reset_state(void)
@@ -171,12 +173,14 @@ static int owner(void)
 
 void rsx_fifo_busy_enter(int category)
 {
+    if (rsx_pass_enabled) rp_event(category, 1);
     if (!owner() || category < 0 || category >= FB_CATEGORIES) return;
     push(category);
 }
 
 void rsx_fifo_busy_leave(int category)
 {
+    if (rsx_pass_enabled) rp_event(category, 0);
     if (!owner() || category < 0 || category >= FB_CATEGORIES) return;
     pop(category);
 }
@@ -204,6 +208,7 @@ const char* rsx_fifo_busy_builtin_name(int category)
 
 void rsx_fifo_busy_flip(void)
 {
+    if (rsx_pass_enabled) rp_flip();
     if (!owner()) return;
     const uint64_t now = charge();
     const uint64_t idle = idle_total();
@@ -267,6 +272,7 @@ static void report(uint64_t now)
 
 void rsx_fifo_busy_idle_begin(void)
 {
+    if (rsx_pass_enabled) rsx_pass_wait(1);
     if (!rsx_fifo_busy_enabled()) return;
     if (!t_owner) {
         int expected = 0;
@@ -281,6 +287,7 @@ void rsx_fifo_busy_idle_begin(void)
 
 void rsx_fifo_busy_idle_end(void)
 {
+    if (rsx_pass_enabled) rsx_pass_wait(0);
     if (!owner()) return;
     const int top = s.depth ? s.stack[s.depth - 1] : -1;
     if (top >= 0 && is_idle(top)) pop(top);

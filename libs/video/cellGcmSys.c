@@ -19,6 +19,7 @@
 #include "cellGcmSys.h"
 #include "rsx_native_handoff.h"
 #include "rsx_fifo_busy.h"
+#include "rsx_pass_cost.h"
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
@@ -3393,6 +3394,7 @@ static u32 gcm_spu_block_for_put(u32 put)
  * is not, it deadlocks the title. Sweep the skipped range first. */
 static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 {
+    if (rsx_pass_enabled) rsx_pass_lost();
     gcm_native_watch_sweep(1, 0, 0, *getoff, put); /* a resync may skip any header */
     if (gcm_checked_ref_mode()) { gcm_checked_ref_fail(why, *getoff); return; }
     static int n = 0;
@@ -4214,6 +4216,7 @@ static void gcm_rsx_process_fifo_pass(void)
             }
             if (checked) { gcm_checked_ref_fail("no-io-mapping", s_fifo_getoff); break; }
             gcm_native_watch_sweep(1, 0, 0, s_fifo_getoff, put);
+            if (rsx_pass_enabled) rsx_pass_lost();
             s_fifo_getoff = put;
             /* Whatever the walker had not reached is gone, and so are the flips
              * queued in it: none of them will ever be executed, so do not let a
@@ -4783,6 +4786,9 @@ static void gcm_rsx_process_fifo_pass(void)
                      * too, or PS3RECOMP_GCM_FAST_WALK=1 never brings it here. */
                     if(m==0x50u && !((s_early_fifo_sync||checked)?gcm_reports_dependency():gcm_reports_sync_barrier()))return;
                     if(m==0x1d6cu)s_backend_label_offset=vm_read32(dea);
+                    if (rsx_pass_enabled && m == 0x1d74u)
+                        rsx_pass_release(s_backend_label_offset, dio, vm_read32(dea));
+                    if (rsx_pass_enabled && m == 0x50u) rsx_pass_reference();
                     if(m==0x1a4u)s_backend_label_dma=vm_read32(dea);
                     if((m==0x1d70u||m==0x1d74u)&&gcm_reports_can_defer()){
                         u32 value=vm_read32(dea);
