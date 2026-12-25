@@ -97,3 +97,98 @@ or `RET` at an unfilled block. The test checks that the walker still follows
 the branch it was given, that `GET` leads the release, stream order, that an
 acquire of a just-released label does not wait on itself, the fetch window,
 and that the switch off reproduces the race.
+
+## Measuring a late workload start
+
+With deferred reports enabled, add `PS3_FTRACE_RELEASE=1` to a timed capture,
+for example `PS3_FTRACE=235:8:hold.ftrace`. The extra records share the
+timeline clock, time window and `PS3_FTRACE_CAP`. They bypass the minimum
+span duration. Reject captures with drops. For high traffic try
+`PS3_FTRACE_CAP=8388608` (256 MiB). With diagnostics off the new events
+read no clock and reserve no trace slots.
+
+The columns are `kind who a b start_us end_us`. Only a and b are hex.
+Group by time between consecutive FIFO flips (8). Drain spans are 7.
+Busy spans (4) give the lane and workload in who and b. Use the header's
+lane map to identify the instance. Sort by timestamp across threads.
+
+| Kind | who | a | b |
+| --- | --- | --- | --- |
+| 18 seen | release serial | destination EA | encoded label value or report argument |
+| 19 held | same serial | method | walker IO offset |
+| 20 publishing | same serial | reason | walker IO offset |
+| 21 store returned | same serial | 128-byte line EA | 1 if about to invoke the explicit hook |
+| 22 request line | instance | line EA | 0 coherence watch, 1 commit hook |
+| 23 coordinator resumed | instance | upcoming pass | 0 pending kick, 1 wake, 2 timeout, 3 polling, 4 wait error |
+| 24 dispatched | lane | workload | pass, or 0 for worker admission |
+| 25 entered | lane | workload | same pass, same timestamp as the busy span start |
+
+Reasons for kind 20 are 0 direct, 1 branch, 2 window, 3 ordering point,
+4 pass end, 5 capacity, 6 copied through JUMP, 7 copied to PUT. A record
+waiting for backend completion may spend time between 18 and 19. Local
+reports have no guest line. A store can trigger the coherence watch
+*inside* the 20 to 21 interval, even with the explicit kick disabled.
+The explicit hook can also miss every instance. A wake can come from
+another source, including a returning worker.
+
+Run `python3 tools/ftrace_release.py hold.ftrace` for the longest idle
+interval of at least 1 ms from workload 6 returning to workload 4 entering
+on lanes 0 through 4 in each complete FIFO picture. Aggregate time includes
+zero for pictures without such a gap. Use `--min-us 0` to inspect shorter
+gaps too. The reader shows the last graphics store and last instance-zero
+request in the gap independently. Follow a recurring destination with
+`--ea HEX`. Check the raw records if several releases land together or
+a store straddles the gap. A write after dispatch cannot explain admission.
+
+## Optional private copy
+
+`PS3RECOMP_GCM_RELEASE_COPY=1` leaves the hold enabled and tries once after
+a packet adds held writes. The draw-engine path can fetch up to 64 KiB of
+ordinary subchannel-zero packets within one mapped IO page through the
+first mapped forward JUMP or exactly to the sampled PUT. It checks the packet lengths,
+remaining pass budget and method set, acquiring every word. Payloads that
+look like branches stay data. Only after a complete copy does it advance
+GET, flush the existing queue in order and feed the saved methods and
+arguments to the engine. The original argument EA is retained as metadata.
+Immediate reuse of the command bytes, including the branch, cannot change
+this replay. The copy covers FIFO commands only. Referenced render resources
+still have their own lifetime requirements.
+
+The scan declines wrapped ranges, active native handoffs, a live return
+address, CALL, RET, flips, object and context DMA bindings, semaphore
+acquires, other ordering methods and releases, per-word observers and
+non-plain engine paths. Each packet must fit the current context bounds
+when present. In syscall-only mode PUT and explicit branches delimit the
+stream within a page. An unmarked subdivision has no separate descriptor.
+Before moving GET the walker rechecks PUT and the context pointer and
+extent. A mismatch discards the copy. The ordinary walker resumes at the
+original header with the sampled PUT. New appends wait for the next pass.
+The producer must keep submitted bytes stable until GET or publication.
+The original window and capacity exceptions still apply. The switch never
+makes a pending backend record eligible or generates a completion.
+A long scan that finds no eligible boundary costs extra CPU. An immediate
+branch leaves no work to overlap.
+
+Run the following headless regressions sequentially.
+
+```sh
+python3 tools/test_gcm_release_after_fetch.py --mutants
+python3 tools/test_gcm_early_label_release.py
+python3 tools/test_gcm_plain_walk.py
+python3 tools/test_ftrace_header.py
+python3 tools/test_spurs_scheduler.py --release-trace
+```
+
+The recycle fixture overwrites the command stream as soon as GET moves
+and again on publication. The optional mutation checks compile temporary
+variants that publish before fetching or reread arguments after release.
+Both must fail the corresponding replay assertions.
+
+For a matched comparison keep deferred reports, early labels and the rest
+of the workload configuration fixed. Set `PS3RECOMP_GCM_RELEASE_AFTER_FETCH=1`
+throughout. Capture the same eight seconds with copy and
+`PS3RECOMP_RSX_REPORT_SPURS_KICK` set to 0/0, 0/1, 1/0 and 1/1 in separate
+processes. Compare time in the hold, time from request to coordinator,
+dispatch to entry, gap time per picture and picture rate. Confirm picture
+rate again without the extra events. Check for new FIFO resyncs, checked
+reference failures, forced flushes and visual regressions.
