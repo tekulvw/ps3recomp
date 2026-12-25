@@ -155,6 +155,8 @@ typedef struct {
     u64 content_hash;
     u64 sparse_hash;            /* eng_texture_sparse_hash, the per-frame check */
     u32 last_full_frame;        /* g.frames of the last full content hash */
+    u32 partial_frame;          /* g.frames of the last change the sparse check missed */
+    int partial;                /* it had one: full hash every frame for a while */
     u64 picture_identity;
     u32 last_hash_frame;
     u64 dirty_generation;
@@ -1362,11 +1364,14 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span, u64 iden
 /* The cheap per-frame change check: 64 bytes out of every 2 KB, plus the
  * last 64. A rewrite of the whole texture (a video frame, a UI redraw, a
  * streamed replacement) changes it at once; a small write between the
- * sampled blocks is left to the full hash, which every texture still gets
- * every ENG_TEXHASH_FULL_EVERY frames. */
+ * sampled blocks is left to the full hash: every frame for the textures such
+ * writes go to (eng_texture_full_rehash), every ENG_TEXHASH_FULL_EVERY frames
+ * for the rest. */
 #define ENG_TEXHASH_STRIDE      2048u
 #define ENG_TEXHASH_FULL_EVERY  8u          /* a power of two */
 #define ENG_TEXHASH_SMALL       16384u      /* at or below: full every frame */
+#define ENG_TEXHASH_PLAIN       (4u << 20)  /* the same for one plain level (below) */
+#define ENG_TEXHASH_PARTIAL_FOR 1800u       /* frames */
 static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
                                    int* readable)
 {
@@ -1385,17 +1390,40 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
     return hash;
 }
 
+/* A glyph cache is a large texture the CPU writes one letter at a time, and
+ * draws in the same frame: a letter whose texels lie between the sampled blocks
+ * stayed missing until the next full hash, up to ENG_TEXHASH_FULL_EVERY - 1
+ * frames. Two kinds of texture are therefore hashed in full every frame:
+ *  - one uncompressed 2D level of at most ENG_TEXHASH_PLAIN bytes, which is what
+ *    a glyph cache is. A scene's materials, the bulk of what a frame samples,
+ *    are compressed or have mip levels, and keep the sparse check;
+ *  - any texture whose bytes changed without the sparse check noticing, for
+ *    ENG_TEXHASH_PARTIAL_FOR frames after the last such change.
+ * The check is at a texture's first use in a frame, so a CPU write after that
+ * use is still seen one frame late.
+ * PS3RECOMP_ENG_TEXHASH_PARTIAL=0 (read at engine init) turns both off. */
+static int s_texhash_partial = 1;
+static int eng_texture_plain(const eng_texture* e, u32 span, u32 levels)
+{
+    const u32 base = e->format & RSX_TEX_FMT_BASE_MASK;
+    return span <= ENG_TEXHASH_PLAIN && levels <= 1u && !e->cubemap && e->depth <= 1u &&
+           (base < 0x86u || base > 0x88u);   /* DXT1, DXT23, DXT45 */
+}
+
 /* Whether a cached texture gets the full hash at this use: always when it
- * is small or under PS3RECOMP_ENG_TEXHASH_FULL=1 (the old behaviour, read
- * at engine init), otherwise once ENG_TEXHASH_FULL_EVERY frames have passed
- * since its last one. New entries start staggered by slot, so the full
+ * is small, one of the two kinds above, or under PS3RECOMP_ENG_TEXHASH_FULL=1
+ * (read at engine init), otherwise once ENG_TEXHASH_FULL_EVERY frames have
+ * passed since its last one. New entries start staggered by slot, so the full
  * hashes of a scene's textures spread over the frames instead of landing on
  * the same one. */
 static int s_texhash_full_always;
-static int eng_texture_full_rehash(u32 span, u32 last_full_frame)
+static int eng_texture_full_rehash(const eng_texture* e, u32 span, u32 levels)
 {
-    return s_texhash_full_always || span <= ENG_TEXHASH_SMALL ||
-           (u32)(g.frames - last_full_frame) >= ENG_TEXHASH_FULL_EVERY;
+    if (s_texhash_full_always || span <= ENG_TEXHASH_SMALL ||
+        (u32)(g.frames - e->last_full_frame) >= ENG_TEXHASH_FULL_EVERY) return 1;
+    return s_texhash_partial &&
+           (eng_texture_plain(e, span, levels) ||
+            (e->partial && (u32)(g.frames - e->partial_frame) < ENG_TEXHASH_PARTIAL_FOR));
 }
 
 static int eng_staging_reserve(u32 bytes)
@@ -1525,7 +1553,7 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
  * nothing: returning white "made the recovered orphanage render as flat
  * green/black geometry" (rsx_live_draw.c:2326-2334). */
 /* RSX_TEXCACHE_STATS=1: texture-cache counters every two seconds (diagnostic). */
-static struct { u64 binds, scanned, sparse, full, uploads, upload_bytes, misses, picture; u64 t0; int on; } s_tcs = { .on = -1 };
+static struct { u64 binds, scanned, sparse, full, full_bytes, partial, uploads, upload_bytes, misses, picture; u64 t0; int on; } s_tcs = { .on = -1 };
 static void eng_texcache_stats_tick(void)
 {
     if (s_tcs.on < 0) s_tcs.on = getenv("RSX_TEXCACHE_STATS") != NULL;
@@ -1533,9 +1561,10 @@ static void eng_texcache_stats_tick(void)
     const u64 now = eng_ph_now() / 1000000u;
     if (!s_tcs.t0) s_tcs.t0 = now;
     if (now - s_tcs.t0 < 2000) return;
-    fprintf(stderr, "[texcache] per s: binds=%llu scanned=%llu sparse=%llu full=%llu uploads=%llu upload_MB=%.1f misses=%llu picture_binds=%llu entries=%u\n",
+    fprintf(stderr, "[texcache] per s: binds=%llu scanned=%llu sparse=%llu full=%llu full_MB=%.1f partial=%llu uploads=%llu upload_MB=%.1f misses=%llu picture_binds=%llu entries=%u\n",
             s_tcs.binds * 1000 / (now - s_tcs.t0), s_tcs.scanned * 1000 / (now - s_tcs.t0),
             s_tcs.sparse * 1000 / (now - s_tcs.t0), s_tcs.full * 1000 / (now - s_tcs.t0),
+            s_tcs.full_bytes / 1048576.0 * 1000 / (now - s_tcs.t0), s_tcs.partial * 1000 / (now - s_tcs.t0),
             s_tcs.uploads * 1000 / (now - s_tcs.t0), s_tcs.upload_bytes / 1048576.0 * 1000 / (now - s_tcs.t0),
             s_tcs.misses * 1000 / (now - s_tcs.t0), s_tcs.picture * 1000 / (now - s_tcs.t0), g.n_textures);
     memset(&s_tcs, 0, offsetof(__typeof__(s_tcs), t0)); s_tcs.t0 = now;
@@ -1656,16 +1685,19 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
 #undef ENG_TEXTURE_KEY_MATCHES
     if (hit) {
         eng_texture* e = hit;
+        int written = 0;   /* an NV0039 copy landed in it since its last check */
         /* Checked this frame already: only a recorded write over its own
          * bytes calls for another check. Picture-backed contents and a
          * custom guest reader keep the old rule (any write). */
         if (e->handle && e->last_hash_frame == g.frames && e->dirty_generation != generation &&
             !identity && !s_guest_reader) {
             const u32 ea = cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset);
-            if (ea && !eng_dirty_overlaps(e->dirty_generation, generation, ea, span)) {
+            const int overlaps = ea ? eng_dirty_overlaps(e->dirty_generation, generation, ea, span) : -1;
+            if (!overlaps) {
                 e->dirty_generation = generation;
                 s_dirty_skips++;
             } else s_dirty_hits++;
+            written = overlaps > 0;
         }
         if (e->handle && (e->last_hash_frame != g.frames || e->dirty_generation != generation ||
                           (e->override_interest && e->override_generation != override_generation))) {
@@ -1696,7 +1728,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                     ENG_PH_BEGIN(ph_hash);
                     hash = eng_texture_content_hash(location, offset, span, identity, &readable);
                     e->last_full_frame = g.frames;
-                    s_tcs.full++;
+                    s_tcs.full++; s_tcs.full_bytes += span;
                     ENG_PH_END(ENG_PH_TEX_HASH, ph_hash);
                     if (readable && hash == e->content_hash) s_rewrites_unchanged++;
                 } else hash = ~e->content_hash;
@@ -1706,12 +1738,17 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                 hash = eng_texture_content_hash(location, offset, span, identity, &readable);
                 override_again = 1;
             } else if (identity || (readable && (sparse != e->sparse_hash ||
-                             eng_texture_full_rehash(span, e->last_full_frame)))) {
+                             (written && s_texhash_partial) || eng_texture_full_rehash(e, span, levels)))) {
                 ENG_PH_BEGIN(ph_hash);
                 hash = eng_texture_content_hash(location, offset, span, identity, &readable);
                 e->last_full_frame = g.frames;
-                s_tcs.full++;
+                s_tcs.full++; s_tcs.full_bytes += span;
                 ENG_PH_END(ENG_PH_TEX_HASH, ph_hash);
+                if (!identity && readable && sparse == e->sparse_hash && hash != e->content_hash) {
+                    e->partial = 1;
+                    e->partial_frame = g.frames;
+                    s_tcs.partial++;
+                }
             }
             if (readable && !identity) e->sparse_hash = sparse;
             e->last_hash_frame = g.frames;
@@ -5407,6 +5444,8 @@ static int original_rsx_draw_engine_init(u32 width, u32 height)
       s_rewrite_hash = !(e && !strcmp(e, "0")); }
     { const char* e = getenv("PS3RECOMP_ENG_TEXHASH_FULL");
       s_texhash_full_always = e && *e && strcmp(e, "0") != 0; }
+    { const char* e = getenv("PS3RECOMP_ENG_TEXHASH_PARTIAL");
+      s_texhash_partial = !(e && !strcmp(e, "0")); }
     { const char* e = getenv("PS3RECOMP_RSX_GPU_DEPTH_VIEW");
       s_gpu_depth_view = e && !strcmp(e, "1");
       if (s_gpu_depth_view && (!g.be->depth_z24_view || !g.be->submit_async))
@@ -5633,16 +5672,16 @@ void rsx_draw_engine_mark_guest_dirty(u32 ea, u32 bytes)
 }
 
 /* Did a write recorded after generation `since` (up to `now`) touch the
- * guest bytes [ea, ea + bytes)? 1 when unknown. */
+ * guest bytes [ea, ea + bytes)? -1 when unknown. */
 static int eng_dirty_overlaps(u64 since, u64 now, u32 ea, u32 bytes)
 {
     if (now <= since) return 0;
-    if (now - since > ENG_DIRTY_RING) return 1;
+    if (now - since > ENG_DIRTY_RING) return -1;
     int hit = 0;
     while (atomic_flag_test_and_set_explicit(&s_dirty_lock, memory_order_acquire)) {}
     for (u64 gen = since + 1u; gen <= now && !hit; gen++) {
         const u32 i = (u32)(gen % ENG_DIRTY_RING);
-        if (s_dirty_ring[i].gen != gen) { hit = 1; break; }
+        if (s_dirty_ring[i].gen != gen) { hit = -1; break; }
         hit = (u64)s_dirty_ring[i].ea < (u64)ea + bytes && (u64)ea < (u64)s_dirty_ring[i].ea + s_dirty_ring[i].bytes;
     }
     atomic_flag_clear_explicit(&s_dirty_lock, memory_order_release);
