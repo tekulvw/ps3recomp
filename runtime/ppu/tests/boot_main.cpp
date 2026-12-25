@@ -29,6 +29,7 @@
  * qualifier existed do not define it, so the scaffold must carry its own
  * reachable definition. */
 #include "../ppu_tls.h"
+#include "../host_pump_policy.h"   /* when the window is owed a pump */
 #include "../../platform/win32_compat.h"      /* Sleep, GetTickCount64, threads on POSIX */
 #include "../../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
 /* The lifted ppu_recomp.h already defines `struct ppu_context` (identical to
@@ -486,6 +487,13 @@ static DWORD WINAPI vblank_ticker(LPVOID)
      * paced the game's main loop to ~0.5fps. Drive the ticks off REAL elapsed time
      * and catch up in a bounded burst so present latency never slows the game. */
     ULONGLONG next_tick = GetTickCount64();
+    HostPumpState pump_state(next_tick);
+    /* Window events and the input they carry. Between ticks only: never inside
+     * a present, a drain or another pump. */
+    const auto pump_window = [&] {
+        if (rsx_pump_messages() != 0) rsx_ok = 0;
+        pump_state.pumped(GetTickCount64());
+    };
     for (;;) {
         /* Was Sleep(4). The FIFO kick event existed, was signalled on a dry
          * fence queue, and had no waiter -- so a guest starved for `get` or a
@@ -496,6 +504,9 @@ static DWORD WINAPI vblank_ticker(LPVOID)
         ULONGLONG now = GetTickCount64();
         int fired = 0;
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
+            /* A pass may owe many ticks, each held for a refresh by vsync: pump
+             * between them, not only after the last (host_pump_policy.h). */
+            if (rsx_ok && pump_state.due(GetTickCount64())) pump_window();
             cellGcmTickVBlank();
             cellGcmTickFlip();
             /* Present a pending flip BEFORE draining further: the flip fires
@@ -506,6 +517,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
             {
                 if (rsx_ok && cellGcm_take_flip_pending()) {
                     present_guest_frame();
+                    pump_state.presented();
                     last_flip = cellGcm_flip_request_count();
                 }
             }
@@ -522,9 +534,11 @@ static DWORD WINAPI vblank_ticker(LPVOID)
          * titles fence EVERY render pass on an RSX label the drain writes;
          * at 16ms per fence wave's six passes paced the guest to ~7 fps.
          * The real RSX writes those fences in microseconds. */
+        if (rsx_ok && pump_state.due(GetTickCount64())) pump_window();
         if (rsx_ok) {
             if (cellGcm_take_flip_pending()) {
                 present_guest_frame();
+                pump_state.presented();
                 last_flip = cellGcm_flip_request_count();
             }
             cellGcm_rsx_process_fifo();
@@ -538,11 +552,12 @@ static DWORD WINAPI vblank_ticker(LPVOID)
             if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
               static int _n=0; if(_n++<12) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } }
         if (rsx_ok) {
-            if (rsx_pump_messages() != 0) { rsx_ok = 0; }
+            pump_window();
             if (getenv("YDKJ_PACETRACE")) {
                 static ULONGLONG s_win=0; static int s_pf=0, s_pres=0; static ULONGLONG s_presms=0;
                 s_pf += fired; s_pres++;
                 ULONGLONG t0=GetTickCount64(); rsx_present_frame(); ULONGLONG t1=GetTickCount64();
+                pump_state.presented();
                 s_presms += (t1-t0);
                 if (s_win==0) s_win=now;
                 if (now - s_win >= 1000) {
@@ -560,6 +575,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
                 unsigned fc = cellGcm_flip_request_count();
                 if (fc != last_flip || fc == 0) {
                     if (fc) present_guest_frame(); else rsx_present_frame();
+                    pump_state.presented();
                     last_flip = fc;
                 } else if (fc == 0) {
                     rsx_backend_present();

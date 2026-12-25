@@ -37,6 +37,7 @@
  * passthrough to <windows.h>; off Windows the toolkit's shim supplies the same
  * names over pthreads and mmap, so the call sites below are written once. */
 #include "win32_compat.h"
+#include "host_pump_policy.h"   /* HostPumpState: when the window is owed a pump */
 
 #include <stdint.h>
 #include <stdio.h>
@@ -188,6 +189,14 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     unsigned  last_flip = 0;
     ULONGLONG next_tick = GetTickCount64();
+    HostPumpState pump_state(next_tick);
+
+    /* Window events and the input they carry. Between ticks only: never inside
+     * a present, a drain or another pump. */
+    const auto pump_window = [&] {
+        if (rsx_backend_pump() != 0) rsx_ok = 0;   /* window closed */
+        pump_state.pumped(GetTickCount64());
+    };
 
     for (;;) {
         Sleep(4);
@@ -195,6 +204,9 @@ static DWORD WINAPI frame_clock(LPVOID)
 
         int fired = 0;
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
+            /* A pass may owe many ticks, each held for a refresh by vsync: pump
+             * between them, not only after the last (host_pump_policy.h). */
+            if (rsx_ok && pump_state.due(GetTickCount64())) pump_window();
             cellGcmTickVBlank();
             cellGcmTickFlip();
             /* Present a pending flip BEFORE draining any further. The flip
@@ -204,6 +216,7 @@ static DWORD WINAPI frame_clock(LPVOID)
              * mixed one. */
             if (rsx_ok && cellGcm_take_flip_pending()) {
                 present_guest_frame();
+                pump_state.presented();
                 last_flip = cellGcm_flip_request_count();
             }
             /* Drain the FIFO every tick. This is what writes the RSX sync-fence
@@ -219,26 +232,28 @@ static DWORD WINAPI frame_clock(LPVOID)
          * fence every render pass on a label the drain writes, and one wave of
          * those at 16 ms apiece paces the guest into single-figure frame rates.
          * The real RSX writes them in microseconds. */
+        if (rsx_ok && pump_state.due(GetTickCount64())) pump_window();
         if (rsx_ok) {
             if (cellGcm_take_flip_pending()) {
                 present_guest_frame();
+                pump_state.presented();
                 last_flip = cellGcm_flip_request_count();
             }
             cellGcm_rsx_process_fifo();
 
-            if (rsx_backend_pump() != 0) {
-                rsx_ok = 0;              /* window closed */
-                continue;
-            }
+            pump_window();
+            if (!rsx_ok) continue;
             /* Present on a guest flip. A present on a fixed clock can catch the
              * drain mid-frame and flash a partial one. Before the first flip
              * present freely, so the window is not blank during boot. */
             unsigned fc = cellGcm_flip_request_count();
             if (fc != last_flip) {
                 present_guest_frame();
+                pump_state.presented();
                 last_flip = fc;
             } else if (fc == 0) {
                 rsx_backend_present();
+                pump_state.presented();
             }
         }
     }
