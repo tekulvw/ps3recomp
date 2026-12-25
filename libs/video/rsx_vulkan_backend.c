@@ -279,7 +279,7 @@ typedef struct vk_state {
     int              anisotropy_ok;   /* samplerAnisotropy enabled          */
     u32              max_dim;         /* maxImageDimension2D of the device  */
     int              windowed;
-    int              window_closed;   /* owner thread: close, quit or Esc */
+    int              window_closed;   /* owner: 1 close/quit, 2 presentation failure */
 #ifdef _WIN32
     HWND             window;
 #else
@@ -290,7 +290,10 @@ typedef struct vk_state {
     VkSurfaceKHR     surface;
     VkSwapchainKHR   swapchain;
     atomic_int       sc_pending;     /* VkResult: non-success hands WSI to the pump */
-    int              sc_recovering;  /* until the first successful present */
+    const char*      sc_reason;      /* until the first successful present */
+    VkResult         sc_last_result;
+    uint64_t         sc_retry_ns;
+    unsigned         surface_failures;
     VkExtent2D       sc_extent;
     u32              sc_count;
     VkImage          sc_images[8];
@@ -2753,9 +2756,17 @@ static void vk_swapchain_clear(void)
     s_vk.sc_extent = (VkExtent2D){0};
 }
 
+/* As with WM_CLOSE, leave shutdown to the host. Never silently turn a
+ * windowed session into a headless one. */
+static void vk_window_failed(const char* why)
+{
+    VK_LOG("ending session: %s\n", why);
+    s_vk.window_closed = 2;
+}
+
 static void vk_window_drop(const char* why)
 {
-    if (why) VK_LOG("window disabled, continuing headless: %s\n", why);
+    if (why) vk_window_failed(why);
     if (s_vk.device && pvkDeviceWaitIdle) {
         vk_device_idle();
         vk_swapchain_clear();
@@ -2786,7 +2797,7 @@ static void vk_window_drop(const char* why)
     s_vk.surface = VK_NULL_HANDLE;
     s_vk.sem_acquire = VK_NULL_HANDLE;
     s_vk.windowed = 0;
-    s_vk.sc_recovering = 0;
+    s_vk.sc_reason = NULL;
     atomic_store(&s_vk.sc_pending, VK_SUCCESS);
 }
 
@@ -2875,14 +2886,14 @@ static void vk_window_open(const char* title)
     VK_LOG("window: Win32, %u surface extension(s)\n", s_vk.inst_ext_count);
 }
 
-static int vk_create_window_surface(void)
+static VkResult vk_create_window_surface(void)
 {
     PFN_vkCreateWin32SurfaceKHR create = (PFN_vkCreateWin32SurfaceKHR)
         pvkGetInstanceProcAddr(s_vk.instance, "vkCreateWin32SurfaceKHR");
-    if (!create) return -1;
+    if (!create) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkWin32SurfaceCreateInfoKHR info = { .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
                                          .hinstance = GetModuleHandleA(NULL), .hwnd = s_vk.window };
-    return create(s_vk.instance, &info, NULL, &s_vk.surface) == VK_SUCCESS ? 0 : -1;
+    return create(s_vk.instance, &info, NULL, &s_vk.surface);
 }
 
 static void vk_window_drawable_size(int* w, int* h)
@@ -2897,7 +2908,7 @@ static void vk_window_open(const char* title)
     if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
     vk_pg_init();   /* before the window's first visibility or display-state news */
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
-        VK_LOG("window disabled, continuing headless: SDL video init failed: %s\n", SDL_GetError());
+        vk_window_failed(SDL_GetError());
         return;
     }
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN;
@@ -2931,9 +2942,9 @@ static void vk_window_open(const char* title)
 #endif
 }
 
-static int vk_create_window_surface(void)
+static VkResult vk_create_window_surface(void)
 {
-    return SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface) ? 0 : -1;
+    return SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static void vk_window_drawable_size(int* w, int* h)
@@ -2942,7 +2953,7 @@ static void vk_window_drawable_size(int* w, int* h)
 }
 #endif
 
-static VkResult vk_create_swapchain(void)
+static VkResult vk_create_swapchain(int* zero)
 {
     VkSurfaceCapabilitiesKHR caps;
     VkResult r = pvkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_vk.phys, s_vk.surface, &caps);
@@ -2951,14 +2962,14 @@ static VkResult vk_create_swapchain(void)
     if (ext.width == 0xFFFFFFFFu) {
         int w = 0, hh = 0;
         vk_window_drawable_size(&w, &hh);
-        if (w <= 0 || hh <= 0) return VK_NOT_READY;
+        if (w <= 0 || hh <= 0) { *zero = 1; return VK_NOT_READY; }
         ext.width = (u32)w; ext.height = (u32)hh;
         if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
         if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
         if (ext.width  > caps.maxImageExtent.width)  ext.width  = caps.maxImageExtent.width;
         if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
     }
-    if (!ext.width || !ext.height) return VK_NOT_READY;
+    if (!ext.width || !ext.height) { *zero = 1; return VK_NOT_READY; }
 
     if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     u32 nf = 0;
@@ -3034,7 +3045,7 @@ static VkResult vk_create_swapchain(void)
     }
     s_vk.sc_extent = ext;
     s_vk.sc_count = n;
-    if (!s_vk.sc_recovering)
+    if (!s_vk.sc_reason)
         VK_LOG("window swapchain %ux%u, %u images, format %d\n", ext.width, ext.height, n, (int)fmt.format);
     return VK_SUCCESS;
 }
@@ -3042,13 +3053,23 @@ static VkResult vk_create_swapchain(void)
 /* One presenter (present_mu, or exclusively the optional show thread).
  * Publish only after the last use of the chain. While pending, only the
  * window owner may touch the handles, including SDL's drawable and surface.
- * The pump publishes a complete replacement, or a headless backend. */
-static void vk_swapchain_lost(VkResult reason)
+ * The pump publishes a complete replacement or reports a fatal error. */
+static void vk_swapchain_note(const char* why, VkResult r)
 {
-    if (!s_vk.sc_recovering)
-        VK_LOG("window presentation suspended (VkResult %d)\n", (int)reason);
-    s_vk.sc_recovering = 1;
-    atomic_store(&s_vk.sc_pending, reason);
+    if (!s_vk.sc_reason || s_vk.sc_last_result != r || strcmp(s_vk.sc_reason, why))
+        VK_LOG("window presentation suspended: %s (VkResult %d)\n", why, (int)r);
+    s_vk.sc_reason = why;
+    s_vk.sc_last_result = r;
+}
+
+static void vk_swapchain_lost(VkResult r, const char* why)
+{
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) why = "out of date";
+    else if (r == VK_ERROR_SURFACE_LOST_KHR) why = "surface lost";
+    else if (r == VK_SUBOPTIMAL_KHR) why = "suboptimal";
+    else if (r == VK_ERROR_DEVICE_LOST) why = "device lost";
+    vk_swapchain_note(why, r);
+    atomic_store(&s_vk.sc_pending, r);
 }
 
 static int vk_window_available(void)
@@ -3068,7 +3089,7 @@ static int vk_window_acquired(VkResult r)
     /* SUBOPTIMAL still signals the acquire semaphore. Consume the image. */
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) return 1;
     if (!vk_acquire_skipped(r)) {
-        vk_swapchain_lost(r);
+        vk_swapchain_lost(r, "acquire failed");
         vk_pg_pace();
     }
     return 0;
@@ -3077,11 +3098,11 @@ static int vk_window_acquired(VkResult r)
 static void vk_window_presented(VkResult r)
 {
     if (r != VK_SUCCESS) {
-        vk_swapchain_lost(r);
+        vk_swapchain_lost(r, "present failed");
         if (r != VK_SUBOPTIMAL_KHR) vk_pg_pace();
-    } else if (s_vk.sc_recovering) {
+    } else if (s_vk.sc_reason) {
         VK_LOG("window presentation resumed (%ux%u)\n", s_vk.sc_extent.width, s_vk.sc_extent.height);
-        s_vk.sc_recovering = 0;
+        s_vk.sc_reason = NULL;
     }
 }
 
@@ -3094,20 +3115,39 @@ static int vk_window_permanent(VkResult r)
            r == VK_ERROR_INCOMPATIBLE_DRIVER;
 }
 
+/* Count actual failed replacements, never time spent hidden or without
+ * drawable area. At least 30 retry intervals (three seconds) before exit. */
+static void vk_surface_failed(const char* why, VkResult r)
+{
+    if (r == VK_ERROR_DEVICE_LOST) { vk_window_failed("Vulkan device lost"); return; }
+    vk_swapchain_note(why, r);
+    if (++s_vk.surface_failures >= 31) vk_window_failed("repeated Vulkan surface failures");
+    s_vk.sc_retry_ns = vkpt_now() + 100000000ull;
+}
+
 /* Initial setup and recovery use the same failure and partial cleanup rules. */
 static void vk_swapchain_try(void)
 {
-    const VkResult r = vk_create_swapchain();
+    int zero = 0;
+    const VkResult r = vk_create_swapchain(&zero);
     if (r == VK_SUCCESS) {
+        s_vk.sc_retry_ns = 0;
+        s_vk.surface_failures = 0;
         atomic_store(&s_vk.sc_pending, VK_SUCCESS);
         return;
     }
     vk_swapchain_clear();
     if (vk_window_permanent(r)) {
-        char why[96];
-        snprintf(why, sizeof why, "unsupported swapchain or lost device (VkResult %d)", (int)r);
-        vk_window_drop(why);
-    } else vk_swapchain_lost(r);
+        vk_window_failed(r == VK_ERROR_DEVICE_LOST ? "Vulkan device lost" : "unsupported Vulkan swapchain");
+        return;
+    }
+    if (r == VK_ERROR_SURFACE_LOST_KHR && atomic_load(&s_vk.sc_pending) == r) {
+        vk_surface_failed("surface lost", r);  /* the replacement is already lost */
+        return;
+    }
+    if (!zero) s_vk.sc_retry_ns = vkpt_now() + 100000000ull;
+    vk_swapchain_lost(r, zero ? "zero size (no drawable area)" :
+                         r == VK_NOT_READY ? "not ready" : "swapchain creation failed");
 }
 
 static int vk_hold_active(void);
@@ -3119,36 +3159,38 @@ static void vk_swapchain_pump(void)
     const VkResult reason = atomic_load(&s_vk.sc_pending);
     if (reason == VK_SUCCESS) return;
     if (vk_window_permanent(reason)) {
-        vk_window_drop("permanent presentation failure");
+        vk_window_failed(reason == VK_ERROR_DEVICE_LOST ? "Vulkan device lost" : "permanent presentation failure");
         return;
     }
     vk_pg_refresh_hidden();
     if (s_pg.bound_ns && __atomic_load_n(&s_pg.hidden, __ATOMIC_RELAXED)) return;
+    if (vkpt_now() < s_vk.sc_retry_ns) return;
     if (s_vk.swapchain) {
         if (vk_hold_active()) return;  /* keep pumping while a reservation holds work */
         VkResult idle = vk_device_idle();
-        if (idle == VK_ERROR_DEVICE_LOST) vk_window_drop("device lost while retiring swapchain");
+        if (idle == VK_ERROR_DEVICE_LOST) vk_window_failed("device lost while retiring swapchain");
         if (idle != VK_SUCCESS) return;
         vk_swapchain_clear();
     }
     if (reason == VK_ERROR_SURFACE_LOST_KHR) {
         int w = 0, h = 0;
         vk_window_drawable_size(&w, &h);
-        if (w <= 0 || h <= 0) return;
-        pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
+        if (w <= 0 || h <= 0) {
+            vk_swapchain_note("zero size (no drawable area)", VK_NOT_READY);
+            return;
+        }
+        if (s_vk.surface) pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
         s_vk.surface = VK_NULL_HANDLE;
-        if (vk_create_window_surface()) {
+        VkResult r = vk_create_window_surface();
+        if (r != VK_SUCCESS) {
             s_vk.surface = VK_NULL_HANDLE;
-            vk_window_drop("the lost surface could not be recreated");
+            vk_surface_failed("surface creation failed", r);
             return;
         }
         VkBool32 supported = VK_FALSE;
-        VkResult r = pvkGetPhysicalDeviceSurfaceSupportKHR(s_vk.phys, s_vk.queue_family,
-                                                           s_vk.surface, &supported);
-        if (r != VK_SUCCESS && r != VK_ERROR_SURFACE_LOST_KHR && !vk_window_permanent(r))
-            return;  /* transient query failure, retry on the next pump */
+        r = pvkGetPhysicalDeviceSurfaceSupportKHR(s_vk.phys, s_vk.queue_family, s_vk.surface, &supported);
         if (r != VK_SUCCESS || !supported) {
-            vk_window_drop("the queue cannot present to the replacement surface");
+            vk_surface_failed(r == VK_SUCCESS ? "surface unsupported" : "surface support check failed", r);
             return;
         }
     }
@@ -4292,6 +4334,7 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
 #define VK_PT_SHOW_SLOTS 3
 static struct {
     rsx_present_thread* pt;
+    int stopping;  /* atomic */
     VkCommandPool stage_pool;                       /* presenting thread */
     VkCommandBuffer stage_cmds[VK_PT_STAGE_CMDS];
     VkFence stage_fences[VK_PT_STAGE_CMDS];
@@ -4472,8 +4515,19 @@ static int vk_pt_show(void* user, uint32_t slot, rsx_present_show_timing* timing
     u32 idx = 0;
     int window = vk_window_for_present();
     if (window) {
-        const VkResult r = vk_busy_acquire(s_vk.device, s_vk.swapchain, 100000000ull,
-                                           s_vpt.show_acquire[k], VK_NULL_HANDLE, &idx);
+        /* A timeout is a shutdown/visibility check. Keep this picture while
+         * visible, without switching the worker to zero-timeout polling. */
+        VkResult r;
+        do {
+            if (s_pg.bound_ns && __atomic_load_n(&s_pg.hidden, __ATOMIC_RELAXED)) {
+                vk_pg_pace();
+                r = VK_NOT_READY;
+                break;
+            }
+            r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, 100000000ull,
+                                       s_vpt.show_acquire[k], VK_NULL_HANDLE, &idx);
+            if (r == VK_NOT_READY) vk_pg_pace();
+        } while (vk_acquire_skipped(r) && !__atomic_load_n(&s_vpt.stopping, __ATOMIC_ACQUIRE));
         if (!vk_window_acquired(r)) { timing->acquire_ns = vkpt_now() - t0; return 0; }
     }
     const uint64_t t1 = vkpt_now();
@@ -4585,6 +4639,7 @@ static void vk_pt_start(void)
 
 static void vk_pt_stop(void)
 {
+    __atomic_store_n(&s_vpt.stopping, 1, __ATOMIC_RELEASE);
     rsx_present_thread_destroy(s_vpt.pt);   /* joins; discards what is still staged */
     s_vpt.pt = NULL;
     if (!s_vk.device || (!s_vpt.stage_pool && !s_vpt.show_pool)) return;
@@ -7852,14 +7907,13 @@ static int vk_pump_messages_core(void);
 int rsx_vulkan_backend_pump_messages(void)
 {
     rsx_fifo_busy_enter(RSX_FIFO_BUSY_PUMP);
-    const int r = vk_pump_messages_core();
-    if (r) s_vk.window_closed = 1;
+    if (!s_vk.window_closed && vk_pump_messages_core()) s_vk.window_closed = 1;
     if (!s_vk.window_closed) {
         vk_swapchain_pump();
-        vk_show_pump();
+        if (!s_vk.window_closed) vk_show_pump();
     }
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_PUMP);
-    return s_vk.window_closed ? -1 : 0;
+    return -s_vk.window_closed;
 }
 static int vk_pump_messages_core(void)
 {

@@ -1563,7 +1563,13 @@ int main(int argc, char** argv)
     cellGcmSetFlipCommand(0);
     int presented = 0;
     for (int i = 0; frames == 0 || i < frames; i++) {
-        if (host_backend_pump() < 0) { printf("[host] window closed\n"); break; }
+        const int pump = host_backend_pump();
+        if (pump == -2) {
+            host_backend_shutdown();
+            free(vm_base);
+            return 7;  /* fatal window error, skip readback on a lost device */
+        }
+        if (pump < 0) { printf("[host] window closed\n"); break; }
         /* Re-submit every frame, as a title does: the backend records draws
          * per frame and clears the record when it presents. */
         if (i > 0) submit_frame(do_draw);
