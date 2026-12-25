@@ -235,6 +235,10 @@ static DWORD WINAPI frame_clock(LPVOID)
              * present freely, so the window is not blank during boot. */
             unsigned fc = cellGcm_flip_request_count();
             if (fc != last_flip) {
+                /* Consume the flip this shows, or the next tick takes and
+                 * presents it a second time. One that lands after `fc` was
+                 * read differs from last_flip and is shown on the next pass. */
+                (void)cellGcm_take_flip_pending();
                 present_guest_frame();
                 last_flip = fc;
             } else if (fc == 0) {

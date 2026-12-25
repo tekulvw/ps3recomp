@@ -629,6 +629,11 @@ if(PS3RECOMP_BUILD_TESTS)
         add_test(NAME spinlock_word_width
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spinlock_word_width.py")
+        add_test(NAME frame_clock_present_once
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_frame_clock_present_once.py")
+        set_tests_properties(frame_clock_present_once PROPERTIES
+            TIMEOUT 180 ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
         add_test(NAME spu_byte_permute
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_byte_permute.py")
