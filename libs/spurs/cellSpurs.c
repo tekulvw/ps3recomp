@@ -22,6 +22,7 @@
 #include "../../runtime/memory/vm_watch_hooks.h"   /* pin pages the flag guard protects */
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE policy-module run spans */
 #include "ps3emu/ps3_tprof.h"    /* PS3_TPROF: in-process samples of the SPU workers */
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
@@ -2655,6 +2656,83 @@ static int spurs_dispatch_slot(struct SpursInst* si, struct SpursPmSlot* slot, u
     return 0;
 }
 
+/* Lab only. A process-wide sequence counts returns for just the chosen
+ * workload number, across workers and scheduler restarts. */
+static struct {
+    uint32_t wid, us, every;
+    uint64_t returns, delays;
+} s_return_delay;
+
+static int spurs_delay_number(const char** cursor, char delimiter, uint32_t* out)
+{
+    const char* p = *cursor;
+    uint32_t value = 0;
+    if (*p < '0' || *p > '9') return 0;
+    do {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (value > (UINT32_MAX - digit) / 10) return 0;
+        value = 10 * value + digit;
+    } while (*p >= '0' && *p <= '9');
+    if (*p != delimiter) return 0;
+    *cursor = p + 1;
+    *out = value;
+    return 1;
+}
+
+static void spurs_delay_report(void)
+{
+    fprintf(stderr, "[spurs-return-delay] delays=%llu\n",
+            (unsigned long long)__atomic_load_n(&s_return_delay.delays, __ATOMIC_RELAXED));
+}
+
+static void spurs_delay_init(void)
+{
+    static unsigned once;
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&once, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&once, __ATOMIC_ACQUIRE) != 2) SwitchToThread();
+        return;
+    }
+    const char* p = getenv("PS3RECOMP_SPURS_RETURN_DELAY");
+    if (p) {
+        uint32_t wid, us, every;
+        if (spurs_delay_number(&p, ':', &wid) && wid < CELL_SPURS_MAX_WORKLOAD &&
+            spurs_delay_number(&p, ':', &us) && us &&
+            spurs_delay_number(&p, 0, &every) && every) {
+            s_return_delay.wid = wid;
+            s_return_delay.us = us;
+            s_return_delay.every = every;
+            atexit(spurs_delay_report);
+            fprintf(stderr, "[spurs-return-delay] on wid=%u us=%u every=%u\n", wid, us, every);
+        } else {
+            fprintf(stderr, "[spurs-return-delay] malformed PS3RECOMP_SPURS_RETURN_DELAY, "
+                            "expected workload:microseconds:every, disabled\n");
+        }
+    }
+    __atomic_store_n(&once, 2, __ATOMIC_RELEASE);
+}
+
+static void spurs_delay_return(uint32_t wid)
+{
+    if (!s_return_delay.every || s_return_delay.wid != wid) return;
+    if (__atomic_add_fetch(&s_return_delay.returns, 1, __ATOMIC_RELAXED) % s_return_delay.every) return;
+    const uint32_t us = s_return_delay.us;
+    __atomic_add_fetch(&s_return_delay.delays, 1, __ATOMIC_RELAXED);
+#ifdef _WIN32
+    HANDLE timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+    LARGE_INTEGER due;
+    due.QuadPart = -10LL * us;
+    if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+        WaitForSingleObject(timer, INFINITE);
+    else
+        Sleep(1 + (us - 1) / 1000);
+    if (timer) CloseHandle(timer);
+#else
+    struct timespec left = { us / 1000000, (long)(us % 1000000) * 1000 };
+    while (nanosleep(&left, &left) && errno == EINTR) {}
+#endif
+}
+
 /* Scheduler switches, read once before the instance's threads start (the
  * thread creation orders them before every read):
  *   PS3_NO_SPURS_PM                 the coordinator dispatches nothing;
@@ -2892,6 +2970,7 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         const uint64_t ft_end = ft_t0 ? ps3_ft_now() : 0;
         const int image = slot->image_id;  /* self-dispatch may replace the slot */
         const uint64_t lat_end = lat_t0 ? spurs_lat_now() : 0;
+        spurs_delay_return(slot->wid);  /* PM returned, no scheduler lock held */
         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
         unsigned polls = g_spurs_pm_polls;
         AcquireSRWLockExclusive(&si->lock);
@@ -3044,6 +3123,7 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     memset(si->active, 0, sizeof(si->active));
     memset(si->idle, 0, sizeof(si->idle));
     spurs_sched_options_read();
+    spurs_delay_init();
     if (spurs_lat_stats_on()) spurs_lat_set_sampler(spurs_lat_sample);
     __atomic_store_n(&si->preempt_wid, SPURS_NO_PREEMPT, __ATOMIC_RELEASE);
     if (s_sched_opt.module_poll_preempt) {

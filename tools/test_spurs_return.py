@@ -45,3 +45,24 @@ with tempfile.TemporaryDirectory(prefix='spurs-return-') as tmp:
         assert f' spans={len(spans)} ' in lines[0] and all(len(s) == 6 for s in spans)
         assert any(s[:4] == ['4', '1', '2', '3'] for s in spans)
         assert any(s[:4] == ['2', '1', '1', '4'] for s in spans)
+
+    key = 'PS3RECOMP_SPURS_RETURN_DELAY'
+    for value in (None, '1:30000:2', '16:1:2', '1:0:2', '1:5:0', '1:5:2x', '1:5', '-1:2:3',
+                  '1:4294967296:2', '1:5: 2', '1::2', '1:5:2:'):
+        enabled = value == '1:30000:2'
+        case = env.copy()
+        if value is not None:
+            case[key] = value
+        run = subprocess.run([str(out), 'delay' if enabled else 'disabled'], env=case,
+                             capture_output=True, text=True, timeout=5)
+        assert run.returncode == 0, (value, run.stdout, run.stderr)
+        log = [line for line in run.stderr.splitlines() if line.startswith('[spurs-return-delay]')]
+        if enabled:
+            assert log == ['[spurs-return-delay] on wid=1 us=30000 every=2',
+                           '[spurs-return-delay] delays=2'], log
+            print(*[line for line in run.stdout.splitlines() if line.startswith('delayed')], sep='\n')
+        elif value is None:
+            assert not log, log
+        else:
+            assert len(log) == 1 and 'malformed' in log[0], log
+    print('PASS: return delay off, selective, unlocked, malformed and exit totals')

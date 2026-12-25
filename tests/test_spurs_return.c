@@ -44,8 +44,20 @@ static unsigned busy(unsigned wid)
     return __atomic_load_n(vm_base + EA + SPURS_WKL_CURCONT + wid, __ATOMIC_ACQUIRE);
 }
 
+static atomic_uint visits[2];
+static uint64_t returned[2];
+
 static void policy(spu_context* c)
 {
+    if (!strcmp(mode, "delay") || !strcmp(mode, "disabled")) {
+        unsigned wid = spu_ls_read32(c, 0x1DC);
+        assert(wid < 2 && busy(wid));
+        returned[wid] = ps3_ft_now();
+        atomic_fetch_add(&visits[wid], 1);
+        c->pc = SPURS_PM_EXIT_TO_KERNEL_LS;
+        spu_indirect_branch(c);
+        return;
+    }
     atomic_store(&entered, 1);
     while (!atomic_load(&gate)) Sleep(1);
     if (!strcmp(mode, "return") || !strcmp(mode, "next")) {
@@ -75,12 +87,58 @@ static void add(unsigned id)
     assert(vm_read32(0x8000) == id);
 }
 
+static void dispatch(unsigned wid)
+{
+    unsigned n = atomic_load(&visits[wid]);
+    assert(!cellSpursReadyCountStore((CellSpurs*)EA, wid, 1));
+    while (atomic_load(&visits[wid]) == n) Sleep(1);
+}
+
+static uint64_t wait_idle(unsigned wid)
+{
+    while (busy(wid)) Sleep(1);
+    return (ps3_ft_now() - returned[wid]) / 1000;
+}
+
+static void check_delay(int enabled)
+{
+    assert(!cellSpursInitialize((CellSpurs*)EA, 2, 0, 0, 0));
+    add(0);
+    add(1);
+    for (unsigned i = 1; i <= 4; ++i) {
+        dispatch(1);
+        if (enabled && !(i % 2)) {
+            /* Start a second worker only once the delay has begun. If the
+             * first held the scheduler lock, busy(1) would already be zero
+             * by the time workload 0 could return. */
+            while (__atomic_load_n(&s_return_delay.delays, __ATOMIC_RELAXED) < i / 2) Sleep(1);
+            dispatch(0);
+            assert(wait_idle(0) < 20000 && busy(1));
+            uint64_t us = wait_idle(1);
+            assert(us >= 30000);
+            printf("delayed return %u: %llu us, other worker completed\n", i, (unsigned long long)us);
+        } else {
+            assert(wait_idle(1) < 20000);
+            dispatch(0);
+            assert(wait_idle(0) < 20000);
+        }
+    }
+    assert(!cellSpursFinalize((CellSpurs*)EA));
+    /* Starting another scheduler must not reset statistics or log twice. */
+    assert(!cellSpursInitialize((CellSpurs*)EA, 1, 0, 0, 0));
+    assert(!cellSpursFinalize((CellSpurs*)EA));
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 2);
     mode = argv[1];
     vm_base = calloc(1, ppu_vm_size);
     assert(vm_base);
+    if (!strcmp(mode, "delay") || !strcmp(mode, "disabled")) {
+        check_delay(!strcmp(mode, "delay"));
+        return 0;
+    }
     int tracing = strcmp(mode, "off") != 0;
     assert(PS3_FT_ON() == tracing);
     if (tracing) {
