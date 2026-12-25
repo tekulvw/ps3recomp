@@ -17,9 +17,10 @@ void cellGcm_fifo_kick_notify(void) {}
 void cellGcm_rsx_consumer_begin(void) {}
 void cellGcm_rsx_consumer_end(void) {}
 
-static SDL_Event event;
+static SDL_Event event, next_event;
 static int closed, width = 640, variable;
-static VkResult acquire_result, create_result, present_result;
+static VkResult acquire_result, create_result, present_result, support_result, idle_result;
+static int no_formats;
 static unsigned presents, surfaces, submissions;
 static int surface_fails, fail_semaphore, unsupported, timeouts;
 static unsigned replacements;
@@ -31,7 +32,8 @@ int SDL_PollEvent(SDL_Event* e)
 {
     if (!event.type) return 0;
     *e = event;
-    event.type = 0;
+    if (next_event.type) { event = next_event; next_event.type = 0; }
+    else event.type = 0;
     return 1;
 }
 Uint32 SDL_GetWindowID(SDL_Window* w) { return 1; }
@@ -47,7 +49,7 @@ SDL_bool SDL_Vulkan_CreateSurface(SDL_Window* w, VkInstance i, VkSurfaceKHR* s)
     return SDL_TRUE;
 }
 
-static VkResult idle(VkDevice d) { waits++; return VK_SUCCESS; }
+static VkResult idle(VkDevice d) { waits++; return idle_result; }
 static VkResult caps(VkPhysicalDevice d, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR* c)
 {
     assert(pthread_equal(owner, pthread_self()));
@@ -59,6 +61,7 @@ static VkResult caps(VkPhysicalDevice d, VkSurfaceKHR s, VkSurfaceCapabilitiesKH
 }
 static VkResult formats(VkPhysicalDevice d, VkSurfaceKHR s, u32* n, VkSurfaceFormatKHR* f)
 {
+    if (no_formats) { *n = 0; return VK_SUCCESS; }
     *n = 1;
     if (f) *f = (VkSurfaceFormatKHR){ .format = VK_FORMAT_B8G8R8A8_UNORM };
     return VK_SUCCESS;
@@ -119,7 +122,7 @@ static void destroy_surface(VkInstance i, VkSurfaceKHR s, const VkAllocationCall
 static VkResult support(VkPhysicalDevice d, u32 family, VkSurfaceKHR s, VkBool32* ok)
 {
     *ok = !unsupported;
-    return VK_SUCCESS;
+    return support_result;
 }
 static VkResult reset_cmd(VkCommandBuffer cb, VkCommandBufferResetFlags f) { return VK_SUCCESS; }
 static VkResult begin(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) { return VK_SUCCESS; }
@@ -239,6 +242,58 @@ int main(int argc, char** argv)
         puts("PASS changed reasons and 100 ms retry interval");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "formats")) {
+        simulated_ms = 1000;
+        no_formats = 1;
+        lose();
+        assert(!live);
+        /* A TV reconnects on the retry at the visible failure limit. */
+        for (int i = 1; i < 300; i++) {
+            simulated_ms += 100;
+            assert(!rsx_vulkan_backend_pump_messages() && !live);
+        }
+        no_formats = 0;
+        simulated_ms += 100;
+        assert(!rsx_vulkan_backend_pump_messages() && live);
+        acquire_result = VK_SUCCESS;
+        vk_present_window();
+        assert(presents == 1);
+        /* A later outage gets a fresh budget, shared across failure types.
+         * Long interruptions must contribute no time. */
+        idle_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+        lose();
+        assert(live);
+        idle_result = VK_SUCCESS;
+        simulated_ms += 10000;
+        create_result = VK_ERROR_FEATURE_NOT_PRESENT;
+        assert(!rsx_vulkan_backend_pump_messages() && !live);
+        event.window = (SDL_WindowEvent){ .type = SDL_WINDOWEVENT, .windowID = 1, .event = SDL_WINDOWEVENT_MINIMIZED };
+        assert(!rsx_vulkan_backend_pump_messages());
+        simulated_ms += 90000;
+        event.window.event = SDL_WINDOWEVENT_RESTORED;
+        event.type = SDL_WINDOWEVENT;
+        assert(!rsx_vulkan_backend_pump_messages());
+        simulated_ms += 10000;
+        create_result = VK_ERROR_INITIALIZATION_FAILED;
+        assert(!rsx_vulkan_backend_pump_messages());
+        width = 0;
+        simulated_ms += 100;
+        assert(!rsx_vulkan_backend_pump_messages());
+        simulated_ms += 90000;
+        width = 640;
+        assert(!rsx_vulkan_backend_pump_messages());
+        /* Hide and restore may both be queued when pumping resumes. */
+        event.window = (SDL_WindowEvent){ .type = SDL_WINDOWEVENT, .windowID = 1, .event = SDL_WINDOWEVENT_HIDDEN };
+        next_event.window = (SDL_WindowEvent){ .type = SDL_WINDOWEVENT, .windowID = 1, .event = SDL_WINDOWEVENT_SHOWN };
+        simulated_ms += 90000;
+        assert(!rsx_vulkan_backend_pump_messages());
+        simulated_ms += 9899;
+        assert(!rsx_vulkan_backend_pump_messages());
+        simulated_ms += 101;
+        assert(rsx_vulkan_backend_pump_messages() == -2);
+        puts("PASS transient empty formats, visible time, pauses and budget reset");
+        return 0;
+    }
     if (argc > 1) {
         simulated_ms = 1000;
         surface_fails = !strcmp(argv[1], "surface");
@@ -254,12 +309,12 @@ int main(int argc, char** argv)
         assert(!closed && acquires == 2);
         if (acquire_result == VK_ERROR_SURFACE_LOST_KHR) {
             width = 0;
-            for (int i = 0; i < 40; ++i) {
+            for (int i = 0; i < 400; ++i) {
                 assert(!rsx_vulkan_backend_pump_messages() && !replacements);
                 simulated_ms += 100;
             }
             width = 640;
-            for (int i = 0; i < 30; ++i) {
+            for (int i = 0; i < 300; ++i) {
                 assert(!rsx_vulkan_backend_pump_messages() && replacements == i + 1 && !closed);
                 simulated_ms += 100;
             }
@@ -269,7 +324,7 @@ int main(int argc, char** argv)
         assert(rsx_vulkan_backend_pump_messages() == -2 && creates == attempts);
         vk_window_drop(NULL);  /* as with close, teardown belongs to the host */
         assert(closed == 1 && !live && !semaphores);
-        printf("PASS permanent %s failure ends the session\n", argv[1]);
+        printf("PASS fatal recovery case %s ends the session\n", argv[1]);
         return 0;
     }
 
@@ -337,8 +392,12 @@ int main(int argc, char** argv)
     simulated_ms += 100;
     assert(!rsx_vulkan_backend_pump_messages() && !closed && !live);
     unsupported = 0;
+    support_result = VK_ERROR_FORMAT_NOT_SUPPORTED;
     simulated_ms += 100;
-    assert(!rsx_vulkan_backend_pump_messages() && replacements == 3 && live);
+    assert(!rsx_vulkan_backend_pump_messages() && !closed && !live);
+    support_result = VK_SUCCESS;
+    simulated_ms += 100;
+    assert(!rsx_vulkan_backend_pump_messages() && replacements == 4 && live);
     acquire_result = VK_SUCCESS;
     vk_present_window();
     assert(presents == 5);
