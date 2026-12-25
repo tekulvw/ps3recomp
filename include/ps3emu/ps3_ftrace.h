@@ -65,6 +65,23 @@ enum ps3_ft_kind {
                               * dispatch to the next job's or the end of the policy-module run */
     PS3_FT_FLIP_TICK   = 16, /* instant: a flip the RSX executed completes on the beat */
     PS3_FT_FLIP_DONE   = 17, /* instant: that completion delivered to the guest (status DONE, handler) */
+    /* PS3_FTRACE_RELEASE=1. Instant events, same clock, window and cap. */
+    PS3_FT_RELEASE_SEEN = 18, /* who = release serial, a = EA, b = value / report argument */
+    PS3_FT_RELEASE_HELD = 19, /* serial, method, FIFO get */
+    PS3_FT_RELEASE_PUBLISH = 20, /* serial, reason, FIFO get before write */
+    PS3_FT_RELEASE_LINE = 21, /* serial, line EA, explicit kick hook about to run */
+    PS3_FT_REQUEST_LINE = 22, /* instance, line EA, 0 coherence watch / 1 commit hook */
+    PS3_FT_COORD = 23,        /* instance, pass, wait result */
+    PS3_FT_DISPATCH = 24,     /* lane, workload, coordinator pass (0 for worker admission) */
+    PS3_FT_ENTER = 25,        /* same tuple at policy entry */
+};
+
+enum ps3_ft_release_reason {
+    PS3_FT_DIRECT, PS3_FT_BRANCH, PS3_FT_WINDOW, PS3_FT_ORDER, PS3_FT_PASS_END, PS3_FT_FULL,
+    PS3_FT_COPY_JUMP, PS3_FT_COPY_PUT
+};
+enum ps3_ft_coord_result {
+    PS3_FT_KICK, PS3_FT_WAKE, PS3_FT_TIMEOUT, PS3_FT_POLL, PS3_FT_WAIT_ERROR
 };
 
 #if defined(_MSC_VER)
@@ -79,7 +96,7 @@ enum { PS3_FT_TIDS = 256, PS3_FT_LANES = 32 };
 
 typedef struct {
     int on;              /* 0 unknown, 1 initialising, 2 recording, 3 off/done */
-    int dumped;
+    int dumped, release_on;
     uint32_t n, cap, dropped;
     uint64_t base, start, end, min, merge;
     ps3_ft_rec* buf;
@@ -109,6 +126,7 @@ static inline void ps3_ft_dump(void)
     ps3_ft_state* s = &g_ps3_ft;
     if (__atomic_exchange_n(&s->dumped, 1, __ATOMIC_ACQ_REL)) return;
     __atomic_store_n(&s->on, 3, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->release_on, 0, __ATOMIC_RELEASE);
     /* Close the open usleep runs; their threads may still be in them. */
     for (uint32_t t = 0; t < PS3_FT_TIDS; t++) {
         if (!s->us[t].n) continue;
@@ -181,6 +199,9 @@ static inline int ps3_ft_init(void)
                 s->end = s->start + (uint64_t)(secs * 1e9);
                 atexit(ps3_ft_dump_atexit);
                 fprintf(stderr, "[ftrace] recording %.1f s from t=%.1f s into %s\n", secs, start, s->path);
+                const char* release = getenv("PS3_FTRACE_RELEASE");
+                if (release && !strcmp(release, "1"))
+                    __atomic_store_n(&s->release_on, 1, __ATOMIC_RELEASE);
                 on = 2;
             }
         }
@@ -212,6 +233,21 @@ static inline void ps3_ft_span(int kind, uint32_t who, uint32_t a, uint32_t b,
     if (i >= s->cap) { __atomic_fetch_add(&s->dropped, 1, __ATOMIC_RELAXED); return; }
     ps3_ft_rec r = { t0, t1, a, b, who, (uint32_t)kind };
     s->buf[i] = r;
+}
+
+/* Existing drain and scheduler hooks initialise the timeline. Never trigger
+ * file IO from a coherence callback under the lock-line lock. */
+static inline int ps3_ft_release_on(void)
+{
+    return __builtin_expect(__atomic_load_n(&g_ps3_ft.release_on, __ATOMIC_ACQUIRE), 0);
+}
+
+static inline void ps3_ft_release_event(int kind, uint32_t who, uint32_t a, uint32_t b)
+{
+    if (!ps3_ft_release_on()) return;
+    const uint64_t t = ps3_ft_now();
+    if (t >= g_ps3_ft.start && t <= g_ps3_ft.end)
+        ps3_ft_span(kind, who, a, b, t, t);
 }
 
 /* sys_timer_usleep polls come tens of thousands a second; consecutive sleeps of

@@ -476,6 +476,7 @@ struct SpursPmSlot {
     uint64_t lat_dispatch_ns, lat_idle_ns;
     /* SPURS_WORKER_SPIN_*: the worker is looking for work instead of sleeping */
     int spinning;
+    u32 trace_pass; /* PS3_FTRACE_RELEASE, handed off under the instance lock */
 };
 static struct SpursInst {
     u32 ea, nspus;
@@ -532,6 +533,7 @@ static void spurs_line_committed(uint32_t line)
             ((ea & ~127u) == line || ((ea + 0x80u) & ~127u) == line || ((ea + 0xD6Cu) & ~127u) == line))
             spurs_diag_line_commit(si, ea);
         if (!ea || (ea & ~127u) != line || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE)) continue;
+        ps3_ft_release_event(PS3_FT_REQUEST_LINE, (u32)i, line, 1);
         if (g_spurs_lat.stats) spurs_lat_kick((unsigned)i);
         if (g_spurs_lat.kick_if_sleeping) { spurs_coordinator_kick(si); continue; }
         __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
@@ -557,6 +559,8 @@ static void spurs_request_line_written(void* opaque)
 {
     struct SpursInst* si = (struct SpursInst*)opaque;
     if (t_spurs_scheduler_write) return;
+    if (ps3_ft_release_on())
+        ps3_ft_release_event(PS3_FT_REQUEST_LINE, (u32)(si - s_inst), si->ea & ~127u, 0);
     if (g_spurs_lat.stats) spurs_lat_kick((unsigned)(si - s_inst));
     if (g_spurs_lat.kick_if_sleeping) { spurs_coordinator_kick(si); return; }
     /* A pending kick has its wake already: the coordinator either sleeps
@@ -2765,6 +2769,13 @@ static u32 spurs_ft_lane(const struct SpursInst* si, u32 spu_num)
     return (u32)(si - s_inst) * 8u + spu_num;
 }
 
+static inline void spurs_trace_dispatch(struct SpursInst* si, struct SpursPmSlot* slot, u32 pass)
+{
+    if (!ps3_ft_release_on()) return;
+    slot->trace_pass = pass;
+    ps3_ft_release_event(PS3_FT_DISPATCH, spurs_ft_lane(si, slot->spu_num), slot->wid, pass);
+}
+
 /* Whether any workload of the instance asks for an SPU: a cheap, unlocked
  * signature of its ready counts and signal bits (0 = nothing requested). A
  * hint only; spurs_dispatch_slot decides under the locks. Workload flags are
@@ -2810,6 +2821,7 @@ static void spurs_worker_spin(struct SpursInst* si, struct SpursPmSlot* slot)
                 const int got = spurs_dispatch_slot(si, slot, si->ea, vm_read32(si->ea + SPURS_WKL_ENABLED),
                                                     s_sched_opt.target_mode);
                 ReleaseSRWLockExclusive(&s_workload_registry_lock);
+                if (got) spurs_trace_dispatch(si, slot, 0);
                 if (got && g_spurs_lat.stats) {
                     spurs_lat_count_dispatch(1);
                     spurs_lat_record(SPURS_LAT_SPIN_FOUND, spurs_lat_now() - t0);
@@ -2887,6 +2899,8 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         }
         const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         const uint64_t diag_t0 = s_diag_on > 0 ? ps3_ft_now() : 0;
+        if (ft_t0 && ps3_ft_release_on())
+            ps3_ft_span(PS3_FT_ENTER, lane, slot->wid, slot->trace_pass, ft_t0, ft_t0);
         const int pm_rc = spu_run_policy_module_native(slot->native, slot->fn, slot->image_id, slot->pm,
                               slot->pm_size, slot->data, slot->wid, slot->ea, slot->spu_num);
         if (ft_t0) {
@@ -2925,9 +2939,10 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
          * chain and returns then continues without two thread wakes. */
         if (s_sched_opt.self_dispatch && !si->stopping && !s_sched_opt.disabled) {
             AcquireSRWLockExclusive(&s_workload_registry_lock);
-            if (spurs_dispatch_slot(si, slot, si->ea, vm_read32(si->ea + SPURS_WKL_ENABLED), s_sched_opt.target_mode) &&
-                g_spurs_lat.stats)
-                spurs_lat_count_dispatch(1);
+            if (spurs_dispatch_slot(si, slot, si->ea, vm_read32(si->ea + SPURS_WKL_ENABLED), s_sched_opt.target_mode)) {
+                spurs_trace_dispatch(si, slot, 0);
+                if (g_spurs_lat.stats) spurs_lat_count_dispatch(1);
+            }
             ReleaseSRWLockExclusive(&s_workload_registry_lock);
         }
         WakeAllConditionVariable(&si->wake);   /* the coordinator: contention changed */
@@ -2950,6 +2965,12 @@ static int spurs_ready_requests(u32 ea, u32 wid, u32 ready, u32 active, int targ
     return ready != 0 && requested > active;
 }
 
+static inline u32 spurs_coord_wait(struct SpursInst* si)
+{
+    if (SleepConditionVariableSRW(&si->wake, &si->lock, 1, 0)) return PS3_FT_WAKE;
+    return ps3_ft_release_on() && GetLastError() != ERROR_TIMEOUT ? PS3_FT_WAIT_ERROR : PS3_FT_TIMEOUT;
+}
+
 static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 {
     struct SpursInst* si = (struct SpursInst*)p;
@@ -2958,9 +2979,11 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
     t_spurs_scheduler_write = 1;   /* every write this thread makes is bookkeeping */
     AcquireSRWLockExclusive(&si->lock);
     while (!si->stopping) {
+        u32 result = PS3_FT_KICK;
         if (__atomic_exchange_n(&si->kick, 0, __ATOMIC_ACQ_REL)) {
             /* an SPU raised a request during the last pass: scan again now */
         } else if (poll_us > 0 && poll_us < 1000) {
+            result = PS3_FT_POLL;
             ReleaseSRWLockExclusive(&si->lock);
 #ifdef _WIN32
             Sleep(0);
@@ -2973,13 +2996,15 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             /* say we sleep, then look for a kick published before that */
             __atomic_store_n(&si->coord_sleeping, 1, __ATOMIC_SEQ_CST);
             if (!__atomic_exchange_n(&si->kick, 0, __ATOMIC_SEQ_CST))
-                SleepConditionVariableSRW(&si->wake, &si->lock, 1, 0);
+                result = spurs_coord_wait(si);
             __atomic_store_n(&si->coord_sleeping, 0, __ATOMIC_SEQ_CST);
         } else {
-            SleepConditionVariableSRW(&si->wake, &si->lock, 1, 0);
+            result = spurs_coord_wait(si);
         }
         if (si->stopping) break;
         if (disabled) continue;
+        if (ps3_ft_release_on())
+            ps3_ft_release_event(PS3_FT_COORD, (u32)(si - s_inst), si->pass_no + 1u, result);
         u32 ea = si->ea;
         AcquireSRWLockExclusive(&s_workload_registry_lock);
         si->pass_no++;
@@ -2999,6 +3024,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             if (slot->busy) continue;
             if (spin_first && (k < si->nspus) != (__atomic_load_n(&slot->spinning, __ATOMIC_ACQUIRE) != 0)) continue;
             if (spurs_dispatch_slot(si, slot, ea, enabled, target_mode)) {
+                spurs_trace_dispatch(si, slot, si->pass_no);
                 if (g_spurs_lat.stats) spurs_lat_count_dispatch(0);
                 WakeConditionVariable(&slot->wake);   /* only the worker that has work */
             }

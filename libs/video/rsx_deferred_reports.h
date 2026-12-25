@@ -24,6 +24,7 @@ typedef struct rsx_deferred_report {
  uint64_t enqueued_ns,issued_ns; /* diagnostic clock (RSX_ENGINE_PHASES); 0 when off */
  uint32_t ea,argument,context,index,main_memory,operation; /* 0 report;1 label;2 completion receipt only */
  uint32_t early; /* guest effect already applied at its stream position */
+ uint32_t trace_id; /* PS3_FTRACE_RELEASE serial, carried through both queues */
 } rsx_deferred_report;
 typedef struct rsx_deferred_report_queue {
  rsx_deferred_report records[RSX_DEFERRED_REPORT_STORAGE];
