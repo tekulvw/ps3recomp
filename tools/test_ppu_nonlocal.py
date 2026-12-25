@@ -58,6 +58,10 @@ extern "C" uint64_t vm_read64(uint64_t p){assert(p+8<=sizeof(memory));uint64_t v
 extern "C" uint32_t vm_read32(uint64_t p){assert(p+4<=sizeof(memory));uint32_t v=0;for(int i=0;i<4;i++)v=v*256+memory[p+i];return v;}
 extern "C" void vm_write64(uint64_t p,uint64_t v){assert(p+8<=sizeof(memory));for(int i=7;i>=0;i--){memory[p+i]=v;v>>=8;}}
 extern "C" void vm_write32(uint64_t p,uint32_t v){assert(p+4<=sizeof(memory));for(int i=3;i>=0;i--){memory[p+i]=v;v>>=8;}}
+// The raw-store coherency gate (ppu_recomp.h): no SPU ever reserves a line here.
+static const int coh_armed=0;
+extern "C" { const int* const g_spu_coh_armed=&coh_armed; const unsigned char* const g_spu_coh_bitmap=nullptr;
+             void vm_write_raw(uint64_t,const void*,uint32_t){std::abort();} }
 static const char* mode;
 static int depth, callbacks, bad_fallthrough;
 static uint64_t outer_buffer;

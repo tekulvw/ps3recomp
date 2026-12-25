@@ -262,15 +262,38 @@ extern uint8_t* vm_base;
 #define VM_RAW_LD(T, ea) ({ const uint8_t* _p = vm_base + (uint32_t)(ea); T _v; \
     if (!((uintptr_t)_p & (sizeof(T) - 1))) _v = __atomic_load_n((const T*)_p, __ATOMIC_RELAXED); \
     else memcpy(&_v, _p, sizeof(T)); _v; })
-#define VM_RAW_ST(T, ea, val) do { uint8_t* _p = vm_base + (uint32_t)(ea); T _v = (val); \
+/* Raw stores (byte-reversed, vector element, vector, unaligned vector and dcbz)
+ * are guest stores like any other. On a 128-byte line an SPU has reserved or
+ * watches -- the runtime's coherency bitmap marks it -- they go through
+ * vm_write_raw, the same reservation-ending path the vm_write* stores take, so
+ * an SPU PUTLLC over a line a raw store touched fails as on Cell. Elsewhere
+ * they stay the inline store: the test is one relaxed load until an SPU first
+ * reserves a line, then one bitmap bit per end. */
+extern const unsigned char* const g_spu_coh_bitmap;
+extern const int* const g_spu_coh_armed;
+void vm_write_raw(uint64_t ea, const void* src, uint32_t n);   /* src NULL: zeros */
+static inline int vm_raw_st_marked(uint32_t ea, uint32_t n) {
+    if (__builtin_expect(!__atomic_load_n(g_spu_coh_armed, __ATOMIC_RELAXED), 1)) return 0;
+    const uint32_t f = ea >> 7, l = (ea + n - 1u) >> 7;
+    return ((__atomic_load_n(g_spu_coh_bitmap + (f >> 3), __ATOMIC_RELAXED) >> (f & 7)) |
+            (__atomic_load_n(g_spu_coh_bitmap + (l >> 3), __ATOMIC_RELAXED) >> (l & 7))) & 1u; }
+#define VM_RAW_ST(T, ea, val) do { const uint32_t _ea = (uint32_t)(ea); T _v = (val); \
+    if (__builtin_expect(vm_raw_st_marked(_ea, sizeof(T)), 0)) { vm_write_raw(_ea, &_v, sizeof(T)); break; } \
+    uint8_t* _p = vm_base + _ea; \
     if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
     else memcpy(_p, &_v, sizeof(T)); } while (0)
 static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
     memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
-static inline void vm_raw_st16(uint64_t ea, const void* src) {
+static inline void vm_raw_st16(uint64_t ea, const void* src) {   /* quadword-aligned */
+    if (__builtin_expect(vm_raw_st_marked((uint32_t)ea, 16), 0)) { vm_write_raw(ea, src, 16); return; }
     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
     VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
+/* n bytes (src NULL: zeros) inside one quadword or one line: stvlx/stvrx, dcbz. */
+static inline void vm_raw_st_bytes(uint64_t ea, const void* src, uint32_t n) {
+    if (!n) return;
+    if (__builtin_expect(vm_raw_st_marked((uint32_t)ea, n), 0)) { vm_write_raw(ea, src, n); return; }
+    if (src) memcpy(vm_base + (uint32_t)ea, src, n); else memset(vm_base + (uint32_t)ea, 0, n); }
 extern int      vm_inline_ok;
 extern uint32_t ppu_vm_size;
 extern uint32_t ppu_hle_inject_base;
@@ -2691,13 +2714,14 @@ class PPULifter:
         if mn in ("stvlx", "stvlxl", "stvrx", "stvrxl"):
             vs = int(ops[0][1:]) if ops[0].startswith("v") else _reg_idx(ops[0])
             ra, rb = _reg_idx(ops[1]), _reg_idx(ops[2])
+            # One contiguous byte run: stvlx stores vS[0 .. 16-sh) at EA, stvrx
+            # stores vS[16-sh .. 16) at EA's quadword (nothing when sh is 0).
             if mn.startswith("stvl"):
-                loop = "for (uint32_t i = 0; i < 16u - sh; i++) m[sh + i] = s[i];"
+                store = "vm_raw_st_bytes(ea, s, 16u - sh);"
             else:
-                loop = "for (uint32_t i = 16u - sh; i < 16u; i++) m[i - (16u - sh)] = s[i];"
+                store = "vm_raw_st_bytes(ea & ~0xFULL, s + (16u - sh), sh);"
             return (f"{{ uint64_t ea = {_xea(ra, rb)}; uint32_t sh = (uint32_t)(ea & 0xF); "
-                    f"uint8_t* m = vm_base + (uint32_t)(ea & ~0xFULL); "
-                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {loop} }}")
+                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {store} }}")
 
         if mn == "lwaux":
             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
@@ -2802,7 +2826,7 @@ class PPULifter:
             ra = _reg_idx(ops[0])
             rb = _reg_idx(ops[1])
             return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0x7FULL; "
-                    f"memset(vm_base + (uint32_t)ea, 0, 128); }}")
+                    f"vm_raw_st_bytes(ea, NULL, 128); }}")
 
         if mn in ("dcbt", "dcbtst", "dcbf", "dcbst", "dcba", "icbi"):
             return f"/* {mn}: cache hint, no-op */;"
