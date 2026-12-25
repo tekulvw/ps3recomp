@@ -17,7 +17,13 @@
  * past the compared ones, are not seen.
  *
  * With RSX_ENGINE_VTX_PROBE_WATCH=1 the first reported memory input becomes
- * the write watch, which names its writer when it happens again. Included
+ * the write watch, which names its writer when it happens again.
+ *
+ * RSX_ENGINE_FLASH_START=<file> keeps the probe idle until that file exists,
+ * so menus and loading use none of the lines; RSX_ENGINE_FLASH_LINES=<n> sets
+ * how many there are (4000), after which draws are no longer compared. Mixed
+ * products, wrong reuse and split instance reads each have as many lines of
+ * their own; harmless drift and reuse stop at 96. Included
  * from rsx_draw_engine.c; nothing is allocated or compared while it is off. */
 enum {
     FLASH_VC = 0, FLASH_FC = FLASH_VC + RSX_DSP_NUM_CONSTANTS, FLASH_MAX_FC = 128,
@@ -46,6 +52,7 @@ static int s_flash_on = -1;
 static flash_item* s_flash_items;
 static flash_pending* s_flash_pending;
 static u32 s_flash_frame = 1, s_flash_used, s_flash_lines, s_flash_draw, s_flash_full;
+static u32 s_flash_line_max = FLASH_LINES;
 
 static struct {
     unsigned long long checks[2], drift[2], mixed[2], uploads, reuse, stale, wrong, dropped;
@@ -55,10 +62,22 @@ static struct {
     u32 min_id, max_id, blend;
     u64 fp;
 } s_flash;
+static unsigned long long eng_flash_ms(void);
 static int eng_flash_on(void)
 {
     if (s_flash_on < 0) {
         const char* e = getenv("RSX_ENGINE_FLASH_PROBE");
+        const char* start = getenv("RSX_ENGINE_FLASH_START");
+        if (e && *e && strcmp(e, "0") && start && *start) {
+            /* Looked for at every 4096th draw: a few times a second. */
+            static u32 asked;
+            FILE* f = asked++ & 4095u ? NULL : fopen(start, "rb");
+            if (!f) return 0;
+            fclose(f);
+        }
+        const char* lines = getenv("RSX_ENGINE_FLASH_LINES");
+        const unsigned long max = lines ? strtoul(lines, NULL, 10) : 0;
+        s_flash_line_max = max && max <= 10000000ul ? (u32)max : FLASH_LINES;
         s_flash_on = !e || !*e || !strcmp(e, "0") ? 0 : !strcmp(e, "all") ? 2 : 1;
         if (s_flash_on) {
             s_flash_items = (flash_item*)calloc(FLASH_ITEMS, sizeof *s_flash_items);
@@ -68,7 +87,7 @@ static int eng_flash_on(void)
                 free(s_flash_pending);
                 s_flash_on = 0;
             }
-            fprintf(stderr, "[flash probe] %s\n", s_flash_on ? "on" : "off: no memory");
+            fprintf(stderr, "[flash probe] %s, %llu, up to %u lines\n", s_flash_on ? "on" : "off: no memory", eng_flash_ms(), s_flash_line_max);
         }
     }
     return s_flash_on;
@@ -107,8 +126,8 @@ static u64 eng_flash_mix(u64 h, const void* data, u32 bytes)
 }
 static int eng_flash_line(void)
 {
-    if (s_flash_lines >= FLASH_LINES) return 0;
-    if (++s_flash_lines == FLASH_LINES) fprintf(stderr, "[flash probe] last line: limit reached\n");
+    if (s_flash_lines >= s_flash_line_max) return 0;
+    if (++s_flash_lines == s_flash_line_max) fprintf(stderr, "[flash probe] last line: limit reached\n");
     return 1;
 }
 /* Keep evidence of drift and stale reuse independent of the transient
@@ -145,7 +164,7 @@ static void eng_flash_product(const eng_fp_memo* m, int hash, int cached,
             memcmp(expected.values, g.fp_constants.values, expected.count * 16u)));
     }
     if (mixed) s_flash.mixed[hash]++;
-    if (s_flash.events[hash]++ < 96)
+    if (s_flash.events[hash]++ < 96 || (mixed && s_flash.mixed[hash] <= s_flash_line_max))
         fprintf(stderr, "[flash probe] t=%llu picture %u fp-drift %s program=%08X copy=%016llx "
                 "cached=%d mixed=%d count=%llu\n", eng_flash_ms(), s_flash_frame,
                 hash ? "hash" : "constants", rsx_dsp_reg(&g.rsx, 0x08E4),
@@ -271,7 +290,7 @@ static flash_sample s_arrays[16], s_textures[16];
 
 static int eng_flash_geometry(void)
 {
-    return s_flash_on > 0 && s_flash_lines < FLASH_LINES && !dc.n_immediate && !dc.inl_bytes &&
+    return s_flash_on > 0 && s_flash_lines < s_flash_line_max && !dc.n_immediate && !dc.inl_bytes &&
            (s_flash_on == 2 || (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u));
 }
 
@@ -332,7 +351,7 @@ void rsx_draw_engine_flash_upload(const u8* vs, u32 vs_bytes, const u32* mask,
         int wrong = missing || eng_flash_vs_hash(vs, vs_bytes, used) !=
                                eng_flash_vs_hash(g.vp_cb, ENG_VP_CB_BYTES, used);
         if (wrong) s_flash.wrong++;
-        if (s_flash.events[2]++ < 96)
+        if (s_flash.events[2]++ < 96 || (wrong && s_flash.wrong <= s_flash_line_max))
             fprintf(stderr, "[flash probe] t=%llu picture %u fp %016llx arena-after-skip "
                     "wrong=%d missing=%d vs=%016llx count=%llu\n", eng_flash_ms(), s_flash_frame,
                     (unsigned long long)s_flash.fp, wrong, missing, (unsigned long long)vh, s_flash.stale);
@@ -356,7 +375,7 @@ static void eng_flash_instances(u32 a, const u8* values, u32 stride,
         const u32 record = refs[i].vertex_id / frequency;
         if (record != refs[i - 1].vertex_id / frequency) continue;
         s_flash.splits++;
-        if (s_flash.events[3]++ < 96)
+        if (s_flash.events[3]++ < 96 || s_flash.splits <= s_flash_line_max)
             fprintf(stderr, "[flash probe] t=%llu picture %u fp %016llx draw %u instance-split "
                     "a%u record=%u ids=%u,%u count=%llu\n", eng_flash_ms(), s_flash_frame,
                     (unsigned long long)s_flash.fp, s_flash_draw, a, record, refs[i - 1].vertex_id,
