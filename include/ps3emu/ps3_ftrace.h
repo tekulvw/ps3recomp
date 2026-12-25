@@ -34,6 +34,8 @@
 #  include <windows.h>
 #else
 #  include <time.h>
+#  include <pthread.h>
+#  include <sched.h>
 #endif
 
 #ifdef __cplusplus
@@ -79,7 +81,15 @@ enum { PS3_FT_TIDS = 256, PS3_FT_LANES = 32 };
 
 typedef struct {
     int on;              /* 0 unknown, 1 initialising, 2 recording, 3 off/done */
-    int dumped;
+    int active, started, joined;
+#ifdef _WIN32
+    HANDLE writer, wake;
+#else
+    pthread_t writer;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    int requested;
+#endif
     uint32_t n, cap, dropped;
     uint64_t base, start, end, min, merge;
     ps3_ft_rec* buf;
@@ -104,11 +114,18 @@ static inline uint64_t ps3_ft_now(void)
 #endif
 }
 
-static inline void ps3_ft_dump(void)
+static inline void ps3_ft_write(void)
 {
     ps3_ft_state* s = &g_ps3_ft;
-    if (__atomic_exchange_n(&s->dumped, 1, __ATOMIC_ACQ_REL)) return;
-    __atomic_store_n(&s->on, 3, __ATOMIC_RELEASE);
+    /* A hook can have reserved a span without filling it yet. Only the
+     * writer (or the exit fallback) waits for outstanding producers. */
+    while (__atomic_load_n(&s->active, __ATOMIC_SEQ_CST)) {
+#ifdef _WIN32
+        Sleep(0);
+#else
+        sched_yield();
+#endif
+    }
     /* Close the open usleep runs; their threads may still be in them. */
     for (uint32_t t = 0; t < PS3_FT_TIDS; t++) {
         if (!s->us[t].n) continue;
@@ -139,7 +156,6 @@ static inline void ps3_ft_dump(void)
         if (s->names[t][0]) fprintf(f, "T %u %s\n", t, s->names[t]);
     for (uint32_t i = 0; i < n; i++) {
         const ps3_ft_rec* r = &s->buf[i];
-        if (!r->kind) continue;   /* claimed but never filled: a writer raced the dump */
         fprintf(f, "%u %u %x %x %.3f %.3f\n", r->kind, r->who, r->a, r->b,
                 (double)(r->t0 - s->base) / 1e3, (double)(r->t1 - s->base) / 1e3);
     }
@@ -147,7 +163,92 @@ static inline void ps3_ft_dump(void)
     fprintf(stderr, "[ftrace] wrote %u spans (%u dropped) to %s\n", n, s->dropped, s->path);
 }
 
-static inline void ps3_ft_dump_atexit(void) { ps3_ft_dump(); }
+#ifdef _WIN32
+static DWORD WINAPI ps3_ft_writer(LPVOID arg)
+#else
+static void* ps3_ft_writer(void* arg)
+#endif
+{
+    ps3_ft_state* s = (ps3_ft_state*)arg;
+#ifdef _WIN32
+    WaitForSingleObject(s->wake, INFINITE);
+#else
+    pthread_mutex_lock(&s->lock);
+    while (!s->requested) pthread_cond_wait(&s->wake, &s->lock);
+    pthread_mutex_unlock(&s->lock);
+#endif
+    ps3_ft_write();
+    return 0;
+}
+
+static inline int ps3_ft_start_writer(ps3_ft_state* s)
+{
+#ifdef _WIN32
+    s->wake = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!s->wake) return 0;
+    s->writer = CreateThread(NULL, 0, ps3_ft_writer, s, 0, NULL);
+    if (s->writer) return 1;
+    CloseHandle(s->wake);
+#else
+    if (pthread_mutex_init(&s->lock, NULL)) return 0;
+    if (!pthread_cond_init(&s->wake, NULL)) {
+        if (!pthread_create(&s->writer, NULL, ps3_ft_writer, s)) return 1;
+        pthread_cond_destroy(&s->wake);
+    }
+    pthread_mutex_destroy(&s->lock);
+#endif
+    return 0;
+}
+
+static inline void ps3_ft_stop(ps3_ft_state* s)
+{
+    /* Exit may race the first hook just after it registers atexit,
+     * while on is still 1. Wake the already started writer in that case. */
+    if (__atomic_exchange_n(&s->on, 3, __ATOMIC_SEQ_CST) == 3 || !s->started) return;
+#ifdef _WIN32
+    SetEvent(s->wake);
+#else
+    pthread_mutex_lock(&s->lock);
+    s->requested = 1;
+    pthread_cond_signal(&s->wake);
+    pthread_mutex_unlock(&s->lock);
+#endif
+}
+
+/* Synchronous flush only for process teardown (including _exit benchmarks).
+ * Hooks call stop, never dump. The writer owns the file even at early exit. */
+static inline void ps3_ft_dump(void)
+{
+    ps3_ft_state* s = &g_ps3_ft;
+    if (!s->buf || __atomic_exchange_n(&s->joined, 1, __ATOMIC_ACQ_REL)) return;
+    ps3_ft_stop(s);
+    if (!s->started) { ps3_ft_write(); return; }
+#ifdef _WIN32
+    WaitForSingleObject(s->writer, INFINITE);
+    CloseHandle(s->writer);
+    CloseHandle(s->wake);
+#else
+    pthread_join(s->writer, NULL);
+    pthread_cond_destroy(&s->wake);
+    pthread_mutex_destroy(&s->lock);
+#endif
+}
+
+/* Pair the admission recheck with stop and the writer's drain. In the
+ * sequentially consistent order a late entrant sees closed, or the writer
+ * sees its increment and waits until the slot has been published. */
+static inline int ps3_ft_enter(ps3_ft_state* s)
+{
+    __atomic_add_fetch(&s->active, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s->on, __ATOMIC_SEQ_CST) == 2) return 1;
+    __atomic_sub_fetch(&s->active, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+static inline void ps3_ft_leave(ps3_ft_state* s)
+{
+    __atomic_sub_fetch(&s->active, 1, __ATOMIC_SEQ_CST);
+}
 
 /* First hook: read PS3_FTRACE once. Hooks see "off" while another thread is
  * still setting up, which only loses spans before the window anyway. */
@@ -179,20 +280,24 @@ static inline int ps3_ft_init(void)
                 s->base = ps3_ft_now();
                 s->start = s->base + (uint64_t)(start * 1e9);
                 s->end = s->start + (uint64_t)(secs * 1e9);
-                atexit(ps3_ft_dump_atexit);
+                s->started = ps3_ft_start_writer(s);
+                if (!s->started)
+                    fprintf(stderr, "[ftrace] cannot start writer, will write at exit\n");
+                atexit(ps3_ft_dump);
                 fprintf(stderr, "[ftrace] recording %.1f s from t=%.1f s into %s\n", secs, start, s->path);
                 on = 2;
             }
         }
     }
-    __atomic_store_n(&s->on, on, __ATOMIC_RELEASE);
-    return on == 2;
+    expect = 1;
+    return __atomic_compare_exchange_n(&s->on, &expect, on, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)
+           && on == 2;
 }
 
 /* The hook guard: one load when off. */
 static inline int ps3_ft_on(void)
 {
-    const int on = __atomic_load_n(&g_ps3_ft.on, __ATOMIC_RELAXED);
+    const int on = __atomic_load_n(&g_ps3_ft.on, __ATOMIC_ACQUIRE);
     if (__builtin_expect(on == 2, 0)) return 1;
     if (__builtin_expect(on != 0, 1)) return 0;
     return ps3_ft_init();
@@ -205,13 +310,19 @@ static inline void ps3_ft_span(int kind, uint32_t who, uint32_t a, uint32_t b,
                                uint64_t t0, uint64_t t1)
 {
     ps3_ft_state* s = &g_ps3_ft;
-    if (__atomic_load_n(&s->on, __ATOMIC_RELAXED) != 2) return;
+    if (__atomic_load_n(&s->on, __ATOMIC_ACQUIRE) != 2) return;
     if (t1 < s->start) return;
-    if (t0 > s->end) { ps3_ft_dump(); return; }
+    if (t0 > s->end) { ps3_ft_stop(s); return; }
+    if (!ps3_ft_enter(s)) return;
     const uint32_t i = __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
-    if (i >= s->cap) { __atomic_fetch_add(&s->dropped, 1, __ATOMIC_RELAXED); return; }
-    ps3_ft_rec r = { t0, t1, a, b, who, (uint32_t)kind };
-    s->buf[i] = r;
+    if (i >= s->cap) {
+        __atomic_fetch_add(&s->dropped, 1, __ATOMIC_RELAXED);
+    } else {
+        ps3_ft_rec r = { t0, t1, a, b, who, (uint32_t)kind };
+        s->buf[i] = r;
+    }
+    ps3_ft_leave(s);
+    if (t1 > s->end) ps3_ft_stop(s);
 }
 
 /* sys_timer_usleep polls come tens of thousands a second; consecutive sleeps of
@@ -220,29 +331,37 @@ static inline void ps3_ft_span(int kind, uint32_t who, uint32_t a, uint32_t b,
 static inline void ps3_ft_usleep(uint32_t tid, uint32_t lr, uint64_t t0, uint64_t t1)
 {
     ps3_ft_state* s = &g_ps3_ft;
-    if (tid >= PS3_FT_TIDS || __atomic_load_n(&s->on, __ATOMIC_RELAXED) != 2) return;
+    if (tid >= PS3_FT_TIDS || __atomic_load_n(&s->on, __ATOMIC_ACQUIRE) != 2) return;
+    if (t0 > s->end) { ps3_ft_stop(s); return; }
+    if (!ps3_ft_enter(s)) return;
     if (s->us[tid].n && s->us[tid].lr == lr && t0 - s->us[tid].t1 <= s->merge) {
         s->us[tid].t1 = t1; s->us[tid].n++;
+        ps3_ft_leave(s);
+        if (t1 > s->end) ps3_ft_stop(s);
         return;
     }
     if (s->us[tid].n)
         ps3_ft_span(PS3_FT_USLEEP, tid, s->us[tid].n, s->us[tid].lr, s->us[tid].t0, s->us[tid].t1);
     s->us[tid].t0 = t0; s->us[tid].t1 = t1; s->us[tid].lr = lr; s->us[tid].n = 1;
+    ps3_ft_leave(s);
+    if (t1 > s->end) ps3_ft_stop(s);
 }
 
 /* A PPU thread's name, for the report's labels. */
 static inline void ps3_ft_name(uint32_t tid, const char* name)
 {
-    if (tid >= PS3_FT_TIDS || !name || !PS3_FT_ON()) return;
+    if (tid >= PS3_FT_TIDS || !name || !PS3_FT_ON() || !ps3_ft_enter(&g_ps3_ft)) return;
     snprintf(g_ps3_ft.names[tid], sizeof g_ps3_ft.names[tid], "%s", name);
+    ps3_ft_leave(&g_ps3_ft);
 }
 
 /* An SPU lane's description (its SPURS instance and SPU number), written as a
  * "# lane <n> <text>" header line so the report can name the lane's rows. */
 static inline void ps3_ft_lane_name(uint32_t lane, const char* text)
 {
-    if (lane >= PS3_FT_LANES || !text || !PS3_FT_ON()) return;
+    if (lane >= PS3_FT_LANES || !text || !PS3_FT_ON() || !ps3_ft_enter(&g_ps3_ft)) return;
     snprintf(g_ps3_ft.lanes[lane], sizeof g_ps3_ft.lanes[lane], "%s", text);
+    ps3_ft_leave(&g_ps3_ft);
 }
 
 #ifdef __cplusplus
