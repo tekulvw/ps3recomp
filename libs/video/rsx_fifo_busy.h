@@ -75,6 +75,10 @@ void rsx_fifo_busy_pass_stopped(int stop);
 int rsx_fifo_busy_totals(uint64_t* out_ns, int max);
 const char* rsx_fifo_busy_builtin_name(int category);
 void rsx_fifo_busy_flip(void);
+/* A diagnostic that wants every guest flip word the FIFO consumer reaches, whether or not busy
+ * accounting is on: titles with a statically linked libgcm never send the flip method that the
+ * draw sinks see. Called on the consumer thread. NULL (the default) removes it. */
+void rsx_fifo_busy_on_flip(void (*fn)(void));
 
 /* Tests only: replace the clock and the line sink, and force enablement
  * (resets all state). NULL restores the defaults. */

@@ -52,6 +52,7 @@ static int s_flash_on = -1;
 static flash_item* s_flash_items;
 static flash_pending* s_flash_pending;
 static u32 s_flash_frame = 1, s_flash_used, s_flash_lines, s_flash_draw, s_flash_full;
+static int s_flash_drawn;    /* any draw since the last flip, compared or not */
 static u32 s_flash_line_max = FLASH_LINES;
 
 static struct {
@@ -63,6 +64,7 @@ static struct {
     u64 fp;
 } s_flash;
 static unsigned long long eng_flash_ms(void);
+static void eng_flash_flip(void);
 static int eng_flash_on(void)
 {
     if (s_flash_on < 0) {
@@ -87,6 +89,7 @@ static int eng_flash_on(void)
                 free(s_flash_pending);
                 s_flash_on = 0;
             }
+            if (s_flash_on) rsx_fifo_busy_on_flip(eng_flash_flip);
             fprintf(stderr, "[flash probe] %s, %llu, up to %u lines\n", s_flash_on ? "on" : "off: no memory", eng_flash_ms(), s_flash_line_max);
         }
     }
@@ -515,9 +518,13 @@ static void eng_flash_draw(u64 fp_hash, const rsx_be_render_state* rs,
         if (sample->ptr) eng_flash_field(it, fp_hash, FLASH_TXD + u, sample->data, 256, sample->ptr);
     }
 }
-/* The guest's flip in the command stream: the picture's last draw is behind us. */
+/* The guest's flip in the command stream: the picture's last draw is behind us. It comes as the
+ * flip method or as a flip word (rsx_fifo_busy_on_flip); if a title sends both for one picture,
+ * the second has no draws of its own and does not count. */
 static void eng_flash_flip(void)
 {
+    if (!s_flash_drawn) return;
+    s_flash_drawn = 0;
     for (u32 i = 0; i < FLASH_PENDING; i++) {
         flash_pending* w = &s_flash_pending[i];
         if (w->item && w->frame == s_flash_frame && w->p) w->at_flip = memcmp(w->p, w->was, w->bytes) != 0;

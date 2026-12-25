@@ -7,6 +7,7 @@
 #include "test_rsx_draw_engine.c"
 #undef main
 #include "rsx_test_programs.h"
+#include "../rsx_fifo_busy.h"
 #include <unistd.h>
 
 static void store_be_f32(u8* p, float f)
@@ -20,6 +21,15 @@ static int count(const char* s, const char* what)
     int n = 0;
     for (; (s = strstr(s, what)); s++) n++;
     return n;
+}
+
+/* How the picture ends: the flip method, the flip word of a statically linked libgcm (the FIFO
+ * consumer calls rsx_fifo_busy_flip and the sink sees nothing), or both for one picture. */
+static const char* s_flip = "method";
+static void guest_flip(void)
+{
+    if (strcmp(s_flip, "word")) m(0xE944, 0);
+    if (strcmp(s_flip, "method")) rsx_fifo_busy_flip();
 }
 
 /* The two addresses cease to hold the draw's values during binding. */
@@ -50,6 +60,7 @@ static void recorded_draw(void* u, rsx_topology topology, const void* verts,
 int main(int argc, char** argv)
 {
     const int off = argc > 1 && !strcmp(argv[1], "off");
+    if (argc > 1 && !off) s_flip = argv[1];
     if (off) unsetenv("RSX_ENGINE_FLASH_PROBE");
     else setenv("RSX_ENGINE_FLASH_PROBE", "1", 1);
     vm_base = calloc(1, GUEST_BYTES);
@@ -105,7 +116,7 @@ int main(int argc, char** argv)
         m(M_DEPTH_TEST, 0);
         constant(5, f == 9 ? 7.0f : 3.0f);
         draw_triangle();                                             /* no depth test: not compared */
-        m(0xE944, 0);
+        guest_flip();
         rsx_draw_engine_present();                                   /* a second present is no picture */
     }
     /* A second, steady sequence. Indexed records 8..10 come from instance
@@ -125,7 +136,7 @@ int main(int argc, char** argv)
         m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
         m(0x1824, 4u | (6u << 24));
         m(M_BEGIN_END, 0);
-        m(0xE944, 0);
+        guest_flip();
     }
     engine_down();
 

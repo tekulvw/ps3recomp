@@ -5006,7 +5006,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
         if (dc.n_idx && s_external.indices!=3) { (void)eng_external_fail(9,s_external.indices!=1?0x181C:0x1820);return; }
     }
     DRAW_OBSERVER_STAGE("fetch");
-    eng_flash_on();
+    if (eng_flash_on()) s_flash_drawn = 1;
     rsx_vertex_host_streams hs;
     u32 host_verts = 0, host_indices = 0, host_isize = 0;
     const int host = s_host_vf > 0 && prim == RSX_PRIMITIVE_TRIANGLES && !dc.n_immediate &&
@@ -5557,6 +5557,7 @@ static void original_rsx_draw_engine_shutdown(void)
     free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);
     eng_fp_memo_reset();
     if (s_flash_on > 0) {
+        rsx_fifo_busy_on_flip(NULL);
         eng_flash_totals();
         free(s_flash_items);
         free(s_flash_pending);
@@ -5564,6 +5565,7 @@ static void original_rsx_draw_engine_shutdown(void)
         s_flash_on = -1;
         s_flash_frame = 1;
         s_flash_used = s_flash_lines = s_flash_draw = s_flash_full = 0;
+        s_flash_drawn = 0;
     }
     const rsx_draw_backend* be = g.be;
     memset(&g, 0, sizeof g);

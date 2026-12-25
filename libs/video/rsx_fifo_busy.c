@@ -202,8 +202,13 @@ const char* rsx_fifo_busy_builtin_name(int category)
     return category >= 0 && category < RSX_FIFO_BUSY_BUILTIN_COUNT ? s_builtin_names[category] : "";
 }
 
+static _Atomic(void (*)(void)) s_on_flip;
+void rsx_fifo_busy_on_flip(void (*fn)(void)) { atomic_store(&s_on_flip, fn); }
+
 void rsx_fifo_busy_flip(void)
 {
+    void (*const on_flip)(void) = atomic_load_explicit(&s_on_flip, memory_order_acquire);
+    if (on_flip) on_flip();
     if (!owner()) return;
     const uint64_t now = charge();
     const uint64_t idle = idle_total();
