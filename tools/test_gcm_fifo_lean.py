@@ -32,6 +32,7 @@ if os.name == 'nt':
 # a recovery report.
 PER_PASS = {
     # once per pass
+    'PS3RECOMP_GCM_PACKET_WALK',
     'GCM_RATE', 'GCM_CTXDBG', 'GCM_DRAINDBG_EVERY', 'GCM_SCANREF', 'GCM_FIFO_SNAP', 'RSX_TRACE',
     # in a branch the stream rarely takes: flip, jump, semaphore, unknown word, 2D subchannel
     # (the semaphore acquire switches are read once, in gcm_sema_config)

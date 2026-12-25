@@ -4054,6 +4054,30 @@ static int gcm_plain_walk(int legacy_state_live)
     return s_walk_fast && gcm_can_forward_plain(legacy_state_live);
 }
 static unsigned long long s_walk_plain_words;
+static int s_packet_walk = -1;
+
+/* The same plain-method contract as FAST_WALK. For a packet contained
+ * in the header's mapped IO page, the table and pass eligibility are
+ * invariant until a method with side effects. Stop BEFORE that method.
+ * Fetch each argument at dispatch, with its original source address. */
+static u32 gcm_forward_prefix(u32 ea, u32 method, u32 count, int repeat)
+{
+    if ((ea & 0xfffffu) + 4u * count >= 0x100000u) return 0;
+    if (repeat) {
+        if (gcm_walk_special(method)) return 0;
+        for (u32 i = 0; i < count; ++i) {
+            ea += 4;
+            rsx_draw_engine_method_at(method, vm_read32(ea), ea);
+        }
+        return count;
+    }
+    u32 i = 0;
+    for (; i < count && method <= 0x1ffcu && !gcm_walk_special(method); ++i, method += 4) {
+        ea += 4;
+        rsx_draw_engine_method_at(method, vm_read32(ea), ea);
+    }
+    return i;
+}
 
 /* The methods rsx_process_method acts on beyond its own rsx_state: notify
  * and semaphore DMA contexts, the notify write, back-end label writes and
@@ -4218,6 +4242,11 @@ static void gcm_rsx_process_fifo_pass(void)
     const int legacy_state_live = rsx_get_backend() != NULL || !rsx_draw_engine_enabled() ||
                                   gcm_env_flag(&s_rsx_trace, "RSX_TRACE");
     const int plain_walk = gcm_plain_walk(legacy_state_live);
+    if (s_packet_walk < 0) {
+        const char* e = getenv("PS3RECOMP_GCM_PACKET_WALK");
+        s_packet_walk = e && !strcmp(e, "1");
+    }
+    const int packet_walk = s_packet_walk && !diag && gcm_can_forward_plain(legacy_state_live);
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
      * offset in the control register), decoding method headers and following
@@ -4739,8 +4768,12 @@ static void gcm_rsx_process_fifo_pass(void)
             if(count && (subch==4u||subch==5u) && method<=0x7fcu &&
                (method>=0x400u || (type==0u && (u64)method+(u64)(count-1u)*4u>=0x400u)) &&
                !gcm_inline_image_barrier())return;
-            u32 dea = 0;
-            for (u32 i = 0; i < count; i++) {
+            u32 dea = 0, first = 0;
+            if (packet_walk && subch == 0 && count >= 4 && method >= 0x200u) {
+                first = gcm_forward_prefix(ea, method, count, type == 2);
+                s_walk_plain_words += first;
+            }
+            for (u32 i = first; i < count; i++) {
                 /* Plain walk: within one 1 MB IO page the next word's address
                  * is the previous one's plus 4 (no method on that path can
                  * remap IO), so the table is consulted once per page. */

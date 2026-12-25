@@ -116,6 +116,10 @@ static u32 packet(u32 io, int ni, u32 subch, u32 method, u32 count, u32 seed)
 static u32 build(void)
 {
     u32 io = 0;
+    /* Leave a special effect inside an incrementing packet. */
+    io = packet(io, 0, 0, 0x1D60u, 4, 0x920);
+    io = packet(io, 1, 0, 0x1D6Cu, 4, 0x960);
+    io = packet(io, 1, 0, 0x1F00u, 128, 0xA00);
     io = packet(io, 0, 0, 0x1A00u, 8, 0x100);       /* texture unit registers   */
     io = packet(io, 1, 0, 0x1F00u, 6, 0x200);       /* NI: one constant window  */
     io = packet(io, 0, 0, 0x019Cu, 5, 0x300);       /* 0x19C 0x1A0 [0x1A4 0x1A8] 0x1AC */
@@ -161,13 +165,27 @@ int main(void)
     const u32 put = build();
     vm_write32(ctrl + 0, put);
 
+    unsetenv("PS3RECOMP_GCM_PACKET_WALK");
     walk(0);
+    check(!s_packet_walk, "packet forwarding defaults off");
     static call slow[LOG_MAX];
     const u32 n_slow = g_n;
     memcpy(slow, g_log, sizeof slow);
     check(s_walk_plain_words == 0, "the general path takes every word when the switch is off");
     check(s_fifo_getoff == put, "the general walk reaches the park");
 
+    setenv("PS3RECOMP_GCM_PACKET_WALK", "1", 1);
+    s_packet_walk = -1;
+    walk(0);
+    /* 3 before the label offset, 128 NI, 8 texture, 6 NI and 4 in CALL.
+     * The remapped packet and the special NI packet must be excluded. */
+    check(s_walk_plain_words == 149, "only the eligible prefixes were forwarded");
+    check(g_n == n_slow && n_slow <= LOG_MAX && !memcmp(g_log, slow, n_slow*sizeof(call))
+          && s_fifo_getoff == put, "packet mode preserves all calls, data EAs and GET");
+    walk(1);
+    check(g_n == n_slow && n_slow <= LOG_MAX && !memcmp(g_log, slow, n_slow*sizeof(call))
+          && s_fifo_getoff == put, "combined packet and plain modes preserve dispatch");
+    s_packet_walk = 0;
     walk(1);
     check(s_walk_plain_words > 20, "the plain path takes the ordinary methods");
     check(s_fifo_getoff == put, "the plain walk reaches the park");
@@ -195,6 +213,7 @@ int main(void)
     check(ref, "SET_REFERENCE still takes the general path");
 
     /* A per-word diagnostic turns the plain path off. */
+    s_packet_walk = 1;
     setenv("GCM_METHOD_HIST", "60", 1);
     walk(1);
     check(s_walk_plain_words == 0 && g_n == n_slow, "a per-word diagnostic keeps the general path");
