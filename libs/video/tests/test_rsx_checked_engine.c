@@ -23,38 +23,54 @@ int main(int argc,char**argv) {
     assert(!rsx_pass_ablate("main", NULL));
     assert(rsx_pass_ablate(argv[1], argv[2]));
     rsx_pass_tag(12, RP_MAIN, 0);
-    rsx_pass_release(0x480, 12, 12);
+    rsx_pass_release(0x480, 12, 12, 0);
     draw_triangle();
     assert(stub.n_draw == 1); // real until armed
     rsx_pass_reference();
     FILE* arm = fopen(argv[2], "wb");
     assert(arm);
     fclose(arm);
-    rsx_fifo_busy_flip();
+    rsx_pass_fifo_loss("jump-park", 12, 2048);
+    rsx_fifo_busy_flip(); // arm file present during quarantine
+    rsx_pass_tag(12, RP_MAIN, 0);
+    rsx_pass_release(0x480, 12, 12, 0);
+    draw_triangle();
+    assert(stub.n_draw == 2);
+    rsx_pass_reference();
+    for (unsigned i = 0; i < 16; ++i) rsx_fifo_busy_flip();
     remove(argv[2]);
     const int all = !strcmp(argv[1], "world");
     const int depth = all || !strcmp(argv[1], "depth-main");
-    unsigned expected = 1;
+    unsigned expected = 2;
     for (unsigned i = RP_DEPTH; i <= RP_MAIN; ++i) {
         const unsigned io = 12 + 256*i;
         rsx_pass_tag(io, i == RP_SHADOW1 ? RP_SHADOW0 : i, i-1);
-        rsx_pass_release(0x480, io, io);
+        rsx_pass_release(0x480, io, io, 0);
         upload_constant(7, i);
         draw_triangle();
         if (!all && i != RP_MAIN && !(i == RP_DEPTH && depth)) ++expected;
         assert(stub.n_draw == expected);
         if (i == RP_MAIN) rsx_pass_reference();
         const unsigned terminal = io + (i == RP_DEPTH ? 152 : 136);
-        rsx_pass_release(0x480, terminal, terminal);
+        rsx_pass_release(0x480, terminal, terminal, 1);
         draw_triangle();
         ++expected;
         assert(stub.n_draw == expected && constant_is(7, i));
     }
     rsx_pass_tag(12, RP_MAIN, 0);
-    rsx_pass_release(0x480, 12, 12);
-    rsx_pass_lost();
+    rsx_pass_release(0x480, 12, 12, 0);
+    rsx_pass_fifo_loss("stuck-get", 12, 256);
     draw_triangle();
     assert(stub.n_draw == expected+1);
+    rsx_fifo_busy_flip();
+    for (unsigned i = 0; i < 18; ++i) {
+        rsx_pass_tag(12, RP_MAIN, 0);
+        rsx_pass_release(0x480, 12, 12, 0);
+        draw_triangle();
+        rsx_pass_reference();
+        rsx_fifo_busy_flip();
+    }
+    assert(stub.n_draw == expected+19); // recovery cannot rearm
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_DRAIN);
     engine_down();
     free(vm_base);

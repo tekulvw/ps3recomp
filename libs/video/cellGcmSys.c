@@ -3394,7 +3394,7 @@ static u32 gcm_spu_block_for_put(u32 put)
  * is not, it deadlocks the title. Sweep the skipped range first. */
 static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 {
-    if (rsx_pass_enabled) rsx_pass_lost();
+    if (rsx_pass_enabled) rsx_pass_fifo_loss(why, *getoff, put);
     gcm_native_watch_sweep(1, 0, 0, *getoff, put); /* a resync may skip any header */
     if (gcm_checked_ref_mode()) { gcm_checked_ref_fail(why, *getoff); return; }
     static int n = 0;
@@ -3898,6 +3898,24 @@ static void wprof_note_walker(void)
 static void wprof_note_walker(void) {}
 #endif
 
+/* A progress release can have the same low bits as a terminal. Check
+ * the terminal prefix before publishing the release. These earlier words
+ * are in the very same 128-byte line (and mapped 1 MiB page) as its value.
+ * The terminal starts with one NO_OPERATION, then only Depth has a pair
+ * of consecutive type-1 GET_REPORTs. No lookahead past the current PUT. */
+static int gcm_pass_terminal(u32 ea)
+{
+    const u32 pos = ea & 127u;
+    if (pos != 20 && pos != 36) return 0;
+    const u32 start = ea - pos;
+    if ((vm_read32(start) & ~0x40000000u) != 0x40100u || vm_read32(start+4)) return 0;
+    if (pos == 20) return 1;
+    return (vm_read32(start+8) & ~0x40000000u) == 0x41800u &&
+           (vm_read32(start+12) >> 24) == 1 &&
+           (vm_read32(start+16) & ~0x40000000u) == 0x41800u &&
+           (vm_read32(start+20) >> 24) == 1;
+}
+
 void cellGcm_rsx_process_fifo(void)
 {
     wprof_note_walker();
@@ -4216,7 +4234,7 @@ static void gcm_rsx_process_fifo_pass(void)
             }
             if (checked) { gcm_checked_ref_fail("no-io-mapping", s_fifo_getoff); break; }
             gcm_native_watch_sweep(1, 0, 0, s_fifo_getoff, put);
-            if (rsx_pass_enabled) rsx_pass_lost();
+            if (rsx_pass_enabled) rsx_pass_fifo_loss("no-io-mapping", s_fifo_getoff, put);
             s_fifo_getoff = put;
             /* Whatever the walker had not reached is gone, and so are the flips
              * queued in it: none of them will ever be executed, so do not let a
@@ -4790,7 +4808,7 @@ static void gcm_rsx_process_fifo_pass(void)
                     if(m==0x50u && !((s_early_fifo_sync||checked)?gcm_reports_dependency():gcm_reports_sync_barrier()))return;
                     if(m==0x1d6cu)s_backend_label_offset=vm_read32(dea);
                     if (rsx_pass_enabled && m == 0x1d74u)
-                        rsx_pass_release(s_backend_label_offset, dio, vm_read32(dea));
+                        rsx_pass_release(s_backend_label_offset, dio, vm_read32(dea), gcm_pass_terminal(dea));
                     if (rsx_pass_enabled && m == 0x50u) rsx_pass_reference();
                     if(m==0x1a4u)s_backend_label_dma=vm_read32(dea);
                     if((m==0x1d70u||m==0x1d74u)&&gcm_reports_can_defer()){

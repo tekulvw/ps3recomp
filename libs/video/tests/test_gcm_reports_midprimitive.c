@@ -190,6 +190,26 @@ int main(void) {
     assert(vm_read32(label)==0x56 && g_rsx_last_reference==53);
     puts("[PASS] armed END preserves report, release, reference and GET");
 
+    /* Depth continues across progress markers at all three ambiguous
+     * offsets. Only the NO_OPERATION + report pair + marker closes it. */
+    { const u32 stream[] = {
+          [32]=LABEL(0x480,128+12), BEGIN(5),END,
+          [66]=LABEL(0x480,256+20), BEGIN(5),END,
+          [102]=LABEL(0x480,384+36), BEGIN(5),END,
+          [128]=0x40100,0,0x41800,0x01081100,0x41800,0x01081110,
+          LABEL(0x480,512+36), BEGIN(5),END};
+      assert(s_at < 128);
+      fifo(stream+s_at/4, sizeof(stream)/sizeof(*stream)-s_at/4); }
+    completed=issued;cellGcm_rsx_process_fifo();
+    assert(skipped == 4 && !in_prim && s_fifo_getoff == s_at);
+    rsx_pass_tag(640+12, RP_SHADOW0, 1);
+    { const u32 stream[] = {
+          [160]=LABEL(0x480,640+12), BEGIN(5),END,
+          [192]=0x40100,0,LABEL(0x480,768+20), BEGIN(5),END};
+      fifo(stream+s_at/4, sizeof(stream)/sizeof(*stream)-s_at/4); }
+    assert(skipped == 5 && s_fifo_getoff == s_at);
+    puts("[PASS] periodic releases do not end Depth or break shadow numbering");
+
     /* 4. A failed backend cannot be waited on: publication stays stopped and
      * checked REF fails, as before -- nothing is reported as complete. */
     reset();raw32(label,0);

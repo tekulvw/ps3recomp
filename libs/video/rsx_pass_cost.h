@@ -16,9 +16,9 @@ enum rsx_stage { RP_FIFO, RP_VERTEX, RP_BIND, RP_ENCODE, RP_WAIT, RP_GPU_WAIT, R
 extern int rsx_pass_enabled;
 void rsx_pass_enable(uint32_t label);
 void rsx_pass_tag(uint32_t release, unsigned pass, unsigned fence);
-void rsx_pass_release(uint32_t label, uint32_t io, uint32_t value);
+void rsx_pass_release(uint32_t label, uint32_t io, uint32_t value, int terminal);
 void rsx_pass_reference(void);
-void rsx_pass_lost(void);
+void rsx_pass_fifo_loss(const char* reason, uint32_t get, uint32_t put);
 /* Lab only. The arm file must be absent at startup. */
 int rsx_pass_ablate(const char* mode, const char* arm_file);
 int rsx_pass_skip(void);
