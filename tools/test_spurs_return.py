@@ -20,7 +20,8 @@ with tempfile.TemporaryDirectory(prefix='spurs-return-') as tmp:
     flags = (['-fuse-ld=lld', '-Wl,/opt:ref'] if 'msvc' in target else
              ['-Wl,--gc-sections', '-lm'] if win else
              ['-pthread', '-lm', '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections'])
-    subprocess.run([cc, '-std=gnu17', '-O1', '-UNDEBUG',
+    # The forced include pulls in system headers before a source can ask for the GNU ones.
+    subprocess.run([cc, '-std=gnu17', '-O1', '-UNDEBUG', '-D_GNU_SOURCE=',
                     '-ffunction-sections', '-fdata-sections', '-Iinclude', '-Iruntime/spu', '-Iruntime/platform',
                     '-include', 'tests/test_ftrace_slow.h', 'tests/test_spurs_return.c', str(channel),
                     'libs/spurs/spurs_taskset.c', *[f'runtime/spu/{u}.c' for u in units],
