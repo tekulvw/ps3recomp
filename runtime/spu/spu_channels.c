@@ -3010,10 +3010,10 @@ static void spu_ft_job_begin(const spu_context* ctx, int image)
     if (t_ft_job.image) ps3_ft_span(PS3_FT_SPU_JOB, t_ft_job.spu, t_ft_job.image, 0, t_ft_job.t0, now);
     t_ft_job.t0 = now; t_ft_job.spu = spu_ft_who(ctx); t_ft_job.image = (uint32_t)image;
 }
-void spu_ft_job_end(void)
+void spu_ft_job_end(uint64_t end)
 {
     if (!t_ft_job.image) return;
-    ps3_ft_span(PS3_FT_SPU_JOB, t_ft_job.spu, t_ft_job.image, 0, t_ft_job.t0, ps3_ft_now());
+    ps3_ft_span(PS3_FT_SPU_JOB, t_ft_job.spu, t_ft_job.image, 0, t_ft_job.t0, end);
     t_ft_job.image = 0;
 }
 static int spu_overlay_code_matches(const spu_context* ctx, const spu_ovl_src* o)
