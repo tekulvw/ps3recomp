@@ -16,7 +16,7 @@ static struct {
     uint64_t last, flips, samples;
     uint64_t ns[RP_COUNT][RP_STAGES], draws[RP_COUNT], runs[RP_COUNT];
     uint32_t seed, pick;
-    unsigned shadow_fence, shadows;
+    unsigned shadow_fence, shadows, closing_main;
 } rp;
 
 void rsx_pass_enable(uint32_t label)
@@ -50,15 +50,21 @@ void rsx_pass_tag(uint32_t release, unsigned pass, unsigned fence)
 static unsigned rp_take(uint32_t value)
 {
     unsigned pass = RP_UNKNOWN, fence = 0;
+    int stale = 0;
     while (atomic_flag_test_and_set_explicit(&rp_lock, memory_order_acquire)) {}
-    for (unsigned i = 0; i < rp_pending; ++i) {
-        if (rp_tags[i].release != value) continue;
-        pass = rp_tags[i].pass;
-        fence = rp_tags[i].fence;
-        rp_tags[i] = rp_tags[--rp_pending];
-        break;
+    for (unsigned i = rp_pending; i > 0; --i) {
+        const struct rp_tag tag = rp_tags[i - 1];
+        /* The producer cannot lap the reader. A tag more than half the
+         * four-epoch space ahead is already behind this opening. Refuse it
+         * before a future wrap can make the full 32-bit key alias. */
+        if (tag.release - value >= 0x80000000u) stale = 1;
+        if (tag.release != value) continue;
+        pass = tag.pass;
+        fence = tag.fence;
+        rp_tags[i - 1] = rp_tags[--rp_pending];
     }
     atomic_flag_clear_explicit(&rp_lock, memory_order_release);
+    if (stale) rsx_pass_lost();
     // Slot numbering varies. Only a Depth-led consecutive pair establishes
     // the two cascades. Never infer a pass from an absolute slot alone.
     if (pass == RP_DEPTH) {
@@ -112,11 +118,12 @@ void rsx_pass_release(uint32_t label, uint32_t io, uint32_t value)
         unsigned pass = rp_take(value);
         if (atomic_load(&rp_bad)) pass = RP_UNKNOWN;
         rp_select(pass);
-        rp.after_main = 0;
+        rp.after_main = rp.closing_main = 0;
         ++rp.runs[pass];
     } else if (pos == 20 || pos == 36) {
         if (rp.run && (rp.run == RP_DEPTH) != (pos == 36)) rsx_pass_lost();
         if (rp.run == RP_MAIN) rp.after_main = 1;
+        rp.closing_main = 0;
         rp_select(RP_UNKNOWN);
     }
 }
@@ -125,7 +132,7 @@ void rsx_pass_reference(void)
 {
     if (rp_owner && rp.run == RP_MAIN) {
         rp_select(RP_UNKNOWN);
-        rp.after_main = 1;
+        rp.after_main = rp.closing_main = 1;
     }
 }
 
@@ -193,6 +200,49 @@ static void rp_event(int category, int begin)
     }
 }
 
+static unsigned rp_requested, rp_mask;
+static char* rp_arm_file;
+static uint64_t rp_seen[RP_COUNT], rp_skipped[RP_COUNT], rp_reports[RP_COUNT];
+
+static int rp_exists(const char* path)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+int rsx_pass_ablate(const char* mode, const char* arm_file)
+{
+    if (!rsx_pass_enabled || rp_requested || !mode || !arm_file || !*arm_file ||
+        rp_exists(arm_file)) return 0;
+    unsigned mask = 1u << RP_MAIN;
+    if (!strcmp(mode, "world")) mask = (2u << RP_MAIN) - 2u;
+    else if (!strcmp(mode, "depth-main")) mask |= 1u << RP_DEPTH;
+    else if (strcmp(mode, "main")) return 0;
+    rp_arm_file = malloc(strlen(arm_file) + 1);
+    if (!rp_arm_file) return 0;
+    memcpy(rp_arm_file, arm_file, strlen(arm_file) + 1);
+    rp_requested = mask;
+    fprintf(stderr, "[rsx pass] requested=%s awaiting arm file\n", mode);
+    return 1;
+}
+
+void rsx_pass_report_seen(void)
+{
+    if (rp_owner) ++rp_reports[rp.closing_main ? RP_MAIN : rp.run];
+}
+
+int rsx_pass_skip(void)
+{
+    if (!rp_owner || !rp.draining) return 0;
+    ++rp_seen[rp.run];
+    if (!(rp_mask & (1u << rp.run)) || atomic_load_explicit(&rp_bad, memory_order_relaxed))
+        return 0;
+    ++rp_skipped[rp.run];
+    return 1;
+}
+
 static void rp_report(void)
 {
     static const char* const names[] = {
@@ -202,9 +252,11 @@ static void rp_report(void)
         const uint64_t* n = rp.ns[i];
         fprintf(stderr, "[rsx pass] flip=%" PRIu64 " samples=%" PRIu64 " bad=%d pass=%s"
                 " runs=%" PRIu64 " ends=%" PRIu64 " fifo_ns=%" PRIu64 " vertex_ns=%" PRIu64
-                " bind_ns=%" PRIu64 " encode_ns=%" PRIu64 " wait_ns=%" PRIu64 " gap_ns=%" PRIu64 "\n",
+                " bind_ns=%" PRIu64 " encode_ns=%" PRIu64 " wait_ns=%" PRIu64 " gap_ns=%" PRIu64
+                " seen=%" PRIu64 " skipped=%" PRIu64 " reports=%" PRIu64 " mask=%u\n",
                 rp.flips, rp.samples, atomic_load(&rp_bad), names[i], rp.runs[i], rp.draws[i],
-                n[RP_FIFO], n[RP_VERTEX], n[RP_BIND], n[RP_ENCODE], n[RP_WAIT], n[RP_GAP]);
+                n[RP_FIFO], n[RP_VERTEX], n[RP_BIND], n[RP_ENCODE], n[RP_WAIT], n[RP_GAP],
+                rp_seen[i], rp_skipped[i], rp_reports[i], rp_mask);
     }
 }
 
@@ -216,9 +268,16 @@ static void rp_flip(void)
     rp.sample = 0;
     if (rp.run) rsx_pass_lost();
     rp_select(RP_UNKNOWN);
-    rp.after_main = 0;
+    rp.after_main = rp.closing_main = 0;
     rp.shadow_fence = 0;
     if (rp.flips && !(rp.flips % 128)) rp_report();
+    if (rp_arm_file && !(rp.flips % 16) && !atomic_load(&rp_bad) && rp_exists(rp_arm_file)) {
+        rp_mask = rp_requested;
+        free(rp_arm_file);
+        rp_arm_file = NULL;
+        fprintf(stderr, "[rsx pass] ARMED flip=%" PRIu64 " mask=%u INVALID PICTURE\n",
+                rp.flips, rp_mask);
+    }
     if (!(rp.flips % 32)) {
         rp.seed = rp.seed * 1664525u + 1013904223u;
         rp.pick = rp.seed >> 27;

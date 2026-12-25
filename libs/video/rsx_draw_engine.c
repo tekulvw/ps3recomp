@@ -4935,6 +4935,13 @@ static void sink_end_core(void* user, const rsx_dispatch* r, int sample)
     }
     DRAW_OBSERVER_STAGE(!g.ready ? "not_ready" : !dc.n_packets ? "empty_packets" : !dc.fetch_ok ? "prefetch" : "entry");
     if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
+    /* As for render_ablation's prepare gate, the walker must still consume
+     * BEGIN, every packet and END. Preserve constant dirtiness, register
+     * writes and all independent methods. Never suppress external ingress. */
+    if (rsx_pass_enabled && !s_external.status.active && rsx_pass_skip()) {
+        DRAW_OBSERVER_STAGE("diagnostic_pass_skip");
+        return;
+    }
     /* Mixed geometry sources have no defined concatenation here. Reject the
      * whole group instead of drawing partial/misordered geometry. */
     DRAW_OBSERVER_STAGE("mixed_sources");

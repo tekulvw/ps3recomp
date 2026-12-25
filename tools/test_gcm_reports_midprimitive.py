@@ -23,4 +23,4 @@ with tempfile.TemporaryDirectory(prefix="gcm-reports-midprim-") as tmp:
     subprocess.run(cmd, check=True, timeout=300)
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("PS3RECOMP_", "GCM_", "MAG_"))}
-    subprocess.run([str(out)], check=True, timeout=10, env=env)
+    subprocess.run([str(out)], check=True, timeout=10, cwd=tmp, env=env)

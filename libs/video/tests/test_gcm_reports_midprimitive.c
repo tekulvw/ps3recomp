@@ -30,8 +30,13 @@ int rsx_draw_engine_enabled(void) { return 1; }
 int rsx_live_draw_enabled(void) { return 0; }
 /* The primitive state as the engine keeps it: BEGIN_END with a primitive
  * opens one, with 0 closes it. */
-static int in_prim;
-void rsx_draw_engine_method(u32 m, u32 v) { if((m&0x1FFCu)==0x1808u)in_prim=v!=0; }
+static int in_prim, skipped;
+void rsx_draw_engine_method(u32 m, u32 v) {
+    if ((m&0x1FFCu) == 0x1808u) {
+        if (in_prim && !v && rsx_pass_skip()) ++skipped;
+        in_prim = v != 0;
+    }
+}
 int rsx_draw_engine_in_primitive(void){return in_prim;}
 void rsx_draw_engine_method_at(u32 m,u32 v,u32 ea){(void)ea;rsx_draw_engine_method(m,v);}
 void rsx_live_draw_method(u32 m, u32 v) { (void)m; (void)v; }
@@ -160,6 +165,30 @@ int main(void) {
     assert(vm_read32(label)==0x53&&!atomic_load(&s_checked_ref_failed));
     rsx_ring_progress_observer_set(0,NULL);
     printf("[PASS] a failure inside a primitive recovers once it ends; checked REF stays up\n");
+
+    /* Under a tagged Depth skip the real fast walker must still publish a
+     * type-1 report and the following release, and process the reference.
+     * Drive the same END gate as the engine fixture from its stand-in. */
+    reset();
+    rsx_pass_enable(0x480);
+    assert(rsx_pass_ablate("world", "arm-test"));
+    FILE* arm = fopen("arm-test", "wb"); assert(arm); fclose(arm);
+    rsx_fifo_busy_enter(RSX_FIFO_BUSY_DRAIN);
+    rsx_fifo_busy_flip();
+    rsx_fifo_busy_leave(RSX_FIFO_BUSY_DRAIN);
+    remove("arm-test");
+    rsx_pass_tag(12, RP_DEPTH, 0);
+    s_walk_fast = 1;
+    raw32(0x208110c, 1);
+    { const u32 w[] = {LABEL(0x480,12), 0x401a8,0xBAD68000,
+        0x417c8,1, BEGIN(5),0x41814,2u << 24,END,0x41800,0x01081100,
+        LABEL(0x900,0x56),0x40050,53};
+      fifo(w, sizeof(w)/sizeof(*w)); }
+    completed=issued;cellGcm_rsx_process_fifo();
+    assert(skipped == 1 && !in_prim && s_fifo_getoff == s_at && !s_reports.failed);
+    assert(vm_read32(0x2081108)==0xffff && !vm_read32(0x208110c));
+    assert(vm_read32(label)==0x56 && g_rsx_last_reference==53);
+    puts("[PASS] armed END preserves report, release, reference and GET");
 
     /* 4. A failed backend cannot be waited on: publication stays stopped and
      * checked REF fails, as before -- nothing is reported as complete. */

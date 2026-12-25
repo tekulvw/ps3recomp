@@ -4826,6 +4826,7 @@ static void gcm_rsx_process_fifo_pass(void)
                     if (m == 0x1800u) {
                         u32 argument=vm_read32(dea);
                         gcm_observer_event(s_fifo_getoff,"report",argument);
+                        if (rsx_pass_enabled) rsx_pass_report_seen();
                         gcm_get_report(argument);
                     }
                 } else

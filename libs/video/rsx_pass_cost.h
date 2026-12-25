@@ -19,6 +19,10 @@ void rsx_pass_tag(uint32_t release, unsigned pass, unsigned fence);
 void rsx_pass_release(uint32_t label, uint32_t io, uint32_t value);
 void rsx_pass_reference(void);
 void rsx_pass_lost(void);
+/* Lab only. The arm file must be absent at startup. */
+int rsx_pass_ablate(const char* mode, const char* arm_file);
+int rsx_pass_skip(void);
+void rsx_pass_report_seen(void);
 int rsx_pass_draw_begin(void);
 int rsx_pass_after_main(void);
 void rsx_pass_target(int display, int blended);

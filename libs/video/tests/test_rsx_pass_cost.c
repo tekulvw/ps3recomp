@@ -78,7 +78,8 @@ int main(void)
     assert(rp.samples == 4);
     rsx_pass_tag(0x100c, RP_MAIN, 0);
     rsx_pass_release(0x480, 0x100c, 0x4000100c);
-    assert(!rp.run);
+    assert(!rp.run && atomic_load(&rp_bad)); // stale before epoch can alias
+    atomic_store(&rp_bad, 0); // exercise duplicate rejection independently
     rsx_pass_tag(0x100c, RP_DEPTH, 0);
     assert(atomic_load(&rp_bad));
     rsx_pass_release(0x480, 0x100c, 0x100c);
