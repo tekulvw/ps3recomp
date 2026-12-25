@@ -37,8 +37,7 @@
  *   PS3RECOMP_VK_WINDOW=1     also show each presented frame in an SDL2
  *                             window. Rendering and readback are unchanged, so
  *                             every test gives the same result with or without
- *                             it; if the window cannot be opened the run
- *                             continues headless and says why.
+ *                             it. A fatal window error ends the session.
  *   PS3RECOMP_VK_FULLSCREEN=1 with a window: borderless full screen.
  *   PS3RECOMP_VK_HOLD=<sec>   with a window: keep the last frame on screen
  *                             this long before shutdown closes it.
@@ -91,8 +90,8 @@ rsx_frontend_device *rsx_vulkan_backend_frontend(void);
 /* Unregister and destroy every Vulkan object, then unload the library. */
 void rsx_vulkan_backend_shutdown(void);
 
-/* Headless: always 0. Windowed: drains SDL's event queue; -1 once the
- * window has been closed or Esc pressed. */
+/* Pump on the window owner. 0 to continue (including intentional headless),
+ * -1 for close/quit, -2 for a fatal window error. Both stop codes persist. */
 int  rsx_vulkan_backend_pump_messages(void);
 
 /* Show the flipped frame in the window if there is one. Same as
