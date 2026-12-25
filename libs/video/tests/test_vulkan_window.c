@@ -287,9 +287,12 @@ int main(int argc, char** argv)
         next_event.window = (SDL_WindowEvent){ .type = SDL_WINDOWEVENT, .windowID = 1, .event = SDL_WINDOWEVENT_SHOWN };
         simulated_ms += 90000;
         assert(!rsx_vulkan_backend_pump_messages());
-        simulated_ms += 9899;
-        assert(!rsx_vulkan_backend_pump_messages());
-        simulated_ms += 101;
+        /* The two 10 s stalls above count 1 s each, so 28 s remain. */
+        for (int i = 1; i < 280; i++) {
+            simulated_ms += 100;
+            assert(!rsx_vulkan_backend_pump_messages());
+        }
+        simulated_ms += 100;
         assert(rsx_vulkan_backend_pump_messages() == -2);
         puts("PASS transient empty formats, visible time, pauses and budget reset");
         return 0;

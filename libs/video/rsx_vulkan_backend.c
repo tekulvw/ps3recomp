@@ -3051,8 +3051,12 @@ static void vk_recovery_failed(const char* why, VkResult r)
     const uint64_t now = vkpt_now();
     s_vk.sc_retry_ns = now + 100000000ull;
     if (w <= 0 || h <= 0) { s_vk.sc_last_failure_ns = 0; return; }
-    if (s_vk.sc_last_failure_ns)
-        s_vk.sc_failed_ns += now - s_vk.sc_last_failure_ns;
+    /* A longer gap means the pump stood still (sleep, a debugger, loading),
+     * not that recovery kept failing. */
+    if (s_vk.sc_last_failure_ns) {
+        const uint64_t gap = now - s_vk.sc_last_failure_ns;
+        s_vk.sc_failed_ns += gap < 1000000000ull ? gap : 1000000000ull;
+    }
     s_vk.sc_last_failure_ns = now;
     if (s_vk.sc_failed_ns >= 30000000000ull)
         vk_window_failed("Vulkan window recovery failed for 30 visible seconds");
