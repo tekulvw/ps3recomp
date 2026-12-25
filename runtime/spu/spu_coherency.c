@@ -1273,6 +1273,28 @@ static void cohv_write(uint32_t ea, void* dst, const void* src, uint32_t n, cons
     }
 }
 
+#if PS3RECOMP_MARKED_STORE
+/* Called only for an acquire-tested sticky mark in the version backend.
+ * Match cohv_write for a single aligned PPU scalar. Preserve section
+ * ownership, quiet mode and their diagnostics by declining those cases.
+ * In particular keep the release RMW that observes concurrent waiters. */
+int spu_cohv_ppu_scalar(uint32_t ea, void* dst, uint64_t raw, unsigned size)
+{
+    if (quiet_on() || t_cohv_sec.active || ((uintptr_t)dst & (size - 1u))) return 0;
+    COHV_STAT(CS_WRITES);
+    spu_cohv_lock(ea);
+    switch (size) {
+    case 1: __atomic_store_n((uint8_t*)dst, (uint8_t)raw, __ATOMIC_RELAXED); break;
+    case 2: __atomic_store_n((uint16_t*)dst, (uint16_t)raw, __ATOMIC_RELAXED); break;
+    case 4: __atomic_store_n((uint32_t*)dst, (uint32_t)raw, __ATOMIC_RELAXED); break;
+    default: __atomic_store_n((uint64_t*)dst, raw, __ATOMIC_RELAXED); break;
+    }
+    spu_cohv_unlock_written(ea);
+    cohv_old_ppu_break(ea & ~127u);
+    return 1;
+}
+#endif
+
 /* ---- PPU reservations --------------------------------------------------- */
 static uint32_t cohv_load_reserve(uint32_t ea, const void* p, unsigned size, uint64_t* raw)
 {

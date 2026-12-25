@@ -2606,6 +2606,16 @@ void vm_write64(uint64_t a, uint64_t v) {
 #else
 #define VM_STORE_TAIL
 #endif
+#if PS3RECOMP_MARKED_STORE && !PS3RECOMP_MARKED_STATS
+extern "C" int spu_cohv_ppu_scalar(uint32_t, void*, uint64_t, unsigned);
+// The existing gate excluded probes, MMIO, PUT and critical watches.
+// A naturally aligned scalar never crosses a line.
+#define VM_MARKED_SCALAR(ea, value, n)                                        \
+    if (!((ea) & ((n) - 1u)) && g_spu_coh_ops &&                              \
+        spu_cohv_ppu_scalar(ea, vm_base + (ea), value, n)) return
+#else
+#define VM_MARKED_SCALAR(ea, value, n) ((void)0)
+#endif
 #define VM_FAST_STORE_FN(T, name, swap, n)                                    \
 static __attribute__((noinline)) void name##_marked(uint64_t a, T v) {         \
     const T w = swap(v);                                                       \
@@ -2618,7 +2628,10 @@ void name(uint64_t a, T v) {                                                  \
     const uint32_t ea = (uint32_t)a;                                          \
     if (__builtin_expect(vm_fast_store_gate(ea, n), 1)) {                     \
         if (__atomic_load_n(g_spu_coh_armed, __ATOMIC_ACQUIRE)) {              \
-            if (vm_marked(ea)) { VM_STORE_TAIL return name##_marked(a, v); }   \
+            if (vm_marked(ea)) {                                              \
+                VM_MARKED_SCALAR(ea, swap(v), n);                              \
+                VM_STORE_TAIL return name##_marked(a, v);                      \
+            }                                                                  \
             if (vm_crosses(ea, n) && (s_straddle || vm_marked(ea + n - 1))) { \
                 VM_STORE_TAIL return name##_slow(a, v);                        \
             }                                                                  \
@@ -2637,6 +2650,7 @@ VM_FAST_STORE_FN(uint8_t,  vm_write8,  vm_swap8, 1)
 VM_FAST_STORE_FN(uint16_t, vm_write16, __builtin_bswap16, 2)
 VM_FAST_STORE_FN(uint32_t, vm_write32, __builtin_bswap32, 4)
 VM_FAST_STORE_FN(uint64_t, vm_write64, __builtin_bswap64, 8)
+#undef VM_MARKED_SCALAR
 #undef VM_STORE_TAIL
 #endif
 }
