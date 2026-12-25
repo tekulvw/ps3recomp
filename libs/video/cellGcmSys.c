@@ -1796,6 +1796,8 @@ static int gcm_report_publish_now(const rsx_deferred_report *r, u32 reason) {
  * bounds it: every release takes at least two words. */
 #define GCM_RELEASE_HOLD_MAX (GCM_RELEASE_FETCH_WINDOW / 8u)
 static int s_release_after_fetch = -1;       /* PS3RECOMP_GCM_RELEASE_AFTER_FETCH, read once */
+static int s_release_copy = -1;              /* PS3RECOMP_GCM_RELEASE_COPY, opt in */
+static int s_release_copy_pending;           /* try once after each batch of writes */
 static int s_release_hold_active;            /* inside a walker pass */
 static u32 s_release_hold_n, s_release_hold_cap, s_release_hold_from, s_release_hold_published_at;
 static rsx_deferred_report *s_release_hold;
@@ -1803,6 +1805,8 @@ static unsigned long long s_release_hold_forced;
 static int gcm_release_after_fetch(void){
     if(s_release_after_fetch<0){const char *e=getenv("PS3RECOMP_GCM_RELEASE_AFTER_FETCH");
         s_release_after_fetch=!(e&&!strcmp(e,"0"));
+        e=getenv("PS3RECOMP_GCM_RELEASE_COPY");
+        s_release_copy=s_release_after_fetch && e && !strcmp(e,"1");
         if(!s_release_after_fetch)fprintf(stderr,"[release hold] PS3RECOMP_GCM_RELEASE_AFTER_FETCH=0: labels and reports land at their FIFO position, before the walker fetches past them\n");}
     return s_release_after_fetch;
 }
@@ -1821,7 +1825,7 @@ static void gcm_release_hold_flush(u32 reason){
             s_reports.failed=1;
             fprintf(stderr,"[release hold] held write to %08X failed after validation; publication stopped\n",s_release_hold[i].ea);
         }
-    s_release_hold_n=0;s_release_hold_active=active;
+    s_release_hold_n=0;s_release_copy_pending=0;s_release_hold_active=active;
 }
 /* A forced flush lands a release before the walker has left its segment:
  * the race this hold exists for is open again for that release. Say so. */
@@ -1845,6 +1849,7 @@ static int gcm_report_publish(void *user,const rsx_deferred_report *r) {
     }
     if(!s_release_hold_n)s_release_hold_from=s_fifo_getoff;
     s_release_hold[s_release_hold_n++]=*r;
+    s_release_copy_pending=s_release_copy>0;
     if(r->trace_id)ps3_ft_release_event(PS3_FT_RELEASE_HELD,r->trace_id,r->operation?r->context:0x1800u,s_fifo_getoff);
     return 1;
 }
@@ -4032,10 +4037,8 @@ static int gcm_walk_special(u32 m)
         return 0;
     }
 }
-static int gcm_plain_walk(int legacy_state_live)
+static int gcm_can_forward_plain(int legacy_state_live)
 {
-    if (s_walk_fast < 0) { const char* e = getenv("PS3RECOMP_GCM_FAST_WALK"); s_walk_fast = e && !strcmp(e, "1"); }
-    if (!s_walk_fast) return 0;
     if (s_walk_diag < 0) {
         const char* vw = getenv("GCM_VAL_WATCH");
         const char* hs = getenv("GCM_METHOD_HIST");
@@ -4044,6 +4047,11 @@ static int gcm_plain_walk(int legacy_state_live)
     }
     gcm_walk_settings();
     return !s_walk_diag && s_walk_eng && !s_walk_live && !legacy_state_live && !s_query_observe;
+}
+static int gcm_plain_walk(int legacy_state_live)
+{
+    if (s_walk_fast < 0) { const char* e = getenv("PS3RECOMP_GCM_FAST_WALK"); s_walk_fast = e && !strcmp(e, "1"); }
+    return s_walk_fast && gcm_can_forward_plain(legacy_state_live);
 }
 static unsigned long long s_walk_plain_words;
 
@@ -4060,6 +4068,110 @@ static int gcm_legacy_method_has_effect(u32 m)
     default:
         return 0;
     }
+}
+
+/* Between packets only. Fetch a complete, uninterrupted tail of ordinary
+ * draw-engine packets through a mapped JUMP or the sampled PUT. No effects
+ * during the scan. Once GET moves, even the *first* held write can cause
+ * immediate reuse, so replay must never fetch commands from guest memory,
+ * wait for a producer, or return to the outer loop partway through the copy.
+ * The FIFO consumer owns the scratch space. */
+static int gcm_release_copy_tail(u32 put, int* budget, int checked)
+{
+    enum { COPY_WORDS = 16384 };
+    static u32 words[COPY_WORDS];
+    const u32 start = s_fifo_getoff;
+    if (((start | put) & 3u) || start >= put || s_fifo_calloff || s_reports.failed || gcm_get_eq_put() ||
+        atomic_load_explicit(&s_native_handoff_count, memory_order_acquire)) return 0;
+    const u32 base = gcm_io2ea(start);
+    if (!base) return 0;
+    const u64 limit = ppu_vm_size ? (u64)ppu_vm_size : UINT64_C(0x100000000);
+    /* A context can describe a segment much smaller than an IO page.
+     * A syscall-only FIFO instead supplies PUT and explicit branches. */
+    const u32 ctx = s_gcm_context_ea;
+    u32 begin = 0, end_ea = 0;
+    u64 bound = limit;
+    if (ctx) {
+        if ((u64)ctx + 8 > limit || (s_gcm_ctx_out_ea &&
+            ((u64)s_gcm_ctx_out_ea + 4 > limit || vm_read32(s_gcm_ctx_out_ea) != ctx))) return 0;
+        begin = vm_read32(ctx);
+        end_ea = vm_read32(ctx + 4);
+        if (base < begin || base >= end_ea || end_ea > limit) return 0;
+        bound = end_ea;
+    }
+    u32 n = 0, packets = 0, next = put;
+    int jump = 0;
+    while (n < (put - start) / 4u) {
+        /* The outer loop has already charged this iteration's header. */
+        if (n >= COPY_WORDS || packets > (u32)*budget) return 0;
+        const u32 io = start + n * 4u;
+        if ((io >> 20) != (start >> 20) || (u64)base + n * 4u + 4u > bound) return 0;
+        const u32 w = ps3_bswap32(__atomic_load_n((const u32*)vm_ptr8(base + n * 4u), __ATOMIC_ACQUIRE));
+#ifdef GCM_RELEASE_COPY_TEST
+        GCM_RELEASE_COPY_TEST(io); /* deterministic producer interleaving */
+#endif
+        ++packets;
+        if ((w >> 29) == 1u) {
+            next = w & 0x1ffffffcu;
+            if (!n || (w & 3u) || next <= io || !gcm_io2ea(next)) return 0;
+            words[n] = w;
+            jump = 1;
+            break;
+        }
+        /* Subchannel zero only. Exclude CALL, RET, flips, semaphores,
+         * reports, references and anything needing the general path. */
+        if ((w >> 29) != 0u && (w >> 29) != 2u) return 0;
+        if (w & 0x0003e003u) return 0; /* reserved, subchannel, low bits (includes RET) */
+        const u32 count = (w >> 18) & 0x7ffu, method = w & 0x1ffcu;
+        const u32 end = n + 1u + count;
+        if (end > COPY_WORDS || end > (put - start) / 4u ||
+            (start & 0xfffffu) + end * 4u > 0x100000u || (u64)base + end * 4u > bound ||
+            method == 0x50u || method == 0x64u || method == 0x68u || method == 0x6cu) return 0;
+        words[n++] = w;
+        for (u32 i = 0; i < count; ++i, ++n) {
+            const u32 m = method + ((w & 0x40000000u) ? 0 : i * 4u);
+            /* SET_OBJECT and the context DMA bank can change bindings. */
+            if (m < 0x100u || (m >= 0x180u && m < 0x200u) || m > 0x1ffcu || gcm_walk_special(m)) return 0;
+            words[n] = ps3_bswap32(__atomic_load_n((const u32*)vm_ptr8(base + n * 4u), __ATOMIC_ACQUIRE));
+        }
+    }
+    /* Never extend the scan to chase a newer PUT. A subsequent append
+     * after this check belongs to the next pass, as in the ordinary walk. */
+    if (vm_read32(GCM_CONTROL_GUEST_ADDR) != put || ctx != s_gcm_context_ea ||
+        (ctx && (begin != vm_read32(ctx) || end_ea != vm_read32(ctx + 4) ||
+                 (s_gcm_ctx_out_ea && vm_read32(s_gcm_ctx_out_ea) != ctx))) ||
+        (checked && atomic_load(&s_checked_ref_failed)) ||
+        atomic_load_explicit(&s_native_handoff_count, memory_order_acquire)) return 0;
+
+    /* A producer can also recycle on GET, before the first label store. */
+    atomic_thread_fence(memory_order_release);
+    *budget -= (int)packets - 1;
+    s_fifo_getoff = next;
+    vm_write32(GCM_CONTROL_GUEST_ADDR + 4, next);
+    atomic_thread_fence(memory_order_release);
+    gcm_release_hold_flush(jump ? PS3_FT_COPY_JUMP : PS3_FT_COPY_PUT);
+
+    /* Same argument, method and source EA as the plain walker. EA is
+     * metadata only. Keep the recovery history in packet order too. */
+    for (u32 k = 0; k < n + (u32)jump;) {
+        const u32 io = start + k * 4u;
+        const u32 w = words[k++];
+        s_last_ring_off = io + 4;
+        s_tr_off[s_tr_i % GCM_TRACE_N] = io;
+        s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+        ++s_tr_i;
+        if ((w >> 29) == 1u) {
+            s_nv0039.active = 0;
+            break;
+        }
+        if (!s_nv0039.rebound) s_nv0039.active = 0;
+        const u32 count = (w >> 18) & 0x7ffu;
+        for (u32 i = 0; i < count; ++i, ++k) {
+            const u32 m = (w & 0x1ffcu) + ((w & 0x40000000u) ? 0 : i * 4u);
+            rsx_draw_engine_method_at(m, words[k], base + k * 4u);
+        }
+    }
+    return 1;
 }
 
 static void gcm_rsx_process_fifo_pass(void)
@@ -4211,8 +4323,18 @@ static void gcm_rsx_process_fifo_pass(void)
     u32 prev_word_ea = 0xFFFFFFFFu;
     while (s_fifo_getoff != put && budget-- > 0) {
         if(checked && atomic_load(&s_checked_ref_failed))break;
-        if (s_release_hold_n && s_fifo_getoff - s_release_hold_from >= GCM_RELEASE_FETCH_WINDOW)
-            gcm_release_hold_force("fetch window",PS3_FT_WINDOW);
+        if (s_release_hold_n) {
+            if (s_fifo_getoff - s_release_hold_from >= GCM_RELEASE_FETCH_WINDOW)
+                gcm_release_hold_force("fetch window",PS3_FT_WINDOW);
+            else if (s_release_copy_pending) {
+                s_release_copy_pending = 0;
+                if (!diag && gcm_can_forward_plain(legacy_state_live) &&
+                    gcm_release_copy_tail(put, &budget, checked)) {
+                    prev_word_ea = 0xffffffffu; /* acquire anew at the target */
+                    continue;
+                }
+            }
+        }
         u32 ea = gcm_io2ea(s_fifo_getoff);
         if (!ea) {
             /* get is sitting on an IO offset with no mapping -- the title
