@@ -110,7 +110,8 @@ static void eng_flash_field(flash_item* it, u64 fp_hash, u32 field, const void* 
                             u32 bytes, const u8* p)
 {
     const u64 h64 = eng_flash_mix(field + 1u, data, bytes);
-    const u32 h = (u32)(h64 ^ (h64 >> 32));
+    /* mix already folded the high word into the low one. */
+    const u32 h = (u32)h64;
     u8* run = &it->run[field];
     if (*run == 255) {
         flash_pending* w = eng_flash_find(it, field);

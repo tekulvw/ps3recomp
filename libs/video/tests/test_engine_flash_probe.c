@@ -71,6 +71,7 @@ int main(int argc, char** argv)
         mf(0x1C30, f == 7 ? 5.0f : 2.0f);
         store_be_f32(vm_base + VTX_OFFSET, (float)f);
         rsx_test_fp_put_word(vm_base + fp + 16, f == 8 ? 0x42C80000u : 0x3F800000u);
+        rsx_test_fp_put_word(vm_base + fp + 28, f == 4 ? 0x40400000u : 0); /* last lane only */
         if (f == 5) memset(vm_base + colour, 0xFF, 4);
         if (f != 11) draw_triangle();                                /* left out once */
         if (f == 5) memset(vm_base + colour, 0x40, 4);               /* right too late */
@@ -93,7 +94,9 @@ int main(int argc, char** argv)
     if (off) CHECK(!strstr(out, "[flash probe]"), "silent without the switch");
     else {
         CHECK(count(out, "[flash probe] on") == 1, "says it is on");
-        CHECK(count(out, "[flash probe] t=") == 5, "five lines (%d)", count(out, "[flash probe] t="));
+        CHECK(count(out, "[flash probe] t=") == 6, "six lines (%d)", count(out, "[flash probe] t="));
+        CHECK(strstr(out, "picture 4 for 1: fp ") && strstr(out, "fragment constant 0 +0x0: 1 0 0 3 ; normally 1 0 0 0"),
+              "only W of the last constant changes");
         CHECK(strstr(out, "picture 6 for 1: fp ") && strstr(out, "vertex constant c5 +0x0: 9 0 0 1 ; normally 1 0 0 1"),
               "the transform constant of picture 6");
         CHECK(strstr(out, "picture 7 for 1: fp ") && strstr(out, "current value a3 +0x0: 5 0 0 0 ; normally 2 0 0 0"),
