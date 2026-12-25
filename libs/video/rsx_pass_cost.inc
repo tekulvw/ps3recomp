@@ -12,8 +12,9 @@ static unsigned rp_pending;
 static atomic_int rp_bad, rp_claimed;
 static FB_TLS int rp_owner;
 static struct {
-    unsigned run, pass, stage, waits, backend, draining, after_main, sample;
-    uint64_t last, flips, samples;
+    unsigned run, pass, stage, waits, gpu_waits, idle, backend, draining, after_main, sample;
+    uint64_t last, flips, samples, base_ns;
+    uint64_t (*now_ns)(void);
     uint64_t ns[RP_COUNT][RP_STAGES], draws[RP_COUNT], runs[RP_COUNT];
     uint32_t seed, pick;
     unsigned shadow_fence, shadows, closing_main;
@@ -88,7 +89,8 @@ static void rp_charge(void)
 {
     if (!rp.sample) return;
     const uint64_t now = default_clock();
-    const unsigned stage = rp.waits ? RP_WAIT : rp.backend ? RP_ENCODE :
+    const unsigned stage = rp.gpu_waits ? RP_GPU_WAIT : rp.idle ? RP_IDLE :
+        rp.waits ? RP_WAIT : rp.backend ? RP_ENCODE :
         rp.draining ? rp.stage : RP_GAP;
     const unsigned pass = stage == RP_GAP || !rp.draining ? RP_UNKNOWN : rp.pass;
     rp.ns[pass][stage] += now - rp.last;
@@ -170,12 +172,24 @@ void rsx_pass_draw_end(void)
     rp.stage = RP_FIFO;
 }
 
-void rsx_pass_wait(int begin)
+static void rp_wait(unsigned* depth, int begin)
 {
     if (!rp_owner || !rp.sample) return;
     rp_charge();
-    if (begin) ++rp.waits;
-    else if (rp.waits) --rp.waits;
+    if (begin) ++*depth;
+    else if (*depth) --*depth;
+}
+
+void rsx_pass_wait(int begin) { rp_wait(&rp.waits, begin); }
+void rsx_pass_gpu_wait(int begin) { rp_wait(&rp.gpu_waits, begin); }
+
+/* The FIFO owner borrows the trace clock, including for the first report
+ * after the dump. A standalone counter run has no trace identity. */
+void rsx_pass_trace_clock(uint64_t base_ns, uint64_t (*now_ns)(void))
+{
+    if (!rp_owner || rp.now_ns) return;
+    rp.base_ns = base_ns;
+    rp.now_ns = now_ns;
 }
 
 static void rp_event(int category, int begin)
@@ -245,6 +259,7 @@ int rsx_pass_skip(void)
 
 static void rp_report(void)
 {
+    const uint64_t now = rp.now_ns ? rp.now_ns() : 0;
     static const char* const names[] = {
         "unassigned", "DepthNormal", "Other", "Shadow0", "Shadow1", "Main", "post", "UI"
     };
@@ -253,9 +268,11 @@ static void rp_report(void)
         fprintf(stderr, "[rsx pass] flip=%" PRIu64 " samples=%" PRIu64 " bad=%d pass=%s"
                 " runs=%" PRIu64 " ends=%" PRIu64 " fifo_ns=%" PRIu64 " vertex_ns=%" PRIu64
                 " bind_ns=%" PRIu64 " encode_ns=%" PRIu64 " wait_ns=%" PRIu64 " gap_ns=%" PRIu64
+                " gpu_wait_ns=%" PRIu64 " idle_ns=%" PRIu64 " base_ns=%" PRIu64 " now_ns=%" PRIu64
                 " seen=%" PRIu64 " skipped=%" PRIu64 " reports=%" PRIu64 " mask=%u\n",
                 rp.flips, rp.samples, atomic_load(&rp_bad), names[i], rp.runs[i], rp.draws[i],
                 n[RP_FIFO], n[RP_VERTEX], n[RP_BIND], n[RP_ENCODE], n[RP_WAIT], n[RP_GAP],
+                n[RP_GPU_WAIT], n[RP_IDLE], rp.base_ns, now,
                 rp_seen[i], rp_skipped[i], rp_reports[i], rp_mask);
     }
 }
@@ -275,8 +292,9 @@ static void rp_flip(void)
         rp_mask = rp_requested;
         free(rp_arm_file);
         rp_arm_file = NULL;
-        fprintf(stderr, "[rsx pass] ARMED flip=%" PRIu64 " mask=%u INVALID PICTURE\n",
-                rp.flips, rp_mask);
+        fprintf(stderr, "[rsx pass] ARMED flip=%" PRIu64 " mask=%u"
+                " base_ns=%" PRIu64 " now_ns=%" PRIu64 " INVALID PICTURE\n",
+                rp.flips, rp_mask, rp.base_ns, rp.now_ns ? rp.now_ns() : 0);
     }
     if (!(rp.flips % 32)) {
         rp.seed = rp.seed * 1664525u + 1013904223u;

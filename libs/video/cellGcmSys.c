@@ -4308,8 +4308,11 @@ static void gcm_rsx_process_fifo_pass(void)
               if (dbg && (flips <= 8ull || (flips % 200ull) == 0))
                   fprintf(stderr, "[flipword] %llu FIFO flip words decoded%c",
                           flips, 10); }
-            if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
-                               ps3_ft_span(PS3_FT_FLIP_FIFO, 0, w & 7u, 0, t, t); }
+            if (PS3_FT_ON()) {
+                const uint64_t t = ps3_ft_now();
+                if (rsx_pass_enabled) rsx_pass_trace_clock(g_ps3_ft.base, ps3_ft_now);
+                ps3_ft_span(PS3_FT_FLIP_FIFO, 0, w & 7u, 0, t, t);
+            }
             rsx_fifo_busy_flip();
             if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
                 /* Queued by _cellGcmSetFlipCommand, which already did the

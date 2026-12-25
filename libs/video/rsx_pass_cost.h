@@ -12,7 +12,7 @@ enum rsx_pass {
     RP_UNKNOWN, RP_DEPTH, RP_OTHER, RP_SHADOW0, RP_SHADOW1, RP_MAIN,
     RP_POST, RP_UI, RP_COUNT
 };
-enum rsx_stage { RP_FIFO, RP_VERTEX, RP_BIND, RP_ENCODE, RP_WAIT, RP_GAP, RP_STAGES };
+enum rsx_stage { RP_FIFO, RP_VERTEX, RP_BIND, RP_ENCODE, RP_WAIT, RP_GPU_WAIT, RP_IDLE, RP_GAP, RP_STAGES };
 extern int rsx_pass_enabled;
 void rsx_pass_enable(uint32_t label);
 void rsx_pass_tag(uint32_t release, unsigned pass, unsigned fence);
@@ -29,6 +29,8 @@ void rsx_pass_target(int display, int blended);
 void rsx_pass_stage(unsigned stage);
 void rsx_pass_draw_end(void);
 void rsx_pass_wait(int begin);
+void rsx_pass_gpu_wait(int begin);
+void rsx_pass_trace_clock(uint64_t base_ns, uint64_t (*now_ns)(void));
 #ifdef __cplusplus
 }
 #endif

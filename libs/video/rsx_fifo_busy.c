@@ -272,7 +272,7 @@ static void report(uint64_t now)
 
 void rsx_fifo_busy_idle_begin(void)
 {
-    if (rsx_pass_enabled) rsx_pass_wait(1);
+    if (rsx_pass_enabled) rp_wait(&rp.idle, 1);
     if (!rsx_fifo_busy_enabled()) return;
     if (!t_owner) {
         int expected = 0;
@@ -287,7 +287,7 @@ void rsx_fifo_busy_idle_begin(void)
 
 void rsx_fifo_busy_idle_end(void)
 {
-    if (rsx_pass_enabled) rsx_pass_wait(0);
+    if (rsx_pass_enabled) rp_wait(&rp.idle, 0);
     if (!owner()) return;
     const int top = s.depth ? s.stack[s.depth - 1] : -1;
     if (top >= 0 && is_idle(top)) pop(top);

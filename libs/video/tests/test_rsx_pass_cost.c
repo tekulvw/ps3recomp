@@ -19,6 +19,8 @@ static void close_run(void)
     rsx_pass_release(0x480, io, io | 0xc0000000u);
     assert(!rp.run && !atomic_load(&rp_bad));
 }
+static uint64_t test_clock(void) { return 500; }
+
 int main(void)
 {
     rsx_fifo_busy_enter(RSX_FIFO_BUSY_DRAIN);
@@ -27,11 +29,22 @@ int main(void)
     rsx_fifo_busy_enter(RSX_FIFO_BUSY_DRAIN);
     do { rsx_fifo_busy_flip(); } while (!rp.sample);
     const uint64_t start = rp.last;
+    assert(!rp.now_ns && !rp.base_ns);
+    rsx_pass_trace_clock(100, test_clock);
+    rsx_pass_trace_clock(200, NULL);
+    assert(rp.base_ns == 100 && rp.now_ns() == 500);
     open_run(RP_DEPTH, 0, RP_DEPTH);
     assert(rsx_pass_draw_begin());
     rsx_pass_stage(RP_BIND);
     rsx_pass_wait(1);
+    while (default_clock() == rp.last) {}
     rsx_pass_wait(1);
+    rsx_pass_gpu_wait(1);
+    const uint64_t gpu_start = rp.last;
+    while (default_clock() == gpu_start) {}
+    rsx_pass_gpu_wait(0);
+    assert(rp.ns[RP_DEPTH][RP_GPU_WAIT] == rp.last - gpu_start);
+    assert(rp.ns[RP_DEPTH][RP_WAIT] > 0 && rp.ns[RP_DEPTH][RP_GPU_WAIT] > 0);
     rsx_pass_wait(0);
     rsx_pass_wait(0);
     rsx_pass_stage(RP_ENCODE);
@@ -46,6 +59,13 @@ int main(void)
     rsx_pass_release(0x480, 0x100c, 0x8000100c); // no reuse
     assert(!rp.run);
     open_run(RP_MAIN, 5, RP_MAIN);
+    rp_mask = 1u << RP_MAIN;
+    /* sink_end brackets the core even on the early skip return. */
+    assert(rsx_pass_draw_begin());
+    assert(rsx_pass_skip());
+    rsx_pass_draw_end();
+    assert(rp.draws[RP_MAIN] == 1 && rp_skipped[RP_MAIN] == 1);
+    rp_mask = 0;
     rsx_pass_reference();
     assert(!rp.run);
     close_run();
@@ -67,7 +87,11 @@ int main(void)
     close_run();
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_DRAIN);
     rsx_fifo_busy_idle_begin();
+    const uint64_t idle_start = rp.last;
+    while (default_clock() == idle_start) {}
     rsx_fifo_busy_idle_end();
+    assert(rp.ns[RP_UNKNOWN][RP_IDLE] == rp.last - idle_start);
+    assert(!rp.ns[RP_UNKNOWN][RP_WAIT] && !rp.ns[RP_UNKNOWN][RP_GPU_WAIT]);
     rp_charge();
     uint64_t total = 0;
     for (unsigned p = 0; p < RP_COUNT; ++p)
