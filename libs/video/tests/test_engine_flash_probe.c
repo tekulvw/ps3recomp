@@ -153,6 +153,7 @@ int main(int argc, char** argv)
               strstr(out, "indices +0x0:") && strstr(out, "vertex array a1 ea 0x00021008"),
               "indexed range excludes restart and divided array starts at record two");
         CHECK(strstr(out, "blend +0x0: enable=1"), "blend state");
+        CHECK(strstr(out, "splits=0/23"), "all depth-tested divided streams checked");
         CHECK(strstr(out, "constants=0/37 hash=0/37"), "stable program at both reads");
         CHECK(strstr(out, "picture 4 for 1: fp ") && strstr(out, "fragment constant 0 +0x0: 1 0 0 3 ; normally 1 0 0 0"),
               "only W of the last constant changes");

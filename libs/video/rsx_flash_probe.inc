@@ -11,8 +11,8 @@
  * its bound constants, decoded attributes, index ranges, blend state and
  * actual Vulkan uniform ranges. Raw guest samples for the write watch are
  * taken separately before fetch/bind. They cannot prove what was uploaded.
- * Equal for three pictures or more, then different
- * for at most three, then equal again is one line. A draw that is left out of
+ * Equal for three pictures or more, different for at most three, then
+ * equal again is one line. A draw that is left out of
  * at most three pictures is a line too. Contents of render targets, and bytes
  * past the compared ones, are not seen.
  *
@@ -49,7 +49,8 @@ static u32 s_flash_frame = 1, s_flash_used, s_flash_lines, s_flash_draw, s_flash
 
 static struct {
     unsigned long long checks[2], drift[2], mixed[2], uploads, reuse, stale, wrong, dropped;
-    u32 events[3];
+    unsigned long long divided, splits;
+    u32 events[4];
     flash_item* item;
     u32 min_id, max_id, blend;
     u64 fp;
@@ -77,14 +78,31 @@ static unsigned long long eng_flash_ms(void)
     struct timespec ts;
     return timespec_get(&ts, TIME_UTC) ? (unsigned long long)ts.tv_sec * 1000u + (unsigned long long)ts.tv_nsec / 1000000u : 0;
 }
+static inline u64 eng_flash_word(u64 h, u64 w)
+{
+    h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
+}
+
 static u64 eng_flash_mix(u64 h, const void* data, u32 bytes)
 {
     const u8* p = (const u8*)data;
+    /* Overlap four independent multiplies on long inputs, especially
+     * full 8 KiB VS blocks. Merge in order so swapping lanes is visible. */
+    if (bytes >= 64) {
+        u64 lane[4] = { h, h + 1, h + 2, h + 3 };
+        for (; bytes >= 32; bytes -= 32, p += 32) {
+            u64 words[4];
+            memcpy(words, p, sizeof words);
+            for (u32 i = 0; i < 4; i++) lane[i] = eng_flash_word(lane[i], words[i]);
+        }
+        for (u32 i = 0; i < 4; i++) h = eng_flash_word(h, lane[i]);
+    }
     for (; bytes >= 8; bytes -= 8, p += 8) {
         u64 w; memcpy(&w, p, 8);
-        h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32;
+        h = eng_flash_word(h, w);
     }
-    for (; bytes; bytes--) { h = (h ^ *p++) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    for (; bytes; bytes--) h = eng_flash_word(h, *p++);
     return h;
 }
 static int eng_flash_line(void)
@@ -98,10 +116,10 @@ static int eng_flash_line(void)
 static void eng_flash_totals(void)
 {
     fprintf(stderr, "[flash probe] totals at picture %u constants=%llu/%llu hash=%llu/%llu "
-            "mixed=%llu/%llu uploads=%llu reuse=%llu after-skip=%llu wrong=%llu dropped=%llu\n",
+            "mixed=%llu/%llu uploads=%llu reuse=%llu after-skip=%llu wrong=%llu dropped=%llu splits=%llu/%llu\n",
             s_flash_frame, s_flash.drift[0], s_flash.checks[0], s_flash.drift[1], s_flash.checks[1],
             s_flash.mixed[0], s_flash.mixed[1], s_flash.uploads, s_flash.reuse,
-            s_flash.stale, s_flash.wrong, s_flash.dropped);
+            s_flash.stale, s_flash.wrong, s_flash.dropped, s_flash.splits, s_flash.divided);
 }
 
 static int eng_flash_drift(const eng_fp_memo* m, int hash)
@@ -179,7 +197,8 @@ static void eng_flash_value(u32 f, const u8* v, u32 at, u32 bytes)
 static flash_pending* eng_flash_find(const flash_item* it, u32 field)
 {
     for (u32 i = 0; i < FLASH_PENDING; i++)
-        if (s_flash_pending[i].item == it && s_flash_pending[i].field == field) return &s_flash_pending[i];
+        if (s_flash_pending[i].item == it && s_flash_pending[i].field == field &&
+            s_flash_frame - s_flash_pending[i].frame <= FLASH_HOLD) return &s_flash_pending[i];
     return NULL;
 }
 /* One input of the draw `it`: `data` is what the draw uses, `p` its place in
@@ -193,7 +212,7 @@ static void eng_flash_field(flash_item* it, u64 fp_hash, u32 field, const void* 
     u8* run = &it->run[field];
     if (*run == 255) {
         flash_pending* w = eng_flash_find(it, field);
-        if (w && s_flash_frame - w->frame <= FLASH_HOLD && it->hash[field] == h) {
+        if (w && it->hash[field] == h) {
             *run = 1;
             if (eng_flash_line()) {
                 char name[40];
@@ -324,6 +343,28 @@ void rsx_draw_engine_flash_upload(const u8* vs, u32 vs_bytes, const u32* mask,
     }
 }
 
+/* Adjacent vertices of a divided array can read the same instance
+ * record twice. Differing decoded values there are stronger evidence
+ * than a transient hash. Check the uploaded order, not guest memory. */
+static void eng_flash_instances(u32 a, const u8* values, u32 stride,
+                                 const rsx_vertex_ref* refs, u32 n, u32 frequency)
+{
+    s_flash.divided++;
+    for (u32 i = 1; i < n; i++) {
+        const u8* here = values + (size_t)i * stride;
+        if (!memcmp(here, here - stride, 16)) continue;
+        const u32 record = refs[i].vertex_id / frequency;
+        if (record != refs[i - 1].vertex_id / frequency) continue;
+        s_flash.splits++;
+        if (s_flash.events[3]++ < 96)
+            fprintf(stderr, "[flash probe] t=%llu picture %u fp %016llx draw %u instance-split "
+                    "a%u record=%u ids=%u,%u count=%llu\n", eng_flash_ms(), s_flash_frame,
+                    (unsigned long long)s_flash.fp, s_flash_draw, a, record, refs[i - 1].vertex_id,
+                    refs[i].vertex_id, s_flash.splits);
+        break;
+    }
+}
+
 static void eng_flash_draw(u64 fp_hash, const rsx_be_render_state* rs,
                            const rsx_vertex_layout_plan* layout, u32 tex_used, u32 fp_bytes,
                            u32 uploaded, u32 index_count, u32 index_size,
@@ -333,8 +374,7 @@ static void eng_flash_draw(u64 fp_hash, const rsx_be_render_state* rs,
     s_flash.item = NULL;
     if (!fp_hash || !eng_flash_geometry()) return;
     s_flash_draw++;
-    const u32 modulo = rsx_dsp_reg(&g.rsx, 0x1FC0), base = rsx_dsp_vertex_data_base_offset(&g.rsx);
-    rsx_dsp_vertex_attr va[RSX_DSP_NUM_VERTEX_ATTR];
+    const rsx_vertex_fetch_plan* plan = &dc.fetch_plan;
     rsx_dsp_texture tx[16];
     u64 key = fp_hash | 1u;
     for (u32 u = 0, first = 1; u < 16; u++) {
@@ -342,10 +382,11 @@ static void eng_flash_draw(u64 fp_hash, const rsx_be_render_state* rs,
         eng_get_texture(u, &tx[u]);
         if (first) { const u32 id[2] = { tx[u].location, tx[u].offset }; key = eng_flash_mix(key, id, sizeof id); first = 0; }
     }
-    for (u32 a = 0; a < RSX_DSP_NUM_VERTEX_ATTR; a++) {
-        rsx_dsp_get_vertex_attr(&g.rsx, a, &va[a]);
-        if (!((layout->mask >> a) & 1u) || !va[a].size || va[a].frequency <= 1 || ((modulo >> a) & 1u)) continue;
-        const u32 id[3] = { a, va[a].location, base + va[a].offset };
+    for (u32 slot = 0; slot < layout->count; slot++) {
+        const u32 a = layout->attrs[slot];
+        const rsx_dsp_vertex_attr* va = &plan->attr[a].desc;
+        if (!va->size || va->frequency <= 1 || ((plan->divider_mask >> a) & 1u)) continue;
+        const u32 id[3] = { a, va->location, plan->base_offset + va->offset };
         key = eng_flash_mix(key, id, sizeof id);
     }
     if (g.vs_all || (g.vs_mask[0] & 7u)) key = eng_flash_mix(key, g.vp_cb, 48);
@@ -421,10 +462,14 @@ static void eng_flash_draw(u64 fp_hash, const rsx_be_render_state* rs,
                 h = eng_flash_mix(h, v + (size_t)i * layout->stride, 16);
             attrs[slot] = h;
         }
-        if (!va[a].size) {
+        if (!plan->attr[a].desc.size) {
             eng_flash_field(it, fp_hash, FLASH_CUR + a, v, 16, NULL);
             continue;
         }
+        const rsx_vertex_fetch_attr* fetch = &plan->attr[a];
+        if (!host && fetch->stable_base && fetch->desc.frequency > 1 &&
+            !(plan->divider_mask & (1u << a)))
+            eng_flash_instances(a, v, layout->stride, dc.refs, uploaded, fetch->desc.frequency);
         eng_flash_field(it, fp_hash, FLASH_ATTR + a, &attrs[slot], sizeof(u64), NULL);
         flash_sample* sample = &s_arrays[a];
         if (sample->ptr) eng_flash_field(it, fp_hash, FLASH_ARR + a, sample->data, sample->bytes, sample->ptr);

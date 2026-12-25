@@ -81,6 +81,17 @@ static void exercise(int snapshot, int mode, int probe)
         CHECK(stub.n_draw == 4 && stub.n_pipeline_create == 2 && w == 0x3F800000u &&
               !s_preuse.mismatches, "restored bytes hit a consistent memo and pipeline");
     }
+    if (probe && !snapshot) {
+        /* This fixture also has access to the probe's internal comparison.
+         * Adjacent IDs 7 and 8 straddle a record boundary, 8 and 9 do not. */
+        const rsx_vertex_ref refs[] = { {7, 0}, {8, 0}, {9, 0} };
+        float decoded[3][8] = { {0}, {1}, {1} };
+        eng_flash_instances(1, (const u8*)decoded, sizeof decoded[0], refs, 3, 4);
+        CHECK(!s_flash.splits, "a change between instances is ordinary");
+        decoded[2][3] = 1;
+        eng_flash_instances(1, (const u8*)decoded, sizeof decoded[0], refs, 3, 4);
+        CHECK(s_flash.splits == 1 && s_flash.divided == 2, "two values for the same instance");
+    }
     engine_down();
 }
 
