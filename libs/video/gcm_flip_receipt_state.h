@@ -26,6 +26,10 @@ static inline void gcm_flip_receipt_publish(GcmFlipReceiptState *s, uint32_t buf
     if(s->latest.guest_flip_id==UINT64_MAX) s->exhausted=1;
     s->latest.guest_flip_id=s->exhausted?0:s->latest.guest_flip_id+1;
     s->latest.buffer_id=buffer; ++s->latest.flip_count;
+#if PS3RECOMP_MARKED_STATS
+    extern void marked_flip(void);
+    marked_flip();
+#endif
     if(pending) s->pending=1;
     gcm_flip_receipt_unlock(&s->lock);
 }

@@ -420,6 +420,11 @@ int spu_cohv_putllc(uint32_t ea, void* line, uint32_t count,
     /* The count proves no versioned writer touched the line. The bytes are
      * compared too, for writers outside the protocol (a host copy that does
      * not take the line, or a store that raced the line's first reservation). */
+#if PS3RECOMP_MARKED_STATS
+    /* PUTLLC cannot first-mark. Count real comparisons, including a
+     * byte mismatch, but never an early failure that read no payload. */
+    marked_spu_use(ea,128);
+#endif
     if (spu_cohv_line_differs(line, snapshot)) { spu_cohv_unlock_unchanged(ea); return 0; }
     spu_cohv_copy_line(line, data);
     spu_cohv_unlock_written(ea);

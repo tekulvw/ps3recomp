@@ -118,6 +118,10 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+option(PS3RECOMP_MARKED_STATS "Profile main PPU hits on versioned lines" OFF)
+if(PS3RECOMP_MARKED_STATS)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_MARKED_STATS=1)
+endif()
 if(PS3RECOMP_ORIGINAL_OBSERVER)
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_ORIGINAL_OBSERVER=1)
     target_include_directories(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/diagnostics")

@@ -272,6 +272,8 @@ static void quiet_spu_attach(spu_context* ctx, uint32_t ea)
     for (unsigned i = 0; i < 4; i++) if (ctx->coh_attach[i] == v) return;
     const unsigned i = ctx->coh_attach_next++ & 3u;
     const uint32_t old = ctx->coh_attach[i];
+    M_ATTACH(ea,2,1);
+    if (old) M_ATTACH((old-1u)<<7,2,-1);
     quiet_attach(ea);
     ctx->coh_attach[i] = v;
     if (old) quiet_detach((old - 1u) << 7);
@@ -282,7 +284,7 @@ static void quiet_spu_detach_all(spu_context* ctx)
     for (unsigned i = 0; i < 4; i++) {
         const uint32_t v = ctx->coh_attach[i];
         ctx->coh_attach[i] = 0;
-        if (v) quiet_detach((v - 1u) << 7);
+        if (v) { M_ATTACH((v-1u)<<7,2,-1); quiet_detach((v - 1u) << 7); }
     }
 }
 
@@ -291,6 +293,8 @@ static void quiet_ppu_attach(uint32_t ea)
 {
     const uint32_t v = (ea >> 7) + 1u, old = t_cohv_sec.quiet_ppu_line;
     if (old == v) return;
+    M_ATTACH(ea,1,1);
+    if (old) M_ATTACH((old-1u)<<7,1,-1);
     quiet_attach(ea);
     t_cohv_sec.quiet_ppu_line = v;
     if (old) quiet_detach((old - 1u) << 7);

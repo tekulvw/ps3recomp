@@ -1,5 +1,6 @@
 #include "../diagnostics/critical_write_trace.h"
 #include "../spu/spu_ppu_read.h"
+#include "../spu/spu_marked.h"
 #include "../diagnostics/original_work_observer.h"
 /*
  * ps3recomp - PPU runtime loader
@@ -1917,9 +1918,12 @@ static __attribute__((noinline)) void vm_store_crossing(
         const uint32_t _ea = (uint32_t)(a);                                   \
         if (__builtin_expect(!vm_store_checked(_ea, n), 1))                   \
             memcpy(vm_base + _ea, src, n);                                    \
-        else if (vm_crosses(_ea, n))                                          \
-            vm_store_crossing(_ea, src, n, __builtin_return_address(0));      \
-        else vm_store_marked(_ea, src, n);                                    \
+        else {                                                                \
+            MARKED_STORE(_ea, n);                                             \
+            if (vm_crosses(_ea, n))                                           \
+                vm_store_crossing(_ea, src, n, __builtin_return_address(0));  \
+            else vm_store_marked(_ea, src, n);                                \
+        }                                                                     \
     } while (0)
 
 extern "C" {
@@ -2151,10 +2155,17 @@ __attribute__((noinline)) void vm_write64_slow(uint64_t a, uint64_t v);
 
 /* Ordinary unmarked loads stay direct. Marked scalar observations share the
  * MFC writer ownership; no store/watch/coherence mode is changed by a load. */
+#if PS3RECOMP_MARKED_STATS
+__attribute__((always_inline))
+#endif
 static inline void vm_scalar_read_copy(uint32_t ea,void* dst,uint32_t size)
 {
     if(__builtin_expect(ps3_spu_ppu_read_marked(ea,size),0))
+#if PS3RECOMP_MARKED_STATS
+        (void)marked_read(ea,vm_base+ea,dst,size,__builtin_return_address(0));
+#else
         (void)ps3_spu_ppu_read_copy(ea,vm_base+ea,dst,size);
+#endif
     else memcpy(dst,vm_base+ea,size);
 }
 
@@ -2598,7 +2609,9 @@ void vm_write64(uint64_t a, uint64_t v) {
 #define VM_FAST_STORE_FN(T, name, swap, n)                                    \
 static __attribute__((noinline)) void name##_marked(uint64_t a, T v) {         \
     const T w = swap(v);                                                       \
-    if (spu_coh_quiet_store((uint32_t)a, vm_base + (uint32_t)a, &w, n)) return; \
+    if (spu_coh_quiet_store((uint32_t)a, vm_base + (uint32_t)a, &w, n)) {     \
+        MARKED_STORE((uint32_t)a, n); return;                                 \
+    }                                                                         \
     VM_STORE_TAIL return name##_slow(a, v);                                   \
 }                                                                             \
 void name(uint64_t a, T v) {                                                  \
@@ -4821,6 +4834,10 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, (uint32_t)ctx.gpr[1]);
     g_active_ctx = &ctx;
     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
+#if PS3RECOMP_MARKED_STATS
+    marked_main_begin(ppu_prof_resolve_host);
+    struct MarkedExit { ~MarkedExit() { marked_finish(); } } marked_exit;
+#endif
     fn(&ctx);
     while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
     return 0;

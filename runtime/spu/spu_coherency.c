@@ -29,7 +29,17 @@ uint64_t g_spu_atomic_observe_state;
 /* PS3RECOMP_COH_VERSIONS: the version counter scheme's side of the entry points
  * below (defined at the end of this file). */
 static void cohv_notify(uint32_t ea);
-static void cohv_mark(uint32_t ea);
+#include "spu_marked.h"
+#if PS3RECOMP_MARKED_STATS
+#include "spu_marked.inc"
+#define M_ORIGIN_ARGS , unsigned kind, const spu_context* context
+#define M_ORIGIN(k,c) , k,c
+#else
+#define M_ORIGIN_ARGS
+#define M_ORIGIN(k,c)
+#define M_ATTACH(ea,i,d) ((void)0)
+#endif
+static void cohv_mark(uint32_t ea M_ORIGIN_ARGS);
 static inline int cohv_on(void) { return g_spu_coh_ops != 0; }
 /* PS3RECOMP_COH_QUIET_LINES (spu_coh_quiet.inc, included below). */
 static inline int quiet_on(void);
@@ -508,7 +518,14 @@ uint64_t spu_coh_line_epoch(uint32_t ea)
     __atomic_store_n(bucket, p, __ATOMIC_RELEASE);
     /* Marks the line for the PPU only: no SPU holder or watch exists on it. */
     { uint32_t l = line >> SPU_COH_LINE_SHIFT;
-      __atomic_fetch_or(&s_coh_bitmap[l >> 3],(unsigned char)(1u << (l & 7)),__ATOMIC_RELEASE); __atomic_store_n(&s_coh_armed,1,__ATOMIC_RELEASE); }
+      unsigned char bit=(unsigned char)(1u << (l & 7));
+      unsigned char prior=__atomic_fetch_or(&s_coh_bitmap[l >> 3],bit,__ATOMIC_RELEASE);
+#if PS3RECOMP_MARKED_STATS
+      if (!(prior & bit)) marked_origin(l,M_PPU,NULL);
+#else
+      (void)prior;
+#endif
+      __atomic_store_n(&s_coh_armed,1,__ATOMIC_RELEASE); }
     return 0;
 }
 static void epoch_written(uint32_t line)
@@ -523,7 +540,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
     /* Version counters need no holder list: marking the line routes its
      * writers through the line's counter. */
-    if (cohv_on()) { (void)ctx; cohv_mark(ea); return; }
+    if (cohv_on()) { (void)ctx; cohv_mark(ea M_ORIGIN(M_OTHER,ctx)); return; }
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
     if (!spu_coh_line_spu(ea)) {
         /* Under the shard: no PPU-only store is mid-flight on this line. */
@@ -558,8 +575,8 @@ void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
 {
     if (cohv_on()) {
         /* A waiter on the line: every completed write calls wake. */
-        cohv_mark(ea);
-        if (quiet_on()) quiet_attach(ea);   /* a watched line stays in protocol mode */
+        cohv_mark(ea M_ORIGIN(M_WATCH,NULL));
+        if (quiet_on()) { M_ATTACH(ea,0,1); quiet_attach(ea); }   /* a watched line stays in protocol mode */
         watch->line = ea & ~127u; watch->wake = wake; watch->opaque = opaque; watch->next = NULL;
         spu_cohv_wait_register((spu_cohv_waiter*)(void*)watch->cohv, ea, wake, opaque);
         return;
@@ -578,7 +595,7 @@ void spu_coh_watch_remove(spu_coh_watch* watch)
 {
     if (cohv_on()) {
         spu_cohv_wait_unregister((spu_cohv_waiter*)(void*)watch->cohv);
-        if (quiet_on()) quiet_detach(watch->line);
+        if (quiet_on()) { quiet_detach(watch->line); M_ATTACH(watch->line,0,-1); }
         return;
     }
     for (spu_coh_watch** link = &s_coh_watches; *link; link = &(*link)->next) {
@@ -1010,14 +1027,19 @@ static inline void cohv_old_ppu_break(uint32_t line)
 /* Mark the line: from here on its writers advance its count. Seq-cst, then
  * the caller reads the line, so a store that tested the mark after this sees
  * it set (the first-reservation window that remains is the one before it). */
-static void cohv_mark(uint32_t ea)
+static void cohv_mark(uint32_t ea M_ORIGIN_ARGS)
 {
     const uint32_t l = ea >> SPU_COH_LINE_SHIFT;
     const unsigned char bit = (unsigned char)(1u << (l & 7));
     if (__atomic_load_n(&s_coh_bitmap[l >> 3], __ATOMIC_ACQUIRE) & bit) return;
     spu_cohv_prepare(ea);
     quiet_first_mark(l);   /* protocol mode before the routing bit (spu_coh_quiet.inc) */
-    __atomic_fetch_or(&s_coh_bitmap[l >> 3], bit, __ATOMIC_SEQ_CST);
+    unsigned char prior=__atomic_fetch_or(&s_coh_bitmap[l >> 3], bit, __ATOMIC_SEQ_CST);
+#if PS3RECOMP_MARKED_STATS
+    if (!(prior & bit)) marked_origin(l,kind,context);
+#else
+    (void)prior;
+#endif
     if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED)) __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELAXED);
 }
 
@@ -1044,6 +1066,9 @@ static inline int cohv_section_index(uint32_t line, uint32_t* i)
 
 /* PS3RECOMP_COH_QUIET_LINES: plain mode for marked lines nothing holds. */
 #include "spu_coh_quiet.inc"
+#if PS3RECOMP_MARKED_STATS
+#include "spu_marked_hits.inc"
+#endif
 
 static void cohv_section_begin(uint32_t ea, uint32_t len)
 {
@@ -1117,7 +1142,7 @@ static void cohv_getllar(void* p, uint32_t ea, const void* line, void* ls)
 {
     spu_context* c = (spu_context*)p;
     cohv_settle(c);   /* a loss of the reservation being replaced is still an event */
-    cohv_mark(ea);
+    cohv_mark(ea M_ORIGIN(M_GET,c));
     COHV_STAT(CS_GETLLAR);
     /* Quiet lines: the line is counted, and in protocol mode, before it is
      * read for the reservation (I5). The replaced reservation ends first. */
@@ -1129,6 +1154,9 @@ static void cohv_getllar(void* p, uint32_t ea, const void* line, void* ls)
     }
     if (quiet) QUIET_DELAY(QUIET_SITE_GETLLAR);
     c->resv_count = spu_cohv_read_line(ea, line, ls);
+#if PS3RECOMP_MARKED_STATS
+    marked_spu_use(ea,128);
+#endif
 #if COH_QUIET_MUTANT == 7
     if (quiet) QUIET_DELAY(QUIET_SITE_GETLLAR);
     if (quiet) quiet_spu_attach(c, ea);
@@ -1162,7 +1190,7 @@ static void cohv_putlluc(void* p, uint32_t ea, void* line, const void* ls)
         cohv_settle(c);
     }
     __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
-    cohv_mark(ea);
+    cohv_mark(ea M_ORIGIN(M_UC,c));
     COHV_STAT(CS_PUTLLUC);
     if (quiet_on()) {   /* a whole-line write: protocol mode under the same ownership */
         spu_cohv_lock(ea);
@@ -1174,6 +1202,9 @@ static void cohv_putlluc(void* p, uint32_t ea, void* line, const void* ls)
     } else {
         spu_cohv_putlluc(ea, line, ls);
     }
+#if PS3RECOMP_MARKED_STATS
+    marked_spu_use(ea,128);
+#endif
     cohv_old_ppu_break(ea);
 }
 
@@ -1245,7 +1276,7 @@ static void cohv_write(uint32_t ea, void* dst, const void* src, uint32_t n, cons
 /* ---- PPU reservations --------------------------------------------------- */
 static uint32_t cohv_load_reserve(uint32_t ea, const void* p, unsigned size, uint64_t* raw)
 {
-    cohv_mark(ea);
+    cohv_mark(ea M_ORIGIN(M_PPU,NULL));
     COHV_STAT(CS_LOAD_RESERVE);
     if (quiet_on()) quiet_ppu_attach(ea);   /* counted, in protocol mode, before the read (I5) */
     return spu_cohv_read_value(ea, p, size, raw);
@@ -1310,8 +1341,20 @@ __attribute__((constructor)) static void ps3_spu_ppu_read_snapshot_init(void)
 }
 void ps3_spu_ppu_read_snapshot_force(int on) { s_ppu_read_snapshot = on ? 1 : 0; }
 
+#if PS3RECOMP_MARKED_STATS
+/* Direct raw/quad reads come from the generated header. Loader scalars
+ * forward the lifted return address explicitly. */
 int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size)
 {
+    return marked_read(ea,src,dst,size,__builtin_return_address(0));
+}
+int marked_read(uint32_t ea,const void* src,void* dst,unsigned size,void* caller)
+{
+    if (src && dst) marked_hit(ea,size,0,caller);
+#else
+int ps3_spu_ppu_read_copy(uint32_t ea,const void* src,void* dst,uint32_t size)
+{
+#endif
     if(!src||!dst||!size||size>16u||(uint64_t)ea+size>0x100000000ull)return -1;
     if(cohv_on()) {
         COHV_STAT(CS_PPU_READS);

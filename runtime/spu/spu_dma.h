@@ -19,6 +19,7 @@
 #include "../../include/ps3emu/log_first.h"
 #include "../output_provenance.h"
 #include "spu_coherency.h"
+#include "spu_marked.h"
 #include "spu_dma_source_trace.h"
 #include "spu_dma_publication.h"
 #include "../diagnostics/job_io_recorder.h"
@@ -332,6 +333,9 @@ SPU_DMA_BODY int mfc_do_transfer_body(spu_context* spu, uint32_t lsa, uint64_t e
                 spu_coh_notify_write_except((uint32_t)ea + offset, spu);
             spu_lockline_unlock();
         }
+#if PS3RECOMP_MARKED_STATS
+        marked_spu_use((uint32_t)ea,size);
+#endif
         return spu_dma_disposition_finish(&disposition, spu, lsa, ea, size, cmd, 0, SPU_DMA_DISPOSITION_ZERO_EA);
     }
     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
@@ -1110,6 +1114,9 @@ SPU_DMA_BODY int mfc_do_transfer_body(spu_context* spu, uint32_t lsa, uint64_t e
           } }
     }
 
+#if PS3RECOMP_MARKED_STATS
+    if (copy_disposition) marked_spu_use((uint32_t)ea,size);
+#endif
     return spu_dma_disposition_finish(&disposition, spu, lsa, ea, size, cmd, 0, copy_disposition);
 }
 static SPU_DMA_NOINLINE int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t ea,
