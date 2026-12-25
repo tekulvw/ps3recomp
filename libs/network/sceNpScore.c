@@ -239,9 +239,9 @@ static const u8* put_rank(u32 at, const u8* e, const u8* end, u32 comment_at)
     if (c + cl + 8 > end) return NULL;
     u64 when = psnr_get64(c + cl);
 
-    memset(vm_ptr8(at), 0, 128);
-    memcpy(vm_ptr8(at), id, strnlen(id, 16));           /* npId.handle */
-    memcpy(vm_ptr8(at + 36), id, strnlen(id, 16));      /* onlineName */
+    vm_memset(at, 0, 128);
+    vm_memcpy_to(at, id, strnlen(id, 16));           /* npId.handle */
+    vm_memcpy_to(at + 36, id, strnlen(id, 16));      /* onlineName */
     vm_write32(at + 88, rank);                          /* serialRank */
     vm_write32(at + 92, rank);                          /* rank */
     vm_write32(at + 96, rank);                          /* highestRank */
@@ -249,8 +249,8 @@ static const u8* put_rank(u32 at, const u8* e, const u8* end, u32 comment_at)
     /* CellRtcTick: microseconds since 0001-01-01 */
     vm_write64(at + 120, when ? (when + 62135596800ull) * 1000000ull : 0);
     if (comment_at) {
-        memset(vm_ptr8(comment_at), 0, 64);
-        memcpy(vm_ptr8(comment_at), c, cl < 63 ? cl : 63);
+        vm_memset(comment_at, 0, 64);
+        vm_memcpy_to(comment_at, c, cl < 63 ? cl : 63);
     }
     return c + cl + 8;
 }

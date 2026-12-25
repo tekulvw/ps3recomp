@@ -10,6 +10,7 @@
  * remain available as direct C calls for the runtime to use.
  */
 
+#include "../memory/guest_output.h"
 #include <stdlib.h>   /* calloc, free */
 #include "ps3emu/nid.h"   /* ps3_compute_nid (static inline) */
 #include "lv2_syscall_table.h"
@@ -205,7 +206,7 @@ static int64_t sys_tty_write(ppu_context* ctx)
     if (pwr_ea && vm_base) {
         uint32_t be_len = ((len >> 24) & 0xFF) | ((len >> 8) & 0xFF00) |
                           ((len << 8) & 0xFF0000) | ((len << 24) & 0xFF000000);
-        memcpy(vm_base + pwr_ea, &be_len, 4);
+        guest_output(pwr_ea, &be_len, 4);
     }
 
     return 0; /* CELL_OK */
@@ -218,7 +219,7 @@ static int64_t sys_tty_read(ppu_context* ctx)
 
     /* No TTY input available — return 0 bytes read */
     if (prd_ea && vm_base)
-        memset(vm_base + prd_ea, 0, 4);
+        guest_output32(prd_ea, 0);
 
     return 0;
 }
@@ -416,11 +417,7 @@ static void vm_write_be32(uint32_t guest_addr, uint32_t val)
 {
     extern uint8_t* vm_base;
     if (!vm_base || !guest_addr) return;
-    uint8_t* p = vm_base + guest_addr;
-    p[0] = (uint8_t)(val >> 24);
-    p[1] = (uint8_t)(val >> 16);
-    p[2] = (uint8_t)(val >>  8);
-    p[3] = (uint8_t)(val);
+    guest_output32(guest_addr, val);
 }
 
 static uint32_t vm_read_be32(uint32_t guest_addr)
@@ -2082,7 +2079,7 @@ static int64_t sys_spu_image_import_handler(ppu_context* ctx)
     (void)itype;
 
     if (!img_ea || !src_ea || !vm_base) {
-        if (img_ea && vm_base) memset(vm_base + img_ea, 0, 16);
+        if (img_ea && vm_base) guest_output(img_ea, NULL, 16);
         ctx->gpr[3] = (uint64_t)(int64_t)-14;  /* EFAULT */
         return -14;
     }
@@ -2090,7 +2087,7 @@ static int64_t sys_spu_image_import_handler(ppu_context* ctx)
     /* Validate SPU ELF32 (big-endian) magic. */
     const uint8_t* e = vm_base + src_ea;
     if (!(e[0] == 0x7F && e[1] == 'E' && e[2] == 'L' && e[3] == 'F')) {
-        memset(vm_base + img_ea, 0, 16);
+        guest_output(img_ea, NULL, 16);
         fprintf(stderr, "[SPU] image_import img=0x%08X src=0x%08X -- not an ELF\n", img_ea, src_ea);
         fflush(stderr);
         ctx->gpr[3] = (uint64_t)(int64_t)-8;   /* ENOEXEC */
@@ -2230,7 +2227,7 @@ static int64_t sys_spu_image_open_handler(ppu_context* ctx)
     uint32_t path_ea = (uint32_t)ctx->gpr[4];
 
     if (img_ea && vm_base) {
-        memset(vm_base + img_ea, 0, 16);
+        guest_output(img_ea, NULL, 16);
         vm_write_be32(img_ea + 0, 1);        /* type = USER */
     }
 
@@ -2311,7 +2308,7 @@ static int64_t sys_spu_image_open_handler(ppu_context* ctx)
         ctx->gpr[3] = 0;
         return 0;
     }
-    memcpy(vm_base + staged_ea, buf, (size_t)fsz);
+    guest_output(staged_ea, buf, (size_t)fsz);
     free(buf);
     s_spu_img_bump += ((uint32_t)fsz + 0x7F) & ~0x7Fu;          /* keep it aligned */
 

@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include "../../runtime/memory/guest_fread.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 #include "ps3emu/log_first.h"
 #include "ps3emu/fs_host_observer.h"
@@ -508,7 +509,7 @@ static s32 cellFsOpen_body(const char* path, s32 flags, CellFsFd* fd, CellFsFd* 
     s_files[slot].flags   = flags;
     s_files[slot].host_fp = fp;
 
-    *(CellFsFd*)gptr(fd) = (CellFsFd)ps3_bswap32((u32)slot);   /* guest reads the fd big-endian */
+    guest_output32((u32)(uintptr_t)fd, (u32)slot);   /* guest reads the fd big-endian */
     *opened = slot;
     printf("[cellFs] Open: fd=%d -> '%s'\n", slot, host_path);
     return CELL_OK;
@@ -549,7 +550,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
         vm_note_host_write(gptr(buf), (size_t)nbytes);   /* kernel write into guest memory */
-        bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
+        bytes_read = (u64)guest_fread((u32)(uintptr_t)buf, (size_t)nbytes, s_files[fd].host_fp);
         vm_note_write_check(bytes_read < nbytes && ferror(s_files[fd].host_fp) && errno == EFAULT,
                             "cellFsRead (libs)");
     }
@@ -571,7 +572,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
             printf("\n"); } }
 
     if (nread)
-        *(u64*)gptr(nread) = ps3_bswap64(bytes_read);
+        guest_output64((u32)(uintptr_t)nread, bytes_read);
 
     return CELL_OK;
 }
@@ -593,7 +594,7 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
     }
 
     if (nwrite)
-        *(u64*)gptr(nwrite) = ps3_bswap64(bytes_written);
+        guest_output64((u32)(uintptr_t)nwrite, bytes_written);
 
     return CELL_OK;
 }
@@ -617,10 +618,10 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
         s64 cur = (s64)ftello(s_files[fd].host_fp);
 #endif
         if (pos)
-            *(u64*)gptr(pos) = ps3_bswap64((u64)cur);
+            guest_output64((u32)(uintptr_t)pos, (u64)cur);
     } else {
         if (pos)
-            *(u64*)gptr(pos) = 0;
+            guest_output64((u32)(uintptr_t)pos, 0);
     }
 
     return CELL_OK;
@@ -637,8 +638,9 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
         return CELL_EFAULT;
 
     /* `sb` is a guest address; work through the host alias. */
-    CellFsStat* sbh = (CellFsStat*)gptr(sb);
-    if (!sbh) return CELL_EFAULT;
+    if (!gptr(sb)) return CELL_EFAULT;
+    CellFsStat local;
+    CellFsStat* sbh = &local;
 
     if (s_files[fd].host_fp) {
 #ifdef _WIN32
@@ -646,6 +648,7 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
         HOST_STAT_T hst;
         if (HOST_FSTAT(file_no, &hst) == 0) {
             fill_cellfs_stat(sbh, &hst);
+            guest_output((u32)(uintptr_t)sb, sbh, sizeof *sbh);
             return CELL_OK;
         }
 #else
@@ -653,6 +656,7 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
         HOST_STAT_T hst;
         if (HOST_FSTAT(file_no, &hst) == 0) {
             fill_cellfs_stat(sbh, &hst);
+            guest_output((u32)(uintptr_t)sb, sbh, sizeof *sbh);
             return CELL_OK;
         }
 #endif
@@ -663,6 +667,7 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
     sbh->st_mode = CELL_FS_S_IFREG | CELL_FS_S_IRUSR | CELL_FS_S_IWUSR;
     sbh->st_blksize = 4096;
     cellfs_stat_to_be(sbh);
+    guest_output((u32)(uintptr_t)sb, sbh, sizeof *sbh);
     return CELL_OK;
 }
 
@@ -692,7 +697,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
         fill_cellfs_stat(&tmp, &hst);
         CellFsStat* dst = (CellFsStat*)gptr(sb);
         if (!dst) return CELL_EFAULT;
-        memcpy(dst, &tmp, sizeof(tmp));
+        guest_output((u32)(uintptr_t)sb, &tmp, sizeof tmp);
     }
     return CELL_OK;
 }
@@ -855,7 +860,7 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
     }
 #endif
 
-    *(CellFsDir*)gptr(fd) = (CellFsDir)ps3_bswap32((u32)slot);   /* guest reads the dir fd big-endian */
+    guest_output32((u32)(uintptr_t)fd, (u32)slot);   /* guest reads the dir fd big-endian */
     printf("[cellFs] Opendir: dir_fd=%d -> '%s'\n", slot, host_path);
     return CELL_OK;
 }
@@ -869,20 +874,20 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
     if (!entry || !nread)
         return CELL_EFAULT;
 
-    /* Guest struct pointer: write the fields through the host alias. */
-    CellFsDirent* ent = (CellFsDirent*)gptr(entry);
-    if (!ent) return CELL_EFAULT;
+    if (!gptr(entry)) return CELL_EFAULT;
+    CellFsDirent local;
+    CellFsDirent* ent = &local;
 
 #ifdef _WIN32
     if (s_dirs[fd].done) {
-        *(u64*)gptr(nread) = 0;
+        guest_output64((u32)(uintptr_t)nread, 0);
         return CELL_OK;
     }
 
     if (!s_dirs[fd].first_read) {
         if (!FindNextFileA(s_dirs[fd].find_handle, &s_dirs[fd].find_data)) {
             s_dirs[fd].done = 1;
-            *(u64*)gptr(nread) = 0;
+            guest_output64((u32)(uintptr_t)nread, 0);
             return CELL_OK;
         }
     }
@@ -896,11 +901,12 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
     ent->d_name[CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1] = '\0';
     ent->d_namlen = (u8)strlen(ent->d_name);
 
-    *(u64*)gptr(nread) = ps3_bswap64(sizeof(CellFsDirent));
+    guest_output((u32)(uintptr_t)entry, ent, sizeof *ent);
+    guest_output64((u32)(uintptr_t)nread, sizeof(CellFsDirent));
 #else
     struct dirent* de = readdir(s_dirs[fd].host_dir);
     if (!de) {
-        *(u64*)gptr(nread) = 0;
+        guest_output64((u32)(uintptr_t)nread, 0);
         return CELL_OK;
     }
 
@@ -916,7 +922,8 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
     ent->d_name[CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1] = '\0';
     ent->d_namlen = (u8)strlen(ent->d_name);
 
-    *(u64*)gptr(nread) = ps3_bswap64(sizeof(CellFsDirent));
+    guest_output((u32)(uintptr_t)entry, ent, sizeof *ent);
+    guest_output64((u32)(uintptr_t)nread, sizeof(CellFsDirent));
 #endif
 
     return CELL_OK;

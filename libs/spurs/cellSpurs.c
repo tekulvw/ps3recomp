@@ -658,7 +658,7 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix)
     /* Real BE instance: zero it, then the few live fields. (The global
      * workload table is NOT wiped here — the title may init several SPURS
      * instances before adding workloads to any of them.) */
-    memset(vm_base + spurs_ea, 0, SPURS_INST_SIZE);
+    vm_memset(spurs_ea, 0, SPURS_INST_SIZE);
     *(vm_base + spurs_ea + SPURS_NSPUS) = (u8)si->nspus;
     /* CellSpursWorkloadFlag has 12 reserved bytes followed by a BE32 flag.
      * The receiver is a separate byte, not part of the flag object. */
@@ -1139,7 +1139,7 @@ static s32 spurs_create_taskset(u32 spurs_ea, u32 taskset_ea, u64 args,
     }
     /* size is the guest ABI size, never sizeof the legacy native host shim.
      * Clearing that shim left stale TaskInfo slots and a false size field. */
-    memset(vm_base + taskset_ea, 0, size);
+    vm_memset(taskset_ea, 0, size);
 
     /* Both generations share the real BE taskset header and TaskInfo prefix. */
     spurs_taskset_init(taskset_ea, spurs_ea, args, wid,
@@ -1163,7 +1163,7 @@ static s32 spurs_create_taskset(u32 spurs_ea, u32 taskset_ea, u64 args,
     vm_write64(spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 8, taskset_ea);
     vm_write32(spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 0x14, wid << 24);
     vm_write32(spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 0x10, w->sizePm);
-    memcpy(vm_base + spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 0x18,
+    vm_memcpy_to(spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 0x18,
            w->priority, sizeof(w->priority));
     vm_write8(spurs_ea + SPURS_WKL_MINCONT + wid, 8);
     vm_write8(spurs_ea + SPURS_WKL_MAXCONT + wid, (u8)maxContention);
@@ -1202,9 +1202,9 @@ s32 _cellSpursTasksetAttribute2Initialize(CellSpursTasksetAttribute2* attr,
     if (!ea) return TASKSET2_ERROR(0x11);
     if (ea & 7) return TASKSET2_ERROR(0x10);
     if (!spurs_guest_range(ea, CSTA2_STRUCT_END)) return TASKSET2_ERROR(0x0D);
-    memset(vm_base + (u32)ea, 0, CSTA2_STRUCT_END);
+    vm_memset((u32)ea, 0, CSTA2_STRUCT_END);
     vm_write32((u32)ea + CSTA2_REVISION, revision);
-    memset(vm_base + (u32)ea + CSTA2_PRIORITY, 1, CELL_SPURS_MAX_SPU);
+    vm_memset((u32)ea + CSTA2_PRIORITY, 1, CELL_SPURS_MAX_SPU);
     vm_write32((u32)ea + CSTA2_MAX_CONTENTION, 8);
     return CELL_OK;
 }
@@ -4214,7 +4214,7 @@ s32 _cellSpursQueueInitialize(u64 spurs_ea, u64 taskset_ea, u64 queue_ea,
      * -- i.e. we were feeding garbage into the SPU's own state every cycle.
      * Whatever holds direction/init, it is not these offsets. */
     vm_write64(q + 0x70, (u64)(uint32_t)taskset_ea);
-    memset(vm_base + (uint32_t)buffer_ea, 0, (size_t)size * depth);
+    vm_memset((uint32_t)buffer_ea, 0, (size_t)size * depth);
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))
@@ -4338,7 +4338,7 @@ s32 cellSpursQueuePushBody(u64 queue_ea, u64 data_ea, u32 isBlocking)
     int32_t  cur   = (tail < 0) ? ~tail : tail;
     uint32_t slot  = (uint32_t)(cur % mod);
 
-    memcpy(vm_base + buf + (size_t)slot * sz, vm_base + (uint32_t)data_ea, sz);
+    vm_memcpy_to(buf + slot * sz, vm_base + (uint32_t)data_ea, sz);
 
     int32_t  nxt   = (cur + 1) % (2 * mod);
     int32_t  ntail = nxt;
@@ -4721,7 +4721,7 @@ s32 _cellSpursLFQueueInitialize(u64 owner_ea, u64 queue_ea, u64 buffer_ea,
      * Whatever holds direction/init, it is not these offsets. */                          /* init: constructed */
     vm_write64(q + 0x70, (u64)(uint32_t)owner_ea);    /* eaSignal <- taskset/spurs */
 
-    memset(vm_base + (uint32_t)buffer_ea, 0, (size_t)size * depth);
+    vm_memset((uint32_t)buffer_ea, 0, (size_t)size * depth);
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))

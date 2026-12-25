@@ -71,7 +71,7 @@ s32 cellVdecDivxDecode(CellVdecDivxHandle handle, const void* au, u32 auSize,
 
     /* Output black frame if buffer provided */
     if (picOut && picBufSize > 0)
-        memset(GUEST_PTR(picOut, void*), 0, picBufSize);
+        vm_memset((uint32_t)(uintptr_t)picOut, 0, picBufSize);
 
     if (info) {
         CellVdecDivxFrameInfo host_info;

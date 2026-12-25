@@ -2608,15 +2608,7 @@ static void nv3089_engine_wrote(u32 dst_pitch, u32 x0, u32 y0, u32 x1, u32 y1)
 static void gcm_row_copy(u32 d, u32 s, u32 n)
 {
     extern u8* vm_base;
-    const u32 l0 = d & ~127u, l1 = (d + n - 1) & ~127u;
-    int reserved = 0;
-    for (u32 a = l0; a <= l1 && !reserved; a += 128) reserved = spu_coh_is_reserved(a);
-    if (!reserved) { memmove(vm_base + d, vm_base + s, n); return; }
-    spu_coh_write_begin(d, n);
-    memmove(vm_base + d, vm_base + s, n);
-    for (u32 a = l0; a <= l1; a += 128)
-        if (spu_coh_is_reserved(a)) spu_coh_notify_write(a);
-    spu_coh_write_end();
+    spu_coh_move(vm_base, d, s, n);
 }
 
 static void nv3089_blit(void)

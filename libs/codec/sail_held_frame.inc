@@ -157,9 +157,9 @@ static s32 sail_held_start(u32 player, u32 command, u64 token)
         goto failed;
     }
     h->scratch = (u32)result;
-    memset(vm_base + h->scratch, 0, 128);
+    vm_memset(h->scratch, 0, 128);
     u8 format[32] = {1, 0, 8, 3, 5, 0, 2, 0xD0, 0, 0, 0x14, 0, 0, 0, 0, 255, 1, 1, 0};
-    memcpy(vm_base + h->scratch, format, 32);
+    vm_memcpy_to(h->scratch, format, 32);
     rc = sail_held_invoke(h, h->graphics.callbacks[0], h->graphics.arg_ea, 0, 0, 0, &result);
     if (rc) goto failed;
     h->made_up = 1;
@@ -179,7 +179,7 @@ static s32 sail_held_start(u32 player, u32 command, u64 token)
     }
     rc = sail_held_mapping(h, bytes);
     if (rc) goto failed;
-    memcpy(vm_base + h->buffer, picture.rgba, bytes);
+    vm_memcpy_to(h->buffer, picture.rgba, bytes);
     u64 hash = 14695981039346656037ull;
     for (u32 i = 0; i < bytes; ++i) hash = (hash ^ vm_base[h->buffer + i]) * 1099511628211ull;
     fprintf(stderr, "[cellSail] HeldFrame allocated player=%08X session=%u scratch=%08X buffer=%08X gcmOffset=%08X bytes=%u fnv1a=%016llX\n",

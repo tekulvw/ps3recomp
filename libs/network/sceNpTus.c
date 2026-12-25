@@ -149,7 +149,7 @@ static void tus_variable_store(u32 ea, const SceNpTusVariable* h)
         return;
     vm_write64(ea + (u32)offsetof(SceNpTusVariable, variable),        (u64)h->variable);
     vm_write64(ea + (u32)offsetof(SceNpTusVariable, lastChangedDate), h->lastChangedDate);
-    memcpy(vm_base + ea + offsetof(SceNpTusVariable, ownerNpId),
+    vm_memcpy_to(ea + offsetof(SceNpTusVariable, ownerNpId),
            h->ownerNpId, sizeof(h->ownerNpId));
     vm_write8(ea + (u32)offsetof(SceNpTusVariable, hasData), h->hasData);
     for (u32 i = 0; i < sizeof(h->reserved); i++)
@@ -279,14 +279,14 @@ s32 sceNpTusGetData(SceNpTusCtx ctx, const void* npId, u32 slotId,
         copySize = dataSize;
 
     if (data && copySize > 0)
-        memcpy(GUEST_PTR(data, void*), s_data[slotId].data, copySize);
+        vm_memcpy_to((uint32_t)(uintptr_t)data, s_data[slotId].data, copySize);
 
     if (outDataSize)
         vm_write32((u32)(uintptr_t)outDataSize, (u32)s_data[slotId].dataSize);
 
     if (outInfo) {
         vm_write32(GUEST_EA(outInfo), s_data[slotId].info.infoSize);
-        memcpy(vm_base + GUEST_EA(outInfo) + offsetof(SceNpTusDataInfo, data),
+        vm_memcpy_to(GUEST_EA(outInfo) + offsetof(SceNpTusDataInfo, data),
                s_data[slotId].info.data, sizeof(s_data[slotId].info.data));
     }
 

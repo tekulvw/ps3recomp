@@ -1315,7 +1315,7 @@ s32 sceNpMatching2GetEventData(u16 ctxId, u32 eventKey, u32 buf, u32 bufLen)
     }
     rb_t* img = &s_events[slot].img;
     u32 n = img->len < bufLen ? img->len : bufLen;
-    memcpy(vm_ptr8(buf), img->b, n);
+    vm_memcpy_to(buf, img->b, n);
     for (u32 i = 0; i < img->nrel; i++) {
         u32 at = img->rel[i];
         if (at + 4 <= n) vm_write32(buf + at, vm_read32(buf + at) + buf);
@@ -1342,7 +1342,7 @@ s32 sceNpMatching2SignalingGetConnectionStatus(u16 ctxId, u64 roomId, u16 member
     if (!c) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
     m2_member* m = (c->room.in && c->room.id == roomId) ? room_member(&c->room, memberId) : NULL;
     if (connStatus) vm_write32(connStatus, m ? SIG_CONN_ACTIVE : SIG_CONN_INACTIVE);
-    if (peerAddr) memcpy(vm_ptr8(peerAddr), m ? m->ip : (const u8*)"\0\0\0\0", 4);
+    if (peerAddr) vm_memcpy_to(peerAddr, m ? m->ip : (const u8*)"\0\0\0\0", 4);
     if (peerPort) vm_write16(peerPort, m ? m->port : 0);
     if (m) printf("[sceNpMatching2] signaling: member %u (%s) at %u.%u.%u.%u:%u\n", memberId,
                   m->online_id, m->ip[0], m->ip[1], m->ip[2], m->ip[3], m->port);

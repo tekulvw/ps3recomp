@@ -311,10 +311,23 @@ s32 _sys_trap_process(const char* msg)
     return CELL_OK;
 }
 
+/* The formatter emits individual characters. Publish the complete result,
+ * including its terminator, once per affected line. */
+static int yz_guest_format(char* buf, size_t cap, const char* fmt, va_list ap)
+{
+    char local[1024];
+    char* out = cap <= sizeof local ? local : (char*)malloc(cap);
+    if (!out) return -1;
+    int n = yz_format(out, cap, (const char*)yz_g2h(fmt), ap);
+    vm_memcpy_to((u32)(uintptr_t)buf, out, (size_t)n + 1);
+    if (out != local) free(out);
+    return n;
+}
+
 s32 _sys_sprintf(char* buf, const char* fmt, ...)
 {
     va_list ap; va_start(ap, fmt);
-    int ret = yz_format((char*)yz_g2h(buf), 0x10000, (const char*)yz_g2h(fmt), ap);
+    int ret = yz_guest_format(buf, 0x10000, fmt, ap);
     va_end(ap);
     return ret;
 }
@@ -322,7 +335,7 @@ s32 _sys_sprintf(char* buf, const char* fmt, ...)
 s32 _sys_snprintf(char* buf, u32 size, const char* fmt, ...)
 {
     va_list ap; va_start(ap, fmt);
-    int ret = yz_format((char*)yz_g2h(buf), size ? size : 1, (const char*)yz_g2h(fmt), ap);
+    int ret = yz_guest_format(buf, size ? size : 1, fmt, ap);
     va_end(ap);
     return ret;
 }
@@ -338,7 +351,9 @@ s32 _sys_strncpy(char* dst, const char* src, u32 size)
 {
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
     if (!d || !s) return CELL_EFAULT;
-    strncpy(d, s, size);
+    size_t copied = strnlen(s, size);
+    vm_memcpy_to((u32)(uintptr_t)dst, s, copied);
+    if (copied < size) vm_memset((u32)(uintptr_t)dst + (u32)copied, 0, size - copied);
     return CELL_OK;
 }
 
@@ -346,7 +361,7 @@ s32 _sys_strcat(char* dst, const char* src)
 {
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
     if (!d || !s) return CELL_EFAULT;
-    strcat(d, s);
+    vm_memcpy_to((u32)(uintptr_t)dst + (u32)strlen(d), s, strlen(s)+1);
     return CELL_OK;
 }
 
@@ -362,14 +377,19 @@ s32 _sys_strcmp(const char* s1, const char* s2)
 char* _sys_strcpy(char* dst, const char* src)
 {
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (d && s) strcpy(d, s);
+    if (d && s) vm_memcpy_to((u32)(uintptr_t)dst, s, strlen(s)+1);
     return dst;
 }
 
 char* _sys_strncat(char* dst, const char* src, u32 size)
 {
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (d && s) strncat(d, s, size);
+    if (d && s) {
+        u32 at = (u32)(uintptr_t)dst + (u32)strlen(d);
+        u32 len = (u32)strnlen(s, size);
+        vm_memcpy_to(at, s, len);
+        vm_write8(at + len, 0);
+    }
     return dst;
 }
 
@@ -383,14 +403,14 @@ s32 _sys_strncmp(const char* s1, const char* s2, u32 size)
 void* _sys_memset(void* dst, s32 val, u32 size)
 {
     void* d = yz_g2h(dst);
-    if (d) memset(d, val, size);
+    if (d) vm_memset((u32)(uintptr_t)dst, val, size);
     return dst;
 }
 
 void* _sys_memcpy(void* dst, const void* src, u32 size)
 {
     void* d = yz_g2h(dst); const void* s = yz_g2h(src);
-    if (d && s) memcpy(d, s, size);
+    if (d && s) vm_memcpy_to((u32)(uintptr_t)dst, s, size);
     return dst;
 }
 
@@ -1160,7 +1180,7 @@ s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id)
      *
      * A runtime that grows real load-by-name has a module table to answer
      * from, and this becomes a lookup miss rather than a constant. */
-    if (hid) *hid = 0;
+    if (hid) vm_write32((u32)(uintptr_t)id, 0);
     return (s32)0x8001112E;   /* CELL_PRX_ERROR_UNKNOWN_MODULE */
 }
 
@@ -1174,16 +1194,19 @@ s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id)
 s32 sys_get_random_number(void* buf, u64 size)
 {
     if (!buf || size == 0) return CELL_EFAULT;
-    buf = yz_g2h(buf);   /* guest EA -> host pointer before the OS fills it */
-
+    if (size > UINT32_MAX) return CELL_EFAULT;
+    u8 local[1024];
+    u8* bytes = size <= sizeof local ? local : (u8*)malloc((size_t)size);
+    if (!bytes) return (s32)CELL_ENOMEM;
+    size_t written = (size_t)size;
 #ifdef _WIN32
     /* Use BCryptGenRandom on Windows */
     #include <bcrypt.h>
-    NTSTATUS status = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)size,
+    NTSTATUS status = BCryptGenRandom(NULL, (PUCHAR)bytes, (ULONG)size,
                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     if (status != 0) {
         /* Fallback: fill with simple pseudo-random */
-        u8* p = (u8*)buf;
+        u8* p = (u8*)bytes;
         for (u64 i = 0; i < size; i++)
             p[i] = (u8)(rand() & 0xFF);
     }
@@ -1191,16 +1214,17 @@ s32 sys_get_random_number(void* buf, u64 size)
     /* Use /dev/urandom on Unix */
     FILE* f = fopen("/dev/urandom", "rb");
     if (f) {
-        vm_note_host_write(buf, (size_t)size);   /* kernel write into guest memory */
-        fread(buf, 1, (size_t)size, f);
+        written = fread(bytes, 1, (size_t)size, f);
         fclose(f);
     } else {
-        u8* p = (u8*)buf;
+        u8* p = (u8*)bytes;
         for (u64 i = 0; i < size; i++)
             p[i] = (u8)(rand() & 0xFF);
     }
 #endif
 
+    vm_memcpy_to((u32)(uintptr_t)buf, bytes, written);
+    if (bytes != local) free(bytes);
     return CELL_OK;
 }
 
@@ -1234,6 +1258,6 @@ s32 sys_process_get_paramsfo(void* buf)
 {
     /* PARAM.SFO data — return a minimal valid SFO with title ID */
     if (!buf) return CELL_EFAULT;
-    memset(yz_g2h(buf), 0, 256);
+    vm_memset((u32)(uintptr_t)buf, 0, 256);
     return CELL_OK;
 }

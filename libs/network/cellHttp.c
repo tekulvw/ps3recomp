@@ -831,7 +831,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         u32 copy = t->body_overflow_len;
         if (copy > size)
             copy = size;
-        memcpy(GUEST_PTR(buf, void*), t->body_overflow, copy);
+        vm_memcpy_to((uint32_t)(uintptr_t)buf, t->body_overflow, copy);
         filled += copy;
         t->body_received += copy;
 
@@ -862,11 +862,10 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         if (want == 0)
             break;
 
-        /* buf is a guest address (the overflow copy above already translates
-         * it); recv() into the raw value wrote to the host address of the same
-         * number whenever a body outgrew the header read. */
-        vm_note_host_write(GUEST_PTR(buf, char*) + filled, want);   /* kernel write into guest memory */
-        int n = recv(t->sock, GUEST_PTR(buf, char*) + filled, (int)want, 0);
+        char block[4096];
+        if (want > sizeof block) want = sizeof block;
+        int n = recv(t->sock, block, (int)want, 0);
+        if (n > 0) vm_memcpy_to((u32)(uintptr_t)buf + filled, block, (size_t)n);
         if (n < 0) {
             /* Error - if we already have some data, return it */
             if (filled > 0)
@@ -964,10 +963,10 @@ s32 cellHttpResponseGetAllHeaders(CellHttpTransId transId, void* headers, u32* i
                 u32 nlen = (u32)(colon - l), vlen = (u32)(lt - v);
                 if (pass == 0) { count++; strings += nlen + 1 + vlen + 1; }
                 else {
-                    memcpy(vm_base + at, l, nlen); vm_base[at + nlen] = 0;
+                    vm_memcpy_to(at, l, nlen); vm_write8(at + nlen, 0);
                     vm_write32(pool_ea + k * 8u, at);
                     at += nlen + 1;
-                    memcpy(vm_base + at, v, vlen); vm_base[at + vlen] = 0;
+                    vm_memcpy_to(at, v, vlen); vm_write8(at + vlen, 0);
                     vm_write32(pool_ea + k * 8u + 4u, at);
                     at += vlen + 1;
                     k++;

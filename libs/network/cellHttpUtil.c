@@ -244,7 +244,7 @@ s32 cellHttpUtilParseUri(CellHttpUri* uri, const char* url,
         }
         packed[offset++] = '\0';
     }
-    memcpy(GUEST_PTR(pool, void*), packed, needed);
+    vm_memcpy_to((uint32_t)(uintptr_t)pool, packed, needed);
     free(packed);
     for (int i = 0; i < 5; ++i) vm_write32(uri_ea + 4*i, pool_ea + offsets[i]);
     vm_write32(uri_ea + 20, port);

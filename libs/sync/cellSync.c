@@ -296,7 +296,7 @@ s32 cellSyncRwmRead(CellSyncRwm* rwm, void* dst)
         atomic_fetch_add(&rwm->readers, 1);
     }
 
-    memcpy(dst, rwm->buffer, rwm->size);
+    vm_memcpy_to((uint32_t)((u8*)dst - vm_base), rwm->buffer, rwm->size);
     atomic_fetch_sub(&rwm->readers, 1);
 
     return CELL_OK;
@@ -319,7 +319,7 @@ s32 cellSyncRwmTryRead(CellSyncRwm* rwm, void* dst)
         return CELL_SYNC_ERROR_BUSY;
     }
 
-    memcpy(dst, rwm->buffer, rwm->size);
+    vm_memcpy_to((uint32_t)((u8*)dst - vm_base), rwm->buffer, rwm->size);
     atomic_fetch_sub(&rwm->readers, 1);
 
     return CELL_OK;
@@ -349,7 +349,7 @@ s32 cellSyncRwmWrite(CellSyncRwm* rwm, const void* src)
         if (++spins > 1000) { SYNC_YIELD(); spins = 0; }
     }
 
-    memcpy(rwm->buffer, src, rwm->size);
+    vm_memcpy_to((uint32_t)((u8*)rwm->buffer - vm_base), src, rwm->size);
     atomic_store(&rwm->writer, 0);
 
     return CELL_OK;
@@ -371,7 +371,7 @@ s32 cellSyncRwmTryWrite(CellSyncRwm* rwm, const void* src)
         return CELL_SYNC_ERROR_BUSY;
     }
 
-    memcpy(rwm->buffer, src, rwm->size);
+    vm_memcpy_to((uint32_t)((u8*)rwm->buffer - vm_base), src, rwm->size);
     atomic_store(&rwm->writer, 0);
 
     return CELL_OK;
@@ -418,6 +418,12 @@ static int sq_trace(void){ static int v=-1; if(v<0) v=getenv("SYNC_QTRACE")?1:0;
 /* Apply op to ctrl atomically; op returns 0 to leave ctrl untouched. */
 typedef int (*sq_op)(uint32_t* x0, uint32_t* x4, uint32_t depth, uint32_t* pos);
 
+static void sq_notify(uint32_t q)
+{
+    if (spu_coh_is_reserved(q)) spu_coh_notify_write(q);
+    if ((q & 127u) > 120u && spu_coh_is_reserved(q+7u)) spu_coh_notify_write(q+7u);
+}
+
 static int sq_apply(uint32_t q, sq_op op, uint32_t* pos)
 {
     uint32_t depth = vm_read32(q + 0x0C);
@@ -428,7 +434,7 @@ static int sq_apply(uint32_t q, sq_op op, uint32_t* pos)
     if (ok) {
         uint32_t raw[2] = { ps3_bswap32(x0), ps3_bswap32(x4) };
         memcpy(vm_ptr8(q), raw, 8);
-        if (spu_coh_is_reserved(q)) spu_coh_notify_write(q);
+        sq_notify(q);
     }
     spu_coh_write_end();
     return ok;
@@ -440,7 +446,7 @@ static void sq_and(uint32_t q, uint32_t m0, uint32_t m4)
     { extern void spu_coh_host_rmw_mark(uint32_t, uint32_t); spu_coh_host_rmw_mark(q, 8); }
     uint32_t raw[2] = { ps3_bswap32(vm_read32(q) & m0), ps3_bswap32(vm_read32(q + 4) & m4) };
     memcpy(vm_ptr8(q), raw, 8);
-    if (spu_coh_is_reserved(q)) spu_coh_notify_write(q);
+    sq_notify(q);
     spu_coh_write_end();
 }
 
@@ -610,7 +616,7 @@ s32 cellSyncLFQueueInitialize(CellSyncLFQueue* queue, void* buffer,
     queue->buffer = (u8*)buffer;
     queue->direction = direction;
 
-    memset(buffer, 0, (size_t)size * depth);
+    vm_memset((uint32_t)((u8*)buffer - vm_base), 0, (size_t)size * depth);
 
     printf("[cellSync] LFQueueInitialize(size=%u, depth=%u, dir=%u)\n",
            size, depth, direction);
@@ -637,7 +643,7 @@ s32 cellSyncLFQueuePush(CellSyncLFQueue* queue, const void* data)
     }
 
     u32 tail = atomic_load(&queue->tail);
-    memcpy(queue->buffer + (size_t)tail * queue->elemSize,
+    vm_memcpy_to((uint32_t)(queue->buffer - vm_base) + tail * queue->elemSize,
            data, queue->elemSize);
     atomic_store(&queue->tail, (tail + 1) % queue->depth);
     atomic_fetch_add(&queue->count, 1);
@@ -666,7 +672,7 @@ s32 cellSyncLFQueueTryPush(CellSyncLFQueue* queue, const void* data)
     }
 
     u32 tail = atomic_load(&queue->tail);
-    memcpy(queue->buffer + (size_t)tail * queue->elemSize,
+    vm_memcpy_to((uint32_t)(queue->buffer - vm_base) + tail * queue->elemSize,
            data, queue->elemSize);
     atomic_store(&queue->tail, (tail + 1) % queue->depth);
     atomic_fetch_add(&queue->count, 1);
@@ -695,7 +701,7 @@ s32 cellSyncLFQueuePop(CellSyncLFQueue* queue, void* data)
     }
 
     u32 head = atomic_load(&queue->head);
-    memcpy(data, queue->buffer + (size_t)head * queue->elemSize,
+    vm_memcpy_to((uint32_t)((u8*)data - vm_base), queue->buffer + (size_t)head * queue->elemSize,
            queue->elemSize);
     atomic_store(&queue->head, (head + 1) % queue->depth);
     atomic_fetch_sub(&queue->count, 1);
@@ -724,7 +730,7 @@ s32 cellSyncLFQueueTryPop(CellSyncLFQueue* queue, void* data)
     }
 
     u32 head = atomic_load(&queue->head);
-    memcpy(data, queue->buffer + (size_t)head * queue->elemSize,
+    vm_memcpy_to((uint32_t)((u8*)data - vm_base), queue->buffer + (size_t)head * queue->elemSize,
            queue->elemSize);
     atomic_store(&queue->head, (head + 1) % queue->depth);
     atomic_fetch_sub(&queue->count, 1);

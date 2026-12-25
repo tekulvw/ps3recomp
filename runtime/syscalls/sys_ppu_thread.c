@@ -2,6 +2,7 @@
  * ps3recomp - PPU thread management syscalls (implementation)
  */
 
+#include "../memory/guest_output.h"
 #include <setjmp.h>
 #include "ppu_host_unwind.h"
 
@@ -432,20 +433,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
 
     /* Write thread ID to output pointer */
     if (tid_out_addr != 0) {
-        uint64_t* out = (uint64_t*)vm_to_host(tid_out_addr);
-        /* Store as big-endian u64 */
-        uint64_t be_id = thread_id;
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        be_id = ((be_id >> 56) & 0xFF) |
-                ((be_id >> 40) & 0xFF00) |
-                ((be_id >> 24) & 0xFF0000) |
-                ((be_id >>  8) & 0xFF000000ULL) |
-                ((be_id <<  8) & 0xFF00000000ULL) |
-                ((be_id << 24) & 0xFF0000000000ULL) |
-                ((be_id << 40) & 0xFF000000000000ULL) |
-                ((be_id << 56) & 0xFF00000000000000ULL);
-#endif
-        *out = be_id;
+        guest_output64(tid_out_addr, thread_id);
     }
 
     fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d flags=0x%llX\n",
@@ -634,21 +622,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
     /* Write exit status */
     if (status_addr != 0) {
         int64_t es = t->exit_status;
-        int64_t* out = (int64_t*)vm_to_host(status_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint64_t u = (uint64_t)es;
-        u = ((u >> 56) & 0xFF) |
-            ((u >> 40) & 0xFF00) |
-            ((u >> 24) & 0xFF0000) |
-            ((u >>  8) & 0xFF000000ULL) |
-            ((u <<  8) & 0xFF00000000ULL) |
-            ((u << 24) & 0xFF0000000000ULL) |
-            ((u << 40) & 0xFF000000000000ULL) |
-            ((u << 56) & 0xFF00000000000000ULL);
-        *out = (int64_t)u;
-#else
-        *out = es;
-#endif
+        guest_output64(status_addr, es);
     }
 
     /* Clean up */
@@ -1157,30 +1131,14 @@ int64_t sys_ppu_thread_get_priority(ppu_context* ctx)
         table_unlock();
         if (prio_addr != 0) {
             int32_t prio = 1000;
-            int32_t* out = (int32_t*)vm_to_host(prio_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-            uint32_t u = (uint32_t)prio;
-            u = ((u >> 24) & 0xFF) | ((u >> 8) & 0xFF00) |
-                ((u <<  8) & 0xFF0000) | ((u << 24) & 0xFF000000u);
-            *out = (int32_t)u;
-#else
-            *out = prio;
-#endif
+            guest_output32(prio_addr, prio);
         }
         return CELL_OK;
     }
 
     if (prio_addr != 0) {
         int32_t prio = t->priority;
-        int32_t* out = (int32_t*)vm_to_host(prio_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint32_t u = (uint32_t)prio;
-        u = ((u >> 24) & 0xFF) | ((u >> 8) & 0xFF00) |
-            ((u <<  8) & 0xFF0000) | ((u << 24) & 0xFF000000u);
-        *out = (int32_t)u;
-#else
-        *out = prio;
-#endif
+        guest_output32(prio_addr, prio);
     }
 
     table_unlock();
@@ -1255,15 +1213,7 @@ int64_t sys_ppu_thread_get_join_state(ppu_context* ctx)
     table_unlock();
 
     if (out_addr != 0) {
-        int32_t* out = (int32_t*)vm_to_host(out_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint32_t u = (uint32_t)joinable;
-        u = ((u >> 24) & 0xFF) | ((u >> 8) & 0xFF00) |
-            ((u <<  8) & 0xFF0000) | ((u << 24) & 0xFF000000u);
-        *out = (int32_t)u;
-#else
-        *out = joinable;
-#endif
+        guest_output32(out_addr, joinable);
     }
 
     return CELL_OK;
@@ -1286,40 +1236,15 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
         table_unlock();
         /* For the main thread, return sensible defaults */
         if (out_addr != 0) {
-            uint32_t* out = (uint32_t*)vm_to_host(out_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-            /* byteswap both fields */
-            uint32_t sa = VM_STACK_BASE;
-            uint32_t ss = VM_PPU_STACK_SIZE;
-            sa = ((sa >> 24) & 0xFF) | ((sa >> 8) & 0xFF00) |
-                 ((sa <<  8) & 0xFF0000) | ((sa << 24) & 0xFF000000u);
-            ss = ((ss >> 24) & 0xFF) | ((ss >> 8) & 0xFF00) |
-                 ((ss <<  8) & 0xFF0000) | ((ss << 24) & 0xFF000000u);
-            out[0] = sa;
-            out[1] = ss;
-#else
-            out[0] = VM_STACK_BASE;
-            out[1] = VM_PPU_STACK_SIZE;
-#endif
+            guest_output32(out_addr, VM_STACK_BASE);
+            guest_output32(out_addr + 4, VM_PPU_STACK_SIZE);
         }
         return CELL_OK;
     }
 
     if (out_addr != 0) {
-        uint32_t* out = (uint32_t*)vm_to_host(out_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint32_t sa = t->stack_addr;
-        uint32_t ss = t->stack_size;
-        sa = ((sa >> 24) & 0xFF) | ((sa >> 8) & 0xFF00) |
-             ((sa <<  8) & 0xFF0000) | ((sa << 24) & 0xFF000000u);
-        ss = ((ss >> 24) & 0xFF) | ((ss >> 8) & 0xFF00) |
-             ((ss <<  8) & 0xFF0000) | ((ss << 24) & 0xFF000000u);
-        out[0] = sa;
-        out[1] = ss;
-#else
-        out[0] = t->stack_addr;
-        out[1] = t->stack_size;
-#endif
+        guest_output32(out_addr, t->stack_addr);
+        guest_output32(out_addr + 4, t->stack_size);
     }
 
     table_unlock();

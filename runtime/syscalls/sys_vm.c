@@ -23,6 +23,7 @@
  * instead of corrupting memory with a guessed layout.
  */
 
+#include "../memory/guest_output.h"
 #include "sys_vm.h"
 #include <stdio.h>
 #include <string.h>
@@ -37,12 +38,7 @@ static uint32_t s_vm_bump_ptr = SYS_VM_REGION_BASE;
 
 static void write_be32(uint32_t addr, uint32_t val)
 {
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
-#endif
-    *p = val;
+    guest_output32(addr, val);
 }
 
 static sys_vm_map_info* find_map(uint32_t addr)

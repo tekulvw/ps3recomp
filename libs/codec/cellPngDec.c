@@ -494,7 +494,7 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
         u64 dst_pitch = dataCtrlParam_addr ? vm_read64(dataCtrlParam_addr + 0) : 0;
         if (dst_pitch < row_bytes) dst_pitch = row_bytes;
         for (u32 y = 0; y < (u32)h; y++)
-            memcpy(vm_base + data_addr + (u64)y * dst_pitch,
+            vm_memcpy_to(data_addr + (u64)y * dst_pitch,
                    pixels + (u64)y * row_bytes, row_bytes);
         stbi_image_free(pixels);
 

@@ -75,6 +75,7 @@ static int FS_STAT64(const char* p, fs_stat64_t* s)
 typedef struct stat fs_stat64_t;
 #endif
 
+#include "../memory/guest_fread.h"
 extern "C" uint8_t* vm_base;
 extern "C" void ppu_guest_caller(char* out, size_t n);
 extern "C" uint32_t ppu_vm_size;
@@ -473,7 +474,7 @@ static void cellFsClose(ppu_context* ctx)
  * nothing already in the buffer is disturbed. */
 static inline void fs_prefault(uint32_t buf, uint64_t len)
 {
-    if (!vm_base || !len) return;
+    if (g_guest_output || !vm_base || !len) return; /* staged reads need no prefault */
     volatile uint8_t* p = (volatile uint8_t*)(vm_base + buf);
     for (uint64_t o = 0; o < len; o += 0x1000) p[o] = p[o];
     p[len - 1] = p[len - 1];
@@ -498,7 +499,7 @@ static void cellFsRead(ppu_context* ctx)
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     fs_prefault(buf, nbytes);
     vm_note_write(buf, (size_t)nbytes);   /* kernel write into guest memory */
-    size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
+    size_t n = guest_fread(buf, (size_t)nbytes, f);   /* raw bytes, no swap */
     vm_note_write_check(n < (size_t)nbytes && ferror(f) && errno == EFAULT, "cellFsRead");
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
@@ -768,10 +769,9 @@ static void cellFsReaddir(ppu_context* ctx)
     uint8_t type = (stat(full, &st) == 0 && (st.st_mode & S_IFDIR))
                    ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
     size_t nl = strlen(e->d_name); if (nl > 255) nl = 255;
-    vm_base[dirent + 0] = type;
-    vm_base[dirent + 1] = (uint8_t)nl;
-    for (size_t i = 0; i < nl; i++) vm_base[dirent + 2 + i] = (uint8_t)e->d_name[i];
-    vm_base[dirent + 2 + nl] = 0;
+    uint8_t record[258] = {type, (uint8_t)nl};
+    memcpy(record + 2, e->d_name, nl);
+    guest_output(dirent, record, nl+3);
     if (nread_ptr) vm_write64(nread_ptr, 0x102);
     ctx->gpr[3] = CELL_OK;
 }
@@ -818,7 +818,7 @@ static void cellFsGetDirectoryEntries(ppu_context* ctx)
             break;
         }
         uint32_t out = entries + count * 312;
-        memset(vm_base + out, 0, 312);
+        guest_output(out, nullptr, 312);
         bool directory = (st.st_mode & S_IFDIR) != 0;
         write_stat(out, (directory ? CELL_FS_S_IFDIR : CELL_FS_S_IFREG) |
                         (uint32_t(st.st_mode) & 0777), uint64_t(st.st_size));
@@ -827,9 +827,9 @@ static void cellFsGetDirectoryEntries(ppu_context* ctx)
         vm_write64(out + 0x1C, uint64_t(st.st_ctime));
         size_t length = strlen(entry->d_name);
         if (length > 255) length = 255;
-        vm_base[out + 52] = directory ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
-        vm_base[out + 53] = uint8_t(length);
-        memcpy(vm_base + out + 54, entry->d_name, length);
+        const uint8_t header[2] = {uint8_t(directory ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG), uint8_t(length)};
+        guest_output(out + 52, header, 2);
+        guest_output(out + 54, entry->d_name, length);
     }
     vm_write32(count_ptr, count);
 }
@@ -998,7 +998,7 @@ static void cellFsAioRead(ppu_context* ctx)
         const int64_t pos = (int64_t)HOST_FTELL64(f);
         if (HOST_FSEEK64(f, offset) == 0) {
             vm_note_write(buf, (size_t)size);   /* kernel write into guest memory */
-            n = fread(vm_base + buf, 1, (size_t)size, f);
+            n = guest_fread(buf, (size_t)size, f);
             vm_note_write_check(n < (size_t)size && ferror(f) && errno == EFAULT, "cellFsReadWithOffset");
         }
         if (pos >= 0) HOST_FSEEK64(f, pos);

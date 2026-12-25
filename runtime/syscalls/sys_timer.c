@@ -5,6 +5,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE /* tm_gmtoff on glibc */
 #endif
+#include "../memory/guest_output.h"
 #include "sys_timer.h"
 #include "../diagnostics/audio_chronology.h"
 #include <errno.h>
@@ -115,28 +116,12 @@ uint64_t ppu_timebase_now(void)
 
 static void write_be32(uint32_t addr, uint32_t val)
 {
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
-#endif
-    *p = val;
+    guest_output32(addr, val);
 }
 
 static void write_be64(uint32_t addr, uint64_t val)
 {
-    uint64_t* p = (uint64_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 56) & 0xFFULL) |
-          ((val >> 40) & 0xFF00ULL) |
-          ((val >> 24) & 0xFF0000ULL) |
-          ((val >>  8) & 0xFF000000ULL) |
-          ((val <<  8) & 0xFF00000000ULL) |
-          ((val << 24) & 0xFF0000000000ULL) |
-          ((val << 40) & 0xFF000000000000ULL) |
-          ((val << 56) & 0xFF00000000000000ULL);
-#endif
-    *p = val;
+    guest_output64(addr, val);
 }
 
 /* ---------------------------------------------------------------------------

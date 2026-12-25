@@ -252,7 +252,7 @@ s32 cellFontFTRenderGlyph(const CellFontFT* font, u32 charCode,
     /* If caller provided a buffer, zero it */
     u32 buf_ea = vm_read32(img_ea + FTIMG_O_BUFFER);
     if (buf_ea) {
-        memset(vm_base + buf_ea, 0, (size_t)(w * hh));
+        vm_memset(buf_ea, 0, (size_t)(w * hh));
     }
 
     return CELL_OK;

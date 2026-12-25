@@ -14,7 +14,7 @@ static int sail_audio_enabled(void){const char* e=getenv("PS3RECOMP_SAIL_ATRAC_A
 static int sail_audio_busy_locked(int i){return s_audio[i].owner.active;}
 static s32 sail_audio_get_format_locked(int i,u32 out){
     if(!s_audio[i].owner.active || !s_audio[i].pcm.samples)return SAIL_SOUND_INVALID_STATE;
-    memcpy(vm_base+out,s_audio[i].format,24);vm_base[out+2]=1;vm_base[out+3]=0;return CELL_OK;
+    vm_memcpy_to(out,s_audio[i].format,24);vm_base[out+2]=1;vm_base[out+3]=0;return CELL_OK;
 }
 static s32 sail_audio_time_locked(int i,u64 pts,u32 out){
     if(!s_audio[i].owner.active || !s_audio[i].pcm.samples)return SAIL_SOUND_INVALID_STATE;
@@ -80,10 +80,10 @@ static s32 sail_audio_start(u32 player,SailDescriptor* d,u64 offset,u64 length,u
     if(!result || result>UINT32_MAX || (result&127) || !sail_desc_range(result,size)){
         sail_audio_pcm_release(&pcm);if(result)h->uncertain=1;return result?SAIL_SOUND_INVALID_STATE:SAIL_SOUND_MEMORY;
     }
-    h->scratch=(u32)result;h->buffer=h->scratch+128;memset(vm_base+h->scratch,0,size);
+    h->scratch=(u32)result;h->buffer=h->scratch+128;vm_memset(h->scratch,0,size);
     /* Packed BE float PCM, sample count and sample rate from actual decoder. */
     const u8 format[24]={1,(u8)pcm.channels,8,0,0,0,0xbb,0x80,0,0,0,(u8)(pcm.channels==6?9:2),0};
-    memcpy(a->format,format,24);memset(a->format+12,0xff,12);memcpy(vm_base+h->scratch,a->format,24);
+    memcpy(a->format,format,24);memset(a->format+12,0xff,12);vm_memcpy_to(h->scratch,a->format,24);
     /* Decode priming PCM but publish only at/after the container presentation
      * start. Negative preroll is media data, not a public playing-frame clock.
      * Preserve absolute PTS; never clamp or rewrite the guest's movie clock. */

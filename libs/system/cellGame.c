@@ -368,7 +368,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     if (dir_ea) {
         size_t len = strlen(s_title_id);
         if (len > CELL_GAME_DIRNAME_SIZE - 1) len = CELL_GAME_DIRNAME_SIZE - 1;
-        memcpy(vm_base + dir_ea, s_title_id, len);
+        vm_memcpy_to(dir_ea, s_title_id, len);
         vm_base[dir_ea + len] = '\0';
     }
 
@@ -415,13 +415,13 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
         int n = s_check_is_disc
               ? snprintf(tmp, sizeof tmp, "/dev_bdvd/PS3_GAME")
               : snprintf(tmp, sizeof tmp, "/dev_hdd0/game/%s", s_check_dir);
-        memcpy(vm_base + cip_ea, tmp, (size_t)n + 1);
+        vm_memcpy_to(cip_ea, tmp, (size_t)n + 1);
     }
     if (usr_ea) {
         int n = s_check_is_disc
               ? snprintf(tmp, sizeof tmp, "/dev_bdvd/PS3_GAME/USRDIR")
               : snprintf(tmp, sizeof tmp, "/dev_hdd0/game/%s/USRDIR", s_check_dir);
-        memcpy(vm_base + usr_ea, tmp, (size_t)n + 1);
+        vm_memcpy_to(usr_ea, tmp, (size_t)n + 1);
     }
 
     return CELL_OK;
@@ -509,7 +509,7 @@ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
     uint32_t cb  = GAMEDATA_CB_BASE;
     uint32_t get = cb + 0x20;
     uint32_t set = get + 0xC00;
-    memset(vm_base + cb, 0, (set + 0x20) - cb);
+    vm_memset(cb, 0, (set + 0x20) - cb);
 
     /* CellGameDataStatGet (offsets per SDK, RPCS3-verified). */
     vm_write32(get + 0x000, (u32)content_free_kb());
@@ -738,11 +738,11 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
     char guest_path[CELL_GAME_PATH_MAX];
     if (cip_ea) {
         snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s", create_dir);
-        memcpy(vm_base + cip_ea, guest_path, strlen(guest_path) + 1);
+        vm_memcpy_to(cip_ea, guest_path, strlen(guest_path) + 1);
     }
     if (usr_ea) {
         snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s/USRDIR", create_dir);
-        memcpy(vm_base + usr_ea, guest_path, strlen(guest_path) + 1);
+        vm_memcpy_to(usr_ea, guest_path, strlen(guest_path) + 1);
     }
 
     return CELL_OK;

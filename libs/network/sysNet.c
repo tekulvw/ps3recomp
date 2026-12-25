@@ -206,12 +206,12 @@ static int read_sockaddr(uint32_t ea, struct sockaddr_in* out)
 static void write_sockaddr(uint32_t ea, uint32_t len_ea, const struct sockaddr_in* in)
 {
     if (ea) {
-        uint8_t* p = GUEST_PTR(ea, uint8_t*);
-        memset(p, 0, 16);
+        uint8_t p[16] = {0};
         p[0] = 16;
         p[1] = SYS_NET_AF_INET;
         memcpy(p + 2, &in->sin_port, 2);
         memcpy(p + 4, &in->sin_addr, 4);
+        vm_memcpy_to(ea, p, sizeof p);
     }
     if (len_ea) vm_write32(len_ea, 16);
 }
@@ -663,26 +663,22 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
 
-/* Whether the last socket call failed because it could not write its buffer
- * (a guest page the write watch protects without an announcement). */
-static int host_access_fault(void)
-{
-#ifdef _WIN32
-    return WSAGetLastError() == WSAEFAULT;
-#else
-    return errno == EFAULT;
-#endif
-}
-
+/* Preserve one host receive per packet. Only publish the returned bytes,
+ * after filtering, with no lock held across a potentially blocking call. */
 int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
-    vm_note_host_write(GUEST_PTR(EA(buf), char*), len);   /* kernel write into guest memory */
-    int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
-    vm_note_write_check(n == HOST_SOCKET_ERROR && host_access_fault(), "sys_net recv");
+    if ((!buf && len) || len > INT32_MAX) return fail(SYS_NET_EFAULT);
+    char local[2048];
+    char* packet = len <= sizeof local ? local : (char*)malloc(len);
+    if (!packet) return fail(SYS_NET_ENOMEM);
+    int n = recv(s_sockets[s].host_fd, packet, (int)len, host_recv_flags(flags));
+    int result = n == HOST_SOCKET_ERROR ? host_fail() : n;
+    if (n > 0) vm_memcpy_to(EA(buf), packet, (size_t)n);
+    if (packet != local) free(packet);
     if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
-    return n == HOST_SOCKET_ERROR ? host_fail() : n;
+    return result;
 }
 
 int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
@@ -699,19 +695,29 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
         if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
         memset(&a, 0, sizeof(a));
         alen = sizeof(a);
-        vm_note_host_write(GUEST_PTR(EA(buf), char*), len);   /* kernel write into guest memory */
-        n = recvfrom(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len,
+        if ((!buf && len) || len > INT32_MAX) return fail(SYS_NET_EFAULT);
+        char local[2048];
+        char* packet = len <= sizeof local ? local : (char*)malloc(len);
+        if (!packet) return fail(SYS_NET_ENOMEM);
+        n = recvfrom(s_sockets[s].host_fd, packet, (int)len,
                      host_recv_flags(flags), (struct sockaddr*)&a, &alen);
-        vm_note_write_check(n == HOST_SOCKET_ERROR && host_access_fault(), "sys_net recvfrom");
-        if (n == HOST_SOCKET_ERROR) return host_fail();
+        if (n == HOST_SOCKET_ERROR) {
+            int result = host_fail();
+            if (packet != local) free(packet);
+            return result;
+        }
         if (s_sockets[s].p2p && n > 0) {
             uint32_t un = (uint32_t)n;
             uint16_t port = ntohs(a.sin_port);
-            if (np_psnr_p2p_filter(GUEST_PTR(EA(buf), char*), &un, (uint8_t*)&a.sin_addr, &port))
-                continue;                     /* psnr's own packet */
-            n = (int)un;                      /* possibly a peer's, unwrapped */
+            if (np_psnr_p2p_filter(packet, &un, (uint8_t*)&a.sin_addr, &port)) {
+                if (packet != local) free(packet);
+                continue;
+            }
+            n = (int)un;
             a.sin_port = htons(port);
         }
+        if (n > 0) vm_memcpy_to(EA(buf), packet, (size_t)n);
+        if (packet != local) free(packet);
         break;
     } while (1);
     if (net_trace()) trace("recvfrom", s, n, &a);
@@ -1002,7 +1008,7 @@ int32_t sys_net_bnet_inet_pton(int32_t family, const char* src, void* dst)
     int result = inet_pton(AF_INET, text, &address);
     /* Parse into a temporary so invalid text never changes guest output.
      * Copy bytes verbatim: the guest needs network order, not host integers. */
-    if (result == 1) memcpy(output, &address, sizeof(address));
+    if (result == 1) vm_memcpy_to(EA(dst), &address, sizeof(address));
     return result;
 }
 
@@ -1011,7 +1017,7 @@ int32_t sys_net_bnet_inet_aton(const char* cp, uint32_t* inp)
     struct in_addr a;
     const char* s = GUEST_PTR(EA(cp), const char*);
     if (!s || inet_pton(AF_INET, s, &a) != 1) return 0;
-    if (inp) memcpy(vm_ptr8(EA(inp)), &a, 4);
+    if (inp) vm_memcpy_to(EA(inp), &a, 4);
     return 1;
 }
 
@@ -1027,8 +1033,10 @@ uint32_t sys_net_bnet_inet_ntoa(uint32_t addr)
 {
     uint32_t ea = scratch(&s_ntoa_ea, 16);
     if (!ea) return 0;
-    snprintf((char*)vm_ptr8(ea), 16, "%u.%u.%u.%u",
+    char text[16];
+    snprintf(text, sizeof text, "%u.%u.%u.%u",
              addr >> 24, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF);
+    vm_memcpy_to(ea, text, strlen(text)+1);
     return ea;
 }
 
@@ -1048,15 +1056,15 @@ uint32_t sys_net_bnet_gethostbyname(const char* name)
     }
     const struct sockaddr_in* sa = (const struct sockaddr_in*)res->ai_addr;
 
-    memset(vm_ptr8(h), 0, HOSTENT_SCRATCH);
+    vm_memset(h, 0, HOSTENT_SCRATCH);
     vm_write32(h + 0,  h + 64);           /* h_name */
     vm_write32(h + 4,  h + 32);           /* h_aliases -> { NULL } */
     vm_write32(h + 8,  SYS_NET_AF_INET);  /* h_addrtype */
     vm_write32(h + 12, 4);                /* h_length */
     vm_write32(h + 16, h + 40);           /* h_addr_list -> { &addr, NULL } */
     vm_write32(h + 40, h + 48);
-    memcpy(vm_ptr8(h + 48), &sa->sin_addr, 4);
-    strncpy((char*)vm_ptr8(h + 64), host, HOSTENT_SCRATCH - 65);
+    vm_memcpy_to(h + 48, &sa->sin_addr, 4);
+    vm_memcpy_to(h + 64, host, strnlen(host, HOSTENT_SCRATCH - 65));
 
     char ip[16];
     printf("[sys_net] gethostbyname('%s') -> %s\n", host, ip_str(&sa->sin_addr, ip));

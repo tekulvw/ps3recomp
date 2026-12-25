@@ -2,6 +2,7 @@
  * ps3recomp - Filesystem syscalls (implementation)
  */
 
+#include "../memory/guest_fread.h"
 #include "sys_fs.h"
 #include "../../include/ps3emu/vfs_overlay.h"
 #include "../../include/ps3emu/fs_mount.h"
@@ -38,28 +39,12 @@ char            g_sys_fs_root[512] = ".";
 
 static void write_be32(uint32_t addr, uint32_t val)
 {
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
-#endif
-    *p = val;
+    guest_output32(addr, val);
 }
 
 static void write_be64(uint32_t addr, uint64_t val)
 {
-    uint64_t* p = (uint64_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 56) & 0xFFULL) |
-          ((val >> 40) & 0xFF00ULL) |
-          ((val >> 24) & 0xFF0000ULL) |
-          ((val >>  8) & 0xFF000000ULL) |
-          ((val <<  8) & 0xFF00000000ULL) |
-          ((val << 24) & 0xFF0000000000ULL) |
-          ((val << 40) & 0xFF000000000000ULL) |
-          ((val << 56) & 0xFF00000000000000ULL);
-#endif
-    *p = val;
+    guest_output64(addr, val);
 }
 
 /* ---------------------------------------------------------------------------
@@ -668,7 +653,6 @@ int64_t sys_fs_read(ppu_context* ctx)
     if (!f->active || !f->fp)
         return (int64_t)(int32_t)CELL_EBADF;
 
-    void* buf = vm_to_host(buf_addr);
     long pos_before = ftell(f->fp);
     /* The VM commits pages on first user-mode touch; a read the CRT hands to
      * the kernel (anything past its 4 KB buffer) into a still-reserved page
@@ -679,7 +663,7 @@ int64_t sys_fs_read(ppu_context* ctx)
     /* A kernel write into guest memory: announce it to the write watch (the
      * commit above already released the range; this states the contract). */
     vm_note_write(buf_addr, (size_t)size);
-    size_t nread = fread(buf, 1, (size_t)size, f->fp);
+    size_t nread = guest_fread(buf_addr, (size_t)size, f->fp);
     vm_note_write_check(nread < (size_t)size && ferror(f->fp) && errno == EFAULT, "sys_fs read");
 
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
@@ -709,7 +693,7 @@ int64_t sys_fs_read(ppu_context* ctx)
       static int s_fsdbg = -1;   /* per read: read once */
       if (s_fsdbg < 0) s_fsdbg = getenv("FLOW_FSDBG") ? 1 : 0;
       if (s_fsdbg) {
-        const unsigned char* b = (const unsigned char*)buf;
+        const unsigned char* b = (const unsigned char*)vm_to_host(buf_addr);
         fprintf(stderr, "[FSDBG] read fd=%d '%s' pos=%ld want=%llu got=%zu"
                         " head=%02X%02X%02X%02X lr=0x%08X\n",
                 fd, f->path, pos_before, (unsigned long long)size, nread,
@@ -1041,7 +1025,7 @@ int64_t sys_fs_readdir(ppu_context* ctx)
 #endif
 
     if (dirent_addr != 0 && name != NULL) {
-        uint8_t* out = (uint8_t*)vm_to_host(dirent_addr);
+        uint8_t out[2+255+1];
         uint8_t namlen = (uint8_t)strlen(name);
         if (namlen > 255) namlen = 255;
 
@@ -1049,6 +1033,7 @@ int64_t sys_fs_readdir(ppu_context* ctx)
         out[1] = namlen;
         memcpy(out + 2, name, namlen);
         out[2 + namlen] = '\0';
+        guest_output(dirent_addr, out, 3u+namlen);
     }
 
     if (nread_addr != 0) {

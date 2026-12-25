@@ -6,6 +6,7 @@
  */
 
 #include "../../runtime/memory/vm_watch.h"
+#include "../../runtime/memory/guest_fread.h"
 #include "cellSaveData.h"
 #include "ps3_psf.h"
 #include "ps3emu/guest_call.h"
@@ -187,7 +188,7 @@ static uint32_t scratch_alloc(uint32_t size)
     uint32_t addr = s_scratch_next;
     s_scratch_next += size;
     /* Zero-init */
-    memset(vm_base + addr, 0, size);
+    vm_memset(addr, 0, size);
     return addr;
 }
 
@@ -287,7 +288,7 @@ static void marshal_statget_init(uint32_t addr, int is_new, const char* dirName,
     vm_write64(addr + 24,   0);              /* dir.st_ctime */
     if (dirName) {
         size_t len = strnlen(dirName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
-        memcpy(vm_base + addr + 32, dirName, len);
+        vm_memcpy_to(addr + 32, dirName, len);
         ((char*)vm_base)[addr + 32 + len] = 0;
     }
     /* getParam (+64..+1615) left zero — no PARAM.SFO data */
@@ -324,7 +325,7 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
         vm_write64(get_ea + 8, (u64)input->dir.st_atime);
         vm_write64(get_ea + 16, (u64)input->dir.st_mtime);
         vm_write64(get_ea + 24, (u64)input->dir.st_ctime);
-        memcpy(vm_base + get_ea + 64, &input->getParam, 1552);
+        vm_memcpy_to(get_ea + 64, &input->getParam, 1552);
         vm_write32(get_ea + 64 + 1280, input->getParam.attribute);
         vm_write32(get_ea + 1616, input->bind);
         vm_write32(get_ea + 1620, (u32)input->sizeKB);
@@ -341,7 +342,7 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
             vm_write64(dst + 16, (u64)f->st_atime);
             vm_write64(dst + 24, (u64)f->st_mtime);
             vm_write64(dst + 32, (u64)f->st_ctime);
-            memcpy(vm_base + dst + 40, f->fileName, CELL_SAVEDATA_FILENAME_SIZE);
+            vm_memcpy_to(dst + 40, f->fileName, CELL_SAVEDATA_FILENAME_SIZE);
         }
     }
     /* StatSet zero-init by scratch_alloc */
@@ -704,7 +705,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
         vm_note_host_write(set->fileBuf, read_size);   /* a guest buffer: kernel write */
-        size_t got = fread(set->fileBuf, 1, read_size, fp);
+        size_t got = guest_fread((u32)((uintptr_t)set->fileBuf - (uintptr_t)vm_base), read_size, fp);
         int failed = ferror(fp);
         if (fclose(fp) != 0) failed = 1;
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)got;
@@ -1151,7 +1152,7 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
     }
     marshal_cbresult_init(cb, CELL_SAVEDATA_CBRESULT_OK_NEXT, (u32)(uintptr_t)userdata);
     vm_write32(get, count); vm_write32(get + 4, listed); vm_write32(get + 8, list);
-    if (listed) memcpy(vm_base + list, dirs, listed * 48);
+    if (listed) vm_memcpy_to(list, dirs, listed * 48);
     free(dirs);
     g_ps3_guest_caller((u32)(uintptr_t)funcFixed, cb, get, set, 0, 0, 0, 0, 0);
     s32 result = marshal_cbresult_read_result(cb);

@@ -2,6 +2,7 @@
  * ps3recomp - Kernel mutex syscalls (implementation)
  */
 
+#include "../memory/guest_output.h"
 #include "sys_mutex.h"
 #include "../platform/darwin_compat.h"
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
@@ -55,12 +56,7 @@ static int mtx_find_free(void)
 /* Byteswap helper for writing u32 to guest memory */
 static void write_be32(uint32_t addr, uint32_t val)
 {
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
-#endif
-    *p = val;
+    guest_output32(addr, val);
 }
 
 /* ---------------------------------------------------------------------------

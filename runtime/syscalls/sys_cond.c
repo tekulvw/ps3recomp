@@ -5,6 +5,7 @@
  * Keep explicit wait records under a separate lock; signals never need the
  * guest mutex, and a later waiter cannot steal an earlier waiter's wakeup.
  */
+#include "../memory/guest_output.h"
 #include "sys_cond.h"
 #include "../memory/vm.h"
 #include <string.h>
@@ -85,10 +86,7 @@ int64_t sys_cond_create(ppu_context* ctx)
         c->active = 1;
         g_cond_id_addr[i + 1] = out;
         if (out) {
-            uint8_t* p = vm_to_host(out);
-            uint32_t id = i + 1;
-            p[0] = (uint8_t)(id >> 24); p[1] = (uint8_t)(id >> 16);
-            p[2] = (uint8_t)(id >> 8); p[3] = (uint8_t)id;
+            guest_output32(out, i + 1);
         }
         if (getenv("PS3_SYNCLOG") || getenv("YDKJ_SYNCLOG")) {
             char name[9]; memcpy(name, c->name, 8); name[8] = 0;

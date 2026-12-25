@@ -78,7 +78,7 @@ s32 cellAdecAtrac3pDecode(CellAdecAtrac3pHandle handle, const void* au, u32 auSi
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
     /* Output silence */
-    memset(GUEST_PTR(pcmOut, void*), 0, frameBytes);
+    vm_memset((uint32_t)(uintptr_t)pcmOut, 0, frameBytes);
 
     if (info) {
         CellAdecAtrac3pPcmInfo host_pcm;

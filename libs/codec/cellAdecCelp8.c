@@ -68,7 +68,7 @@ s32 cellAdecCelp8Decode(CellAdecCelp8Handle handle, const void* frame, u32 frame
     if (!pcmOut) return (s32)CELL_ADEC_CELP8_ERROR_INVALID_ARGUMENT;
 
     /* Output silence: 160 samples of 16-bit mono */
-    memset(GUEST_PTR(pcmOut, s16*), 0,
+    vm_memset((uint32_t)(uintptr_t)pcmOut, 0,
            CELL_ADEC_CELP8_SAMPLES_PER_FRAME * sizeof(s16));
     if (numSamples) vm_write32((u32)(uintptr_t)numSamples, (u32)CELL_ADEC_CELP8_SAMPLES_PER_FRAME);
     return CELL_OK;

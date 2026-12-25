@@ -48,7 +48,7 @@ void spurs_taskset_bitset_update(uint32_t bitset_ea, uint32_t taskId, int set)
     spu_coh_write_begin(bitset_ea + taskId / 8, 1);
     { extern void spu_coh_host_rmw_mark(uint32_t, uint32_t); spu_coh_host_rmw_mark(bitset_ea + taskId / 8, 1); }
     if (set) *p |= m; else *p &= (uint8_t)~m;
-    spu_coh_notify_write(bitset_ea);
+    spu_coh_notify_write(bitset_ea + taskId / 8);
     spu_coh_write_end();
 }
 
@@ -68,7 +68,7 @@ uint32_t spurs_taskset_take_slot(uint32_t taskset_ea, uint32_t max_tasks)
         const uint8_t m = (uint8_t)(0x80u >> (t % 8));
         if (!(en[t / 8] & m)) { en[t / 8] |= m; slot = t; break; }
     }
-    if (slot < max_tasks) spu_coh_notify_write(taskset_ea + CSTS_ENABLED);
+    if (slot < max_tasks) spu_coh_notify_write(taskset_ea + CSTS_ENABLED + slot / 8);
     spu_coh_write_end();
     return slot;
 }

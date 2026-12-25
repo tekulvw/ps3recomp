@@ -9,6 +9,7 @@
 #include "cellSsl.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 -- out-params are guest EAs */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -74,10 +75,7 @@ s32 cellSslCertGetSerialNumber(CellSslCertId certId, u8* serial, u32* serialSize
 
     /* Fake serial number */
     if (vm_read32((u32)(uintptr_t)serialSize) >= 4) {
-        serial[0] = 0x01;
-        serial[1] = 0x00;
-        serial[2] = 0x00;
-        serial[3] = 0x01;
+        vm_write32((u32)(uintptr_t)serial, 0x01000001);
         vm_write32((u32)(uintptr_t)serialSize, 4);
     }
     return CELL_OK;
@@ -116,25 +114,31 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
     if (!buf || size == 0)
         return (s32)CELL_SSL_ERROR_INVALID_ARG;
 
+    u8 local[1024];
+    u8* bytes = size <= sizeof local ? local : (u8*)malloc((size_t)size);
+    if (!bytes) return (s32)CELL_SSL_ERROR_NO_MEMORY;
+    size_t written = (size_t)size;
 #ifdef _WIN32
-    NTSTATUS status = BCryptGenRandom(NULL, buf, size,
+    NTSTATUS status = BCryptGenRandom(NULL, bytes, size,
                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     if (status != 0) {
         /* Fallback: fill with pseudo-random */
         for (u32 i = 0; i < size; i++)
-            buf[i] = (u8)(i * 37 + 13);
+            bytes[i] = (u8)(i * 37 + 13);
     }
 #else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
-        vm_note_host_write(buf, size);   /* a guest buffer: kernel write */
-        read(fd, buf, size);
+        ssize_t got = read(fd, bytes, size);
+        written = got > 0 ? (size_t)got : 0;
         close(fd);
     } else {
         for (u32 i = 0; i < size; i++)
-            buf[i] = (u8)(i * 37 + 13);
+            bytes[i] = (u8)(i * 37 + 13);
     }
 #endif
 
+    vm_memcpy_to((u32)(uintptr_t)buf, bytes, written);
+    if (bytes != local) free(bytes);
     return CELL_OK;
 }

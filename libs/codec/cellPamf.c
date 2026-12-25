@@ -64,7 +64,7 @@ s32 cellPamfReaderInitialize(CellPamfReader* p,void* addr,u64 fileSize,u32 attri
     s32 rc=header(h,fileSize,attribute,&hs,&ds);if(rc)return rc;
     /* Refuse overlap so reader creation cannot corrupt its backing header. */
     if((u64)r<(u64)h+hs && (u64)h<(u64)r+128)return FAIL_ARG;
-    memset(vm_base+r,0,128);vm_write64(r,hs);vm_write64(r+8,ds);
+    vm_memset(r,0,128);vm_write64(r,hs);vm_write64(r+8,ds);
     vm_write32(r+0x10,attribute);w16(r+0x16,vm_read32(h+4)==0x30303431?41:40);
     vm_write32(r+0x24,h);vm_write32(r+0x28,h+0x50);vm_write32(r+0x2c,h+0x70);
     vm_write32(r+0x30,h+0x82);vm_write32(r+0x34,h+0x88);return CELL_OK;
@@ -132,7 +132,7 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader*p,void*out,u32 size) {
         if(vm_base[d+2]&0x40) {b[q]=vm_base[d+20]>>5;b[q+1]=(vm_base[d+20]>>4)&1;memcpy(b+q+2,vm_base+d+21,3);}
         if(t==0) {b[27]=vm_base[d+24]>>7;b[28]=(vm_base[d+24]>>6)&1;b[29]=(vm_base[d+24]>>4)&3;b[30]=vm_base[d+24]&3;b[31]=vm_base[d+25];}
     } else {b[3]=vm_base[d+3]&15;b[4]=vm_base[d+2]&15;if(t==3)b[7]=vm_base[d+4]>>6;}
-    memcpy(vm_base+o,b,n);return CELL_OK;
+    vm_memcpy_to(o,b,n);return CELL_OK;
 }
 s32 cellPamfStreamTypeToEsFilterId(u8 t,u8 ch,void*out) {
     u32 o=EA(out);if(!range(o,16)||t>5||ch>15)return FAIL_ARG;

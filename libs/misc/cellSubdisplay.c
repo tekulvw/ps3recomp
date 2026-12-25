@@ -70,7 +70,7 @@ s32 cellSubdisplayGetTouchData(CellSubdisplayTouchData* data)
     if (!data) return (s32)CELL_SUBDISPLAY_ERROR_INVALID_ARGUMENT;
 
     /* No sub-display connected, return empty data */
-    memset(GUEST_PTR(data, CellSubdisplayTouchData*), 0, sizeof(*data));
+    vm_memset((uint32_t)(uintptr_t)data, 0, sizeof(*data));
     return CELL_OK;
 }
 

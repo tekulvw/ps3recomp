@@ -6,6 +6,7 @@
  */
 
 #include "cellSysutil.h"
+#include "../../runtime/memory/guest_output.h"
 #include "ps3emu/guest_call.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -572,8 +573,8 @@ s32 cellSysCacheMount(char* param)
     snprintf(s_cache_path, CELL_SYSCACHE_PATH_MAX, "/dev_hdd1/cache/%s", cache_id);
     size_t n = strlen(s_cache_path);
     if (n > 135) n = 135;
-    memcpy(vm_base + ea + 0x20, s_cache_path, n);
-    vm_base[ea + 0x20 + n] = '\0';
+    guest_output(ea + 0x20, s_cache_path, n);
+    vm_write8(ea + 0x20 + n, 0);
     s_cache_mounted = 1;
 
     /* The guest path above is only half the mount: /dev_hdd1 must also exist as
@@ -635,8 +636,8 @@ s32 cellDiscGameGetBootDiscInfo(void* getParam)
         size_t n = strlen(tid);
         if (n > CELL_DISCGAME_SYSP_TITLEID_SIZE - 1)
             n = CELL_DISCGAME_SYSP_TITLEID_SIZE - 1;
-        memcpy(vm_base + ea, tid, n);
-        vm_base[ea + n] = '\0';
+        guest_output(ea, tid, n);
+        vm_write8(ea + n, 0);
     }
 
     /* PS3_DISCGAME_BOOT=0 reports NOT_DISCBOOT instead, for a title that is

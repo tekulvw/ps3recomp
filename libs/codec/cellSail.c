@@ -966,13 +966,13 @@ s32 cellSailDescriptorOpen(CellSailDescriptorHandle desc)
     if (address > 0xFFFFFFFFu) { result = SAIL_DESC_MEMORY; goto done; }
     owned = (u32)address;
     if ((owned & 127) || !sail_desc_range(owned, bytes)) { result = SAIL_DESC_MEMORY; goto done; }
-    memcpy(vm_base + owned, header, (size_t)header_bytes);
+    vm_memcpy_to(owned, header, (size_t)header_bytes);
     const u32 reader = owned + (u32)header_bytes;
     stage = "pamf-reader";
     result = cellPamfReaderInitialize((CellPamfReader*)(uintptr_t)reader,
                                      (void*)(uintptr_t)owned, (u64)length, 0);
     if (result) goto done;
-    memcpy(vm_base + owned + uri_offset, d->uri, strlen(d->uri) + 1);
+    vm_memcpy_to(owned + uri_offset, d->uri, strlen(d->uri) + 1);
     d->owned_ea = owned; d->header_ea = owned; d->reader_ea = reader;
     d->uri_ea = owned + uri_offset; d->free_opd = free_opd; d->free_arg = free_arg;
     d->file_size = (u64)length; d->media = media; d->opened = 1;
@@ -1417,7 +1417,7 @@ s32 cellSailGraphicsAdapterGetFormat(u32 pSelf, u32 pFormat)
     if (slot >= 0) {
         result = SAIL_GRAPHICS_NOT_AVAILABLE;
         if (s_graphics_frames[slot].published) {
-            memcpy(vm_base + pFormat, s_graphics_frames[slot].format, 32);
+            vm_memcpy_to(pFormat, s_graphics_frames[slot].format, 32);
             result = CELL_OK;
         }
     }

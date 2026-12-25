@@ -427,7 +427,7 @@ s32 cellGifDecDecodeData(CellGifDecMainHandle mainHandle,
             }
         }
 
-        memcpy(GUEST_PTR(data, u8*), pixels, total);
+        vm_memcpy_to((uint32_t)(uintptr_t)data, pixels, total);
         stbi_image_free(pixels);
 
         printf("[cellGifDec]   decoded %ux%u (%u bytes)\n", (u32)w, (u32)h, total);

@@ -184,17 +184,17 @@ s32 sceNpLookupUserProfileAsync(s32 transId, u32 npId, u32 userInfo, u32 aboutMe
     if (!trans_ok(transId)) return (s32)LOOKUP_ERROR_INVALID_ID;
     if (!npId) return (s32)SCE_NP_ERROR_INVALID_ARGUMENT;
     if (userInfo) {
-        memset(vm_ptr8(userInfo), 0, 36 + 48 + 128);
-        memcpy(vm_ptr8(userInfo), vm_ptr8(npId), 36);               /* userId */
-        memcpy(vm_ptr8(userInfo + 36), vm_ptr8(npId), 16);          /* name = handle */
+        vm_memset(userInfo, 0, 36 + 48 + 128);
+        vm_memcpy_to(userInfo, vm_ptr8(npId), 36);               /* userId */
+        vm_memcpy_to(userInfo + 36, vm_ptr8(npId), 16);          /* name = handle */
     }
-    if (aboutMe) memset(vm_ptr8(aboutMe), 0, 64);
+    if (aboutMe) vm_memset(aboutMe, 0, 64);
     if (languages) {
         vm_write32(languages, SCE_NP_LANG_ENGLISH);
         vm_write32(languages + 4, 0);
         vm_write32(languages + 8, 0);
     }
-    if (countryCode) memcpy(vm_ptr8(countryCode), "us\0", 4);
+    if (countryCode) vm_memcpy_to(countryCode, "us\0", 4);
     empty_avatar(avatarImage);
     return CELL_OK;
 }

@@ -148,7 +148,7 @@ static s32 sail_timed_next(SailTimedVideo* t) {
 }
 static s32 sail_timed_publish(SailTimedVideo* t,int n) {
     SailTimedSlot* p=&t->slots[n];SailVideoFrame* frame=&t->pending;
-    memcpy(vm_base+p->buffer,frame->rgba,SAIL_THX_BYTES);
+    vm_memcpy_to(p->buffer,frame->rgba,SAIL_THX_BYTES);
     p->identity=rsx_picture_create(p->buffer,p->location,p->offset,SAIL_THX_BYTES,frame->rgba);
     if(!p->identity)return SAIL_DESC_NOT_AVAILABLE;
     const s32 rc=sail_graphics_replace_identity(t->callbacks.player,p->buffer,t->format,
@@ -206,9 +206,9 @@ static s32 sail_timed_start(u32 player,u32 command,u64 token) {
         if(result)h->uncertain=1;
         return sail_timed_reject(slot,player,token,result?SAIL_DESC_INVALID_STATE:SAIL_DESC_MEMORY);
     }
-    h->scratch=(u32)result;memset(vm_base+h->scratch,0,128);
+    h->scratch=(u32)result;vm_memset(h->scratch,0,128);
     const u8 format[32]={1,0,8,3,5,0,2,0xD0,0,0,0x14,0,0,0,0,255,1,1,0};
-    memcpy(t->format,format,32);memcpy(vm_base+h->scratch,format,32);
+    memcpy(t->format,format,32);vm_memcpy_to(h->scratch,format,32);
     rc=sail_held_invoke(h,h->graphics.callbacks[0],h->graphics.arg_ea,0,0,0,&result);
     if(rc)return sail_timed_reject(slot,player,token,rc);
     h->made_up=1;if((s32)result<0)return sail_timed_reject(slot,player,token,(s32)result);

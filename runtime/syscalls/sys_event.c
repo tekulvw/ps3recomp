@@ -2,6 +2,7 @@
  * ps3recomp - Event queue and event flag syscalls (implementation)
  */
 
+#include "../memory/guest_output.h"
 #include "sys_event.h"
 #include "../ps3_log.h"
 #include "sys_timer.h"             /* lv2_usec_deadline: sub-ms timed waits */
@@ -61,12 +62,7 @@ static void evt_table_unlock(void)
 
 static void write_be32(uint32_t addr, uint32_t val)
 {
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
-#endif
-    *p = val;
+    guest_output32(addr, val);
 }
 
 /* Last event pushed to each queue, for EVT_RECV_KICK. */
@@ -406,7 +402,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         if (s_fire[queue_id] < 64) {
             s_fire[queue_id]++;
             if (event_addr != 0) {
-                uint64_t* out = (uint64_t*)vm_to_host(event_addr);
+                uint64_t out[4];
                 /* Match the observed real port_send(port=4) shape: data1=0, data2=1,
                  * data3=0. source is the port name; use a SPURS-ish tag. Env
                  * YDKJ_RDY_D2 overrides data2 for quick format experiments. */
@@ -414,6 +410,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
                 uint64_t d2 = d2s ? (uint64_t)strtoull(d2s, 0, 0) : 1ULL;
                 out[0] = bswap64(0x0000000000000000ULL); /* source/name */
                 out[1] = 0; out[2] = bswap64(d2); out[3] = 0;
+                guest_output(event_addr, out, sizeof out);
             }
             fprintf(stderr, "[ydkj] SPURS_READY: synthesized ready event on q=%u (#%d)\n",
                     queue_id, s_fire[queue_id]);
@@ -428,8 +425,9 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
      * asset load + menu draw (content). Returns immediately with a zero event. */
     if ((s_ydkj_fakecomplete < 0 ? (s_ydkj_fakecomplete = getenv("YDKJ_FAKECOMPLETE") ? 1 : 0) : s_ydkj_fakecomplete) && (queue_id == 2 || queue_id == 3) && q->count == 0) {
         if (event_addr != 0) {
-            uint64_t* out = (uint64_t*)vm_to_host(event_addr);
+            uint64_t out[4];
             out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+            guest_output(event_addr, out, sizeof out);
         }
         return CELL_OK;
     }
@@ -440,8 +438,9 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         static int s_n1 = 0;
         if (s_n1 < 256) { s_n1++;
             if (event_addr != 0) {
-                uint64_t* out = (uint64_t*)vm_to_host(event_addr);
+                uint64_t out[4];
                 out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+                guest_output(event_addr, out, sizeof out);
             }
             return CELL_OK;
         }
@@ -506,9 +505,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
                 ctx->gpr[4] = evt.source; ctx->gpr[5] = evt.data1;
                 ctx->gpr[6] = evt.data2;  ctx->gpr[7] = evt.data3;
                 if (event_addr) {
-                    uint64_t* out = (uint64_t*)vm_to_host(event_addr);
+                    uint64_t out[4];
                     out[0] = bswap64(evt.source); out[1] = bswap64(evt.data1);
                     out[2] = bswap64(evt.data2);  out[3] = bswap64(evt.data3);
+                    guest_output(event_addr, out, sizeof out);
                 }
                 return CELL_OK;
             }
@@ -622,11 +622,12 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     /* Also write the (legacy) guest memory buffer in big-endian, for callers that
      * pass a real sys_event_t* and read from it. */
     if (event_addr != 0) {
-        uint64_t* out = (uint64_t*)vm_to_host(event_addr);
+        uint64_t out[4];
         out[0] = bswap64(evt.source);
         out[1] = bswap64(evt.data1);
         out[2] = bswap64(evt.data2);
         out[3] = bswap64(evt.data3);
+        guest_output(event_addr, out, sizeof out);
     }
     /* Diagnostic: prove the blocked receiver was WOKEN and is returning an event
      * (vs. staying blocked forever). Distinguishes a wake bug from game logic. */
@@ -682,11 +683,12 @@ int64_t sys_event_queue_tryreceive(ppu_context* ctx)
         q->count--;
 
         if (event_addr != 0) {
-            uint64_t* out = (uint64_t*)vm_to_host(event_addr + (uint32_t)(received * 32));
+            uint64_t out[4];
             out[0] = bswap64(evt.source);
             out[1] = bswap64(evt.data1);
             out[2] = bswap64(evt.data2);
             out[3] = bswap64(evt.data3);
+            guest_output(event_addr + (uint32_t)(received * 32), out, sizeof out);
         }
         received++;
     }
@@ -1291,8 +1293,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
             if (lv2_deadline_passed(deadline)) {
                 /* Write current pattern even on timeout */
                 if (result_addr != 0) {
-                    uint64_t* out = (uint64_t*)vm_to_host(result_addr);
-                    *out = bswap64(f->pattern);
+                    guest_output64(result_addr, f->pattern);
                 }
                 LeaveCriticalSection(&f->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
@@ -1308,8 +1309,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                 if (GetLastError() == ERROR_TIMEOUT) {
                     /* Write current pattern even on timeout */
                     if (result_addr != 0) {
-                        uint64_t* out = (uint64_t*)vm_to_host(result_addr);
-                        *out = bswap64(f->pattern);
+                        guest_output64(result_addr, f->pattern);
                     }
                     LeaveCriticalSection(&f->lock);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
@@ -1328,8 +1328,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     }
 
     if (result_addr != 0) {
-        uint64_t* out = (uint64_t*)vm_to_host(result_addr);
-        *out = bswap64(result);
+        guest_output64(result_addr, result);
     }
 
     LeaveCriticalSection(&f->lock);
@@ -1353,8 +1352,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
             int rc = pthread_cond_timedwait(&f->cv, &f->lock, &ts);
             if (rc == ETIMEDOUT) {
                 if (result_addr != 0) {
-                    uint64_t* out = (uint64_t*)vm_to_host(result_addr);
-                    *out = bswap64(f->pattern);
+                    guest_output64(result_addr, f->pattern);
                 }
                 pthread_mutex_unlock(&f->lock);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
@@ -1371,8 +1369,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     }
 
     if (result_addr != 0) {
-        uint64_t* out = (uint64_t*)vm_to_host(result_addr);
-        *out = bswap64(result);
+        guest_output64(result_addr, result);
     }
 
     pthread_mutex_unlock(&f->lock);
@@ -1403,8 +1400,7 @@ int64_t sys_event_flag_trywait(ppu_context* ctx)
 
     if (!flag_check(f->pattern, bitpat, mode)) {
         if (result_addr != 0) {
-            uint64_t* out = (uint64_t*)vm_to_host(result_addr);
-            *out = bswap64(f->pattern);
+            guest_output64(result_addr, f->pattern);
         }
 #ifdef _WIN32
         LeaveCriticalSection(&f->lock);
@@ -1423,8 +1419,7 @@ int64_t sys_event_flag_trywait(ppu_context* ctx)
     }
 
     if (result_addr != 0) {
-        uint64_t* out = (uint64_t*)vm_to_host(result_addr);
-        *out = bswap64(result);
+        guest_output64(result_addr, result);
     }
 
 #ifdef _WIN32
@@ -1539,8 +1534,7 @@ int64_t sys_event_flag_get(ppu_context* ctx)
 #endif
 
     if (out_addr != 0) {
-        uint64_t* out = (uint64_t*)vm_to_host(out_addr);
-        *out = bswap64(pattern);
+        guest_output64(out_addr, pattern);
     }
 
     return CELL_OK;

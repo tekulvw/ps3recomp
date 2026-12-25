@@ -79,7 +79,7 @@ s32 cellGameGetBootGameInfo(u32* type, char* dirName, u32* execData)
         vm_write32((uint32_t)(uintptr_t)type, CELL_GAME_GAMETYPE_DISC);
 
     if (dirName)
-        memset(GUEST_PTR(dirName, char*), 0, 32);
+        vm_memset((uint32_t)(uintptr_t)dirName, 0, 32);
 
     if (execData)
         vm_write32((uint32_t)(uintptr_t)execData, 0);
