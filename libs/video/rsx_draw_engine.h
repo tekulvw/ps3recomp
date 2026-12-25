@@ -376,6 +376,12 @@ static inline int rsx_be_row_mask_fits(const u32* row_mask, u32 bytes)
 
 /* ---- the engine --------------------------------------------------------- */
 
+/* Synchronous diagnostic from the backend, inside draw/draw_host only.
+ * mask describes initialized rows of the selected VS block (NULL: full). */
+int rsx_draw_engine_flash_active(void);
+void rsx_draw_engine_flash_upload(const u8* vs, u32 vs_bytes, const u32* mask,
+                                  const u8* ps, u32 ps_bytes, int reuse, int pending);
+
 /* Register the backend the engine drives. Passing NULL unregisters it. */
 void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
 

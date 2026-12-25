@@ -22,6 +22,31 @@ static int count(const char* s, const char* what)
     return n;
 }
 
+/* The two addresses cease to hold the draw's values during binding. */
+static u32 picture;
+static void bind_and_rewrite(void* u, const void* d, u32 n)
+{
+    stub_bind_ps(u, d, n);
+    rsx_test_fp_put_word(vm_base + TEX_OFFSET + 16, 0x3F800000u);
+    rsx_test_fp_put_word(vm_base + TEX_OFFSET + 28, 0);
+    memset(vm_base + TEX_OFFSET + 0x1000u, 0x40, 4);
+}
+
+static void recorded_draw(void* u, rsx_topology topology, const void* verts,
+                          u32 n, u32 stride, const u32* indices, u32 count)
+{
+    stub_draw(u, topology, verts, n, stride, indices, count);
+    if (!rsx_draw_engine_flash_active()) return;
+    u8 arena[sizeof g_vs_block];
+    memcpy(arena, g_vs_block, sizeof arena);
+    /* Only the arena copy changes. Ignore a varying unwritten row. */
+    u32 mask[16] = { 15u << 5 };
+    arena[0] = (u8)picture;
+    int stale = picture == 18;
+    if (stale) arena[5 * 16 + 15] ^= 1;
+    rsx_draw_engine_flash_upload(arena, sizeof arena, mask, g_ps_block, g_ps_bytes, stale, stale);
+}
+
 int main(int argc, char** argv)
 {
     const int off = argc > 1 && !strcmp(argv[1], "off");
@@ -42,6 +67,8 @@ int main(int argc, char** argv)
     const int saved = dup(2);
     dup2(fileno(cap), 2);
 
+    g_stub_backend.draw = recorded_draw;
+    g_stub_backend.bind_ps_constants = bind_and_rewrite;
     engine_up();
     m(0x8E4, fp | 2);
     m(0x1D60, 64);
@@ -81,6 +108,25 @@ int main(int argc, char** argv)
         m(0xE944, 0);
         rsx_draw_engine_present();                                   /* a second present is no picture */
     }
+    /* A second, steady sequence. Indexed records 8..10 come from instance
+     * two, not zero. An outlier in the last record is beyond byte 512. */
+    m(M_DEPTH_TEST, 1);
+    m(0x181C, IDX_OFFSET);
+    m(0x1820, 0x11);
+    m(0x1DAC, 1);
+    m(0x1DB0, 0xFFFF);
+    for (picture = 15; picture <= 24; picture++) {
+        m(0x0310, picture == 19);
+        constant(5, picture == 22 ? 5.0f : 1.0f);
+        const u32 ids[] = { 8, 9, 10, 0xFFFF, 8, 9, picture == 21 ? 52 : 48 };
+        for (u32 i = 0; i < 7; i++) put_be(vm_base + IDX_OFFSET + 8 + 2*i, ids[i], 2);
+        memset(vm_base + colour + 8, picture == 23 ? 0xFF : 0x40, 4);
+        store_be_f32(vm_base + VTX_OFFSET + 48 * 16 + 12, picture == 18 ? 7.0f : 0.0f);
+        m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+        m(0x1824, 4u | (6u << 24));
+        m(M_BEGIN_END, 0);
+        m(0xE944, 0);
+    }
     engine_down();
 
     fflush(stderr);
@@ -94,7 +140,20 @@ int main(int argc, char** argv)
     if (off) CHECK(!strstr(out, "[flash probe]"), "silent without the switch");
     else {
         CHECK(count(out, "[flash probe] on") == 1, "says it is on");
-        CHECK(count(out, "[flash probe] t=") == 6, "six lines (%d)", count(out, "[flash probe] t="));
+        CHECK(count(out, "[flash probe] t=") < 32, "bounded output");
+        CHECK(!strstr(out, "vertex constant c6") && !strstr(out, "vertex constant c7") &&
+              !strstr(out, "vertex constant c8"), "no moving, alternating or lasting change");
+        CHECK(strstr(out, "uploaded PS") && strstr(out, "bound PS") && strstr(out, "bound VS"),
+              "constant blocks, including the consumed PS after a guest rewrite");
+        CHECK(strstr(out, "arena-after-skip wrong=1 missing=0") && strstr(out, "after-skip=1 wrong=1") &&
+              strstr(out, "uploaded VS"), "wrong arena data reported and counted");
+        CHECK(strstr(out, "decoded a1") && strstr(out, "decoded a0") && strstr(out, "decoded vertices"),
+              "decoded attributes and aggregate include changes past the guest sample");
+        CHECK(strstr(out, "indexed range +0x0: first=4 count=7 min=8 max=52") &&
+              strstr(out, "indices +0x0:") && strstr(out, "vertex array a1 ea 0x00021008"),
+              "indexed range excludes restart and divided array starts at record two");
+        CHECK(strstr(out, "blend +0x0: enable=1"), "blend state");
+        CHECK(strstr(out, "constants=0/37 hash=0/37"), "stable program at both reads");
         CHECK(strstr(out, "picture 4 for 1: fp ") && strstr(out, "fragment constant 0 +0x0: 1 0 0 3 ; normally 1 0 0 0"),
               "only W of the last constant changes");
         CHECK(strstr(out, "picture 6 for 1: fp ") && strstr(out, "vertex constant c5 +0x0: 9 0 0 1 ; normally 1 0 0 1"),

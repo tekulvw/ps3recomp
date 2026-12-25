@@ -2716,6 +2716,8 @@ static eng_fp_memo* eng_fp_products(const u8* uc, u32 size)
     m->gamma_ok = m->expand_ok = m->hash_ok = 0;
     return m;
 }
+#include "rsx_flash_probe.inc"
+
 static void eng_pkm_reset(void);
 static void eng_fp_memo_reset(void)
 {
@@ -3035,8 +3037,13 @@ static u32 eng_pipeline_get_full(const rsx_vertex_layout_plan* layout,
             unnorm_dim[u][0] = unnorm_dim[u][1] = 0;
 
     g.fp_constants.count = 0;
-    if (!fixed && eng_fp_constants(fpm, fp_uc, fp_size) < 0)
-        return 0;
+    if (!fixed) {
+        const int drift = s_flash_on > 0 && eng_flash_drift(fpm, 0);
+        const int cached = drift && fpm->const_state == 1;
+        const int rc = eng_fp_constants(fpm, fp_uc, fp_size);
+        if (drift) eng_flash_product(fpm, 0, cached, 0, rc);
+        if (rc < 0) return 0;
+    }
 
     /* Identity: the vertex program's own bytes, the fragment program's
      * STRUCTURE (its inline constants are hoisted into the buffered block, so
@@ -3055,7 +3062,11 @@ static u32 eng_pipeline_get_full(const rsx_vertex_layout_plan* layout,
          * targets are absolute slots), so a program off slot 0 keys it too;
          * at slot 0 the key is what it always was. */
         if (vp_start) key = eng_fnv1a(&vp_start, sizeof vp_start, key);
-        key = eng_fp_structural_hash(fpm, fp_uc, fp_size, key);
+        const int drift = s_flash_on > 0 && eng_flash_drift(fpm, 1);
+        const int cached = drift && fpm->hash_ok && fpm->hash_seed == key;
+        const u64 seed = key;
+        key = eng_fp_structural_hash(fpm, fp_uc, fp_size, seed);
+        if (drift) eng_flash_product(fpm, 1, cached, seed, key);
         if (!key) return 0;
     }
     /* The previous draw's answer when nothing the key is made of changed. */
@@ -3425,6 +3436,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
     rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, dc.n_refs);
+    if (eng_flash_geometry()) eng_flash_arrays();
     if (!dc_reserve_verts((u64)dc.n_refs * layout->stride)) {
         dc.fetch_ok = 0;
         return;
@@ -3485,6 +3497,7 @@ static int dc_fetch_host(const rsx_vertex_layout_plan* layout, rsx_vertex_host_s
         rsx_vertex_ref ends[2] = { { lo, base }, { hi, base } };
         rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
         rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, ends, 2);
+        if (eng_flash_geometry()) eng_flash_arrays();
         ok = dc_reserve_verts(range * 16u * RSX_DSP_NUM_VERTEX_ATTR) &&
              rsx_vertex_host_streams_build(&dc.fetch_plan, lo + base, (u32)range, dc.verts,
                                            (u32)(range * 16u * RSX_DSP_NUM_VERTEX_ATTR), hs);
@@ -4921,8 +4934,6 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     return handle;
 }
 
-#include "rsx_flash_probe.inc"
-
 static void sink_end_core(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
@@ -4977,6 +4988,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
         if (dc.n_idx && s_external.indices!=3) { (void)eng_external_fail(9,s_external.indices!=1?0x181C:0x1820);return; }
     }
     DRAW_OBSERVER_STAGE("fetch");
+    eng_flash_on();
     rsx_vertex_host_streams hs;
     u32 host_verts = 0, host_indices = 0, host_isize = 0;
     const int host = s_host_vf > 0 && prim == RSX_PRIMITIVE_TRIANGLES && !dc.n_immediate &&
@@ -5033,7 +5045,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     if (!pipeline) {ENG_CHECKED_FAIL();return;}
     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
     if (fp_hash) eng_vtx_probe(fp_hash, pipeline, prim, rs.blend_enable, &layout);
-    if (fp_hash && eng_flash_on()) eng_flash_draw(fp_hash, &rs, &layout, tex_used);
+    if (fp_hash && eng_flash_geometry()) eng_flash_textures(tex_used);
 
     /* Textures before any pipeline or target binding: a cache refresh can
      * replace a resource, and the backend is free to submit while doing it. */
@@ -5202,12 +5214,16 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
         g.be->set_depth_bounds(g.be->user, fmin, fmax);
     }
 
+    if (s_flash_on > 0)
+        eng_flash_draw(fp_hash, &rs, &layout, tex_used, fp_bytes, uploaded,
+                       indexed ? n_draw : 0, host ? host_isize : 4u, host ? &hs : NULL);
     if (host)
         g.be->draw_host(g.be->user, topology, dc.verts, hs.bytes, hs.offset, hs.count,
                         host_verts, g.indices, n_draw, host_isize);
     else
         g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
                    indexed ? g.indices : NULL, indexed ? n_draw : 0);
+    if (s_flash_on > 0) s_flash.item = NULL;
     /* Counted only when the draw ran the guest's OWN programs, which is what
      * the test hook means: a draw through the built-in pair is a draw, not
      * evidence that the decompile-translate-compile path worked. */
@@ -5520,6 +5536,15 @@ static void original_rsx_draw_engine_shutdown(void)
     memset(&dc, 0, sizeof dc);
     free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);
     eng_fp_memo_reset();
+    if (s_flash_on > 0) {
+        eng_flash_totals();
+        free(s_flash_items);
+        free(s_flash_pending);
+        memset(&s_flash, 0, sizeof s_flash);
+        s_flash_on = -1;
+        s_flash_frame = 1;
+        s_flash_used = s_flash_lines = s_flash_draw = s_flash_full = 0;
+    }
     const rsx_draw_backend* be = g.be;
     memset(&g, 0, sizeof g);
     g.be = be;
