@@ -28,6 +28,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
 #ifdef _WIN32
 #  include <windows.h>
 #else
@@ -1794,30 +1800,126 @@ static PPU_THREAD_LOCAL int      g_dispatch_depth = 0;
 extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
 extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
 
-/* Every guest store commits through this: on a line no SPU has reserved (all of
- * them, until SPU code runs) it is the plain memcpy it replaced. */
+/* PS3RECOMP_VM_STRADDLE=1. Count operations, not pieces. The bitmap is
+ * sticky, so a mark identifies a protocol path, not necessarily a live LR.
+ * Only the diagnostic creates a worker. It also reports idle minutes. */
+struct VmStraddle {
+    struct Counts { unsigned long long all = 0, tail = 0; };
+    Counts total;
+    std::map<uint32_t, Counts> callers;
+    std::mutex lock;
+    std::condition_variable stop;
+    bool done = false;
+    std::thread worker;
+
+    void record(void* ra, bool tail_only) {
+        std::lock_guard<std::mutex> guard(lock);
+        auto& c = callers[ppu_prof_resolve_host(ra)];
+        ++c.all; c.tail += tail_only;
+        ++total.all; total.tail += tail_only;
+    }
+    void report(const char* when) {
+        std::string detail;
+        for (const auto& row : callers) {
+            char buf[80];
+            snprintf(buf, sizeof buf, " 0x%08X=%llu/%llu", row.first,
+                     row.second.all, row.second.tail);
+            detail += buf;
+        }
+        fprintf(stderr, "[straddle] %s crossings=%llu tail_only=%llu callers%s\n",
+                when, total.all, total.tail, detail.c_str());
+    }
+    void run() {
+        std::unique_lock<std::mutex> guard(lock);
+        while (!stop.wait_for(guard, std::chrono::minutes(1), [this]{ return done; }))
+            report("minute");
+        report("exit");
+    }
+};
+static VmStraddle* s_straddle;
+
+/* Sizes through 16 bytes touch at most two lines. Test only the first bit
+ * for a single line. Keep the unmarked path a single fixed-width store. */
+static inline bool vm_crosses(uint32_t ea, uint32_t n)
+{
+    return (ea & 127u) > 128u - n;
+}
+static inline bool vm_marked(uint32_t ea)
+{
+    const uint32_t l = ea >> 7;
+    return (__atomic_load_n(g_spu_coh_bitmap + (l >> 3), __ATOMIC_ACQUIRE) >> (l & 7)) & 1u;
+}
+static inline bool vm_store_checked(uint32_t ea, uint32_t n)
+{
+    if (vm_crosses(ea, n)) {
+        if (s_straddle || ea > UINT32_MAX - (n - 1)) return true;
+        return ps3_spu_ppu_read_marked(ea, n);
+    }
+    return __atomic_load_n(g_spu_coh_armed, __ATOMIC_ACQUIRE) && vm_marked(ea);
+}
+
+/* A single marked piece. Release its owner before acquiring the next
+ * one, even if the two lines happen to share a shard. */
+static inline __attribute__((always_inline)) void vm_store_marked(uint32_t ea, const void* src, uint32_t n)
+{
+    uint8_t* dst = vm_base + ea;
+    const auto* ops = g_spu_coh_ops;
+    const bool shard = !ops && spu_coh_ppu_store_lock(ea);
+    if (!ops && !shard) spu_lockline_lock();
+    ps3_critical_write_token trace{};
+    if (ps3_critical_write_watched(ea, n)) {
+        auto* ctx = g_active_ctx;
+        ps3_critical_write_begin(&trace, (uintptr_t)ctx, ea, n, dst, src, 10, 0,
+                                 ctx ? ctx->cia : 0, ctx ? ctx->lr : 0,
+                                 ctx ? (uint32_t)ctx->thread_id : 0, 1);
+    }
+    if (ops) ops->write(ea, dst, src, n, nullptr);
+    else memcpy(dst, src, n);
+    if (trace.capture) ps3_critical_write_end(&trace, dst);
+    if (!ops) {
+        if (shard) spu_coh_ppu_store_unlock(ea);
+        else { spu_coh_notify_write(ea); spu_lockline_unlock(); }
+    }
+}
+
+static __attribute__((noinline)) void vm_store_crossing(
+    uint32_t ea, const void* src, uint32_t n, void* caller)
+{
+    if (ea > UINT32_MAX - (n - 1)) return;
+    const uint32_t head = 128u - (ea & 127u);
+    if (s_straddle) {
+        const bool first = spu_coh_is_reserved(ea);
+        const bool last = spu_coh_is_reserved(ea + n - 1);
+        s_straddle->record(caller, last && !first);
+        if (!first && !last) { memcpy(vm_base + ea, src, n); return; }
+    }
+    // cohv_write already walks and rechecks each line in ascending order.
+    if (g_spu_coh_ops && !ps3_critical_write_watched(ea, n)) {
+        g_spu_coh_ops->write(ea, vm_base + ea, src, n, nullptr);
+        return;
+    }
+    auto piece = [](uint32_t a, const void* bytes, uint32_t len) {
+        if (spu_coh_is_reserved(a)) { vm_store_marked(a, bytes, len); return; }
+        memcpy(vm_base + a, bytes, len);
+        // As for MFC PUT, invalidate a reservation taken during the copy.
+        if (spu_coh_is_reserved(a)) {
+            spu_lockline_lock();
+            spu_coh_notify_write(a);
+            spu_lockline_unlock();
+        }
+    };
+    piece(ea, src, head);
+    piece(ea + head, static_cast<const uint8_t*>(src) + head, n - head);
+}
+
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
-        ps3_critical_write_token _critical_write = {0};                      \
-        if (spu_coh_is_reserved((uint32_t)(a)) && g_spu_coh_ops) {            \
-            /* PS3RECOMP_COH_VERSIONS: the store under the line's count. */  \
-            if(ps3_critical_write_watched((a),(n)))ps3_critical_write_begin(&_critical_write,(uint64_t)(uintptr_t)g_active_ctx,(a),(n),vm_base+(uint32_t)(a),(src),10,0,g_active_ctx?g_active_ctx->cia:0,g_active_ctx?g_active_ctx->lr:0,g_active_ctx?(uint32_t)g_active_ctx->thread_id:0,1); \
-            g_spu_coh_ops->write((uint32_t)(a), vm_base + (uint32_t)(a), (src), (uint32_t)(n), 0); \
-            if(_critical_write.capture)ps3_critical_write_end(&_critical_write,vm_base+(uint32_t)(a)); \
-        } else if (spu_coh_is_reserved((uint32_t)(a))) {                      \
-            /* A line no SPU or watch is interested in serializes on its    \
-             * own shard (spu_coherency.c), not the lock-line lock. */       \
-            const int _ppu_only = spu_coh_ppu_store_lock((uint32_t)(a));      \
-            if (!_ppu_only) spu_lockline_lock();                              \
-            if(ps3_critical_write_watched((a),(n)))ps3_critical_write_begin(&_critical_write,(uint64_t)(uintptr_t)g_active_ctx,(a),(n),vm_base+(uint32_t)(a),(src),10,0,g_active_ctx?g_active_ctx->cia:0,g_active_ctx?g_active_ctx->lr:0,g_active_ctx?(uint32_t)g_active_ctx->thread_id:0,1); \
-            memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
-            if(_critical_write.capture)ps3_critical_write_end(&_critical_write,vm_base+(uint32_t)(a)); \
-            if (_ppu_only) spu_coh_ppu_store_unlock((uint32_t)(a));           \
-            else { spu_coh_notify_write((uint32_t)(a)); spu_lockline_unlock(); } \
-        } else {                                                              \
-            memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
-            if(_critical_write.capture)ps3_critical_write_end(&_critical_write,vm_base+(uint32_t)(a)); \
-        }                                                                     \
+        const uint32_t _ea = (uint32_t)(a);                                   \
+        if (__builtin_expect(!vm_store_checked(_ea, n), 1))                   \
+            memcpy(vm_base + _ea, src, n);                                    \
+        else if (vm_crosses(_ea, n))                                          \
+            vm_store_crossing(_ea, src, n, __builtin_return_address(0));      \
+        else vm_store_marked(_ea, src, n);                                    \
     } while (0)
 
 extern "C" {
@@ -1941,7 +2043,17 @@ static struct VmInlineStoreInit {
         static const char* const vars[] = { "PPU_WVAL", "PPU_WWATCH", "PPU_WWATCH_DYNAMIC", "PT", 0 };
         int d = 0;
         for (int i = 0; vars[i]; i++) if (getenv(vars[i])) d = 1;
-        vm_inline_store_ok = !d;
+        const char* trace = getenv("PS3RECOMP_VM_STRADDLE");
+        if (trace && !strcmp(trace, "1")) {
+            s_straddle = new VmStraddle;
+            s_straddle->worker = std::thread(&VmStraddle::run, s_straddle);
+            atexit([] {
+                { std::lock_guard<std::mutex> guard(s_straddle->lock); s_straddle->done = true; }
+                s_straddle->stop.notify_one();
+                s_straddle->worker.join();
+            });
+        }
+        vm_inline_store_ok = !d && !s_straddle;
     }
 } s_vm_inline_store_init;
 
@@ -2001,22 +2113,15 @@ static inline int vm_fast_read(uint32_t ea, uint32_t n)
     return __builtin_expect(vm_inline_ok, 1) && vm_fast_window(ea, n) &&
            ea != VM_HLE_INJECT_BASE + 0x2008u;
 }
-static inline int vm_coh_marked(uint32_t ea)
-{
-    const uint32_t l = ea >> 7;
-    return (g_spu_coh_bitmap[l >> 3] >> (l & 7)) & 1u;
-}
 /* The store fast path's conditions other than the coherence bitmap. */
 static inline int vm_fast_store_gate(uint32_t ea, uint32_t n)
 {
     if (!__builtin_expect(s_vm_fast_store, 1) || g_barrier_sync_watch || g_null_sweep_hi) return 0;
-    if (!vm_fast_window(ea, n) || ea == g_gcm_consumer_put_wake_ea) return 0;
+    /* The window bounds leave room for the widest store without wrapping. */
+    if (ea < 0x10000u || ea >= 0xE0000000u ||
+        (ppu_vm_size && ea + n > ppu_vm_size) || ea == g_gcm_consumer_put_wake_ea) return 0;
     if (ps3_critical_write_watched(ea, n)) return 0;
     return 1;
-}
-static inline int vm_fast_store_marked(uint32_t ea, uint32_t n)
-{
-    return *g_spu_coh_armed && (vm_coh_marked(ea) || vm_coh_marked(ea + n - 1));
 }
 static inline uint8_t vm_swap8(uint8_t v) { return v; }
 /* The accessors below are compiled under _slow names and wrapped: a fast path
@@ -2481,11 +2586,36 @@ void vm_write64(uint64_t a, uint64_t v) {
  * mode (PS3RECOMP_COH_QUIET_LINES, spu_coh_quiet.h) the value goes straight to
  * memory after the line's announce-and-check. The full path's extra work for
  * a marked line is the coherence write itself, so nothing else is skipped. */
-#define VM_FAST_STORE_FN(T, name, swap, n) void name(uint64_t a, T v) { const uint32_t ea = (uint32_t)a; \
-    if (__builtin_expect(vm_fast_store_gate(ea, n), 1)) { const T w = swap(v); \
-        if (__builtin_expect(!vm_fast_store_marked(ea, n), 1)) { memcpy(vm_base + ea, &w, n); return; } \
-        if (spu_coh_quiet_store(ea, vm_base + ea, &w, n)) return; } \
-    name##_slow(a, v); }
+/* Keep the address-taken quiet-store temporary off the ordinary path.
+ * A marked head can only commit through quiet_store when naturally aligned
+ * (quiet_narrow). Every crossing therefore reaches the slow check if either
+ * endpoint is marked or counting is enabled. Tail calls preserve the caller. */
+#if defined(__clang__) && __has_attribute(musttail)
+#define VM_STORE_TAIL __attribute__((musttail))
+#else
+#define VM_STORE_TAIL
+#endif
+#define VM_FAST_STORE_FN(T, name, swap, n)                                    \
+static __attribute__((noinline)) void name##_marked(uint64_t a, T v) {         \
+    const T w = swap(v);                                                       \
+    if (spu_coh_quiet_store((uint32_t)a, vm_base + (uint32_t)a, &w, n)) return; \
+    VM_STORE_TAIL return name##_slow(a, v);                                   \
+}                                                                             \
+void name(uint64_t a, T v) {                                                  \
+    const uint32_t ea = (uint32_t)a;                                          \
+    if (__builtin_expect(vm_fast_store_gate(ea, n), 1)) {                     \
+        if (__atomic_load_n(g_spu_coh_armed, __ATOMIC_ACQUIRE)) {              \
+            if (vm_marked(ea)) { VM_STORE_TAIL return name##_marked(a, v); }   \
+            if (vm_crosses(ea, n) && (s_straddle || vm_marked(ea + n - 1))) { \
+                VM_STORE_TAIL return name##_slow(a, v);                        \
+            }                                                                  \
+        } else if (vm_crosses(ea, n) && s_straddle) {                         \
+            VM_STORE_TAIL return name##_slow(a, v);                            \
+        }                                                                      \
+        const T w = swap(v); memcpy(vm_base + ea, &w, n); return;             \
+    }                                                                         \
+    VM_STORE_TAIL return name##_slow(a, v);                                   \
+}
 VM_FAST_LOAD_FN(uint8_t,  vm_read8,  vm_swap8, 1)
 VM_FAST_LOAD_FN(uint16_t, vm_read16, __builtin_bswap16, 2)
 VM_FAST_LOAD_FN(uint32_t, vm_read32, __builtin_bswap32, 4)
@@ -2494,6 +2624,7 @@ VM_FAST_STORE_FN(uint8_t,  vm_write8,  vm_swap8, 1)
 VM_FAST_STORE_FN(uint16_t, vm_write16, __builtin_bswap16, 2)
 VM_FAST_STORE_FN(uint32_t, vm_write32, __builtin_bswap32, 4)
 VM_FAST_STORE_FN(uint64_t, vm_write64, __builtin_bswap64, 8)
+#undef VM_STORE_TAIL
 #endif
 }
 
