@@ -31,8 +31,17 @@ def main():
                              "libs/video/tests/test_vulkan_window.c", "libs/video/rsx_fifo_busy.c",
                              strip, "-pthread", "-lm", "-o", str(exe)], cwd=ROOT, check=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith("PS3RECOMP_")}
-        for args in ([], ["device"], ["surface"], ["quit"]):
-            subprocess.run([exe, *args], env=env, check=True, timeout=30)
+        for case in ("retry", "device", "surface", "support", "lost", "quit", ""):
+            run = subprocess.run([exe, case] if case else [exe], env=env, text=True,
+                                 stderr=subprocess.PIPE, timeout=30)
+            print(run.stderr, file=sys.stderr, end="")
+            run.check_returncode()
+            if case == "retry":
+                for reason in ("out of date", "zero size", "not ready", "creation failed", "resumed"):
+                    if run.stderr.count(reason) != 1:
+                        raise SystemExit(f"expected one log for {reason}")
+            if case in ("device", "surface", "support", "lost") and run.stderr.count("ending session") != 1:
+                raise SystemExit(f"expected one fatal diagnostic for {case}")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,14 @@
 /* Real present, swapchain and pump paths. No loader, GPU or SDL library.
  * python3 tools/test_vulkan_window.py */
+#include <time.h>
+static long simulated_ms;
+static int fixture_clock(clockid_t id, struct timespec* out)
+{
+    if (!simulated_ms) return clock_gettime(id, out);
+    *out = (struct timespec){simulated_ms / 1000, simulated_ms % 1000 * 1000000L};
+    return 0;
+}
+#define clock_gettime fixture_clock
 #include "../rsx_vulkan_backend.c"
 #include <assert.h>
 
@@ -12,7 +21,8 @@ static SDL_Event event;
 static int closed, width = 640, variable;
 static VkResult acquire_result, create_result, present_result;
 static unsigned presents, surfaces, submissions;
-static int surface_fails, fail_semaphore;
+static int surface_fails, fail_semaphore, unsupported, timeouts;
+static unsigned replacements;
 static VkSwapchainKHR live;
 static unsigned creates, destroys, acquires, waits, semaphores;
 static pthread_t owner;
@@ -31,6 +41,7 @@ void SDL_Vulkan_GetDrawableSize(SDL_Window* w, int* x, int* y) { *x = width; *y 
 SDL_bool SDL_Vulkan_CreateSurface(SDL_Window* w, VkInstance i, VkSurfaceKHR* s)
 {
     assert(pthread_equal(owner, pthread_self()));
+    replacements++;
     if (surface_fails) return SDL_FALSE;
     *s = (VkSurfaceKHR)2;
     return SDL_TRUE;
@@ -96,6 +107,7 @@ static VkResult acquire(VkDevice d, VkSwapchainKHR sc, uint64_t timeout,
     assert(live && sc == live && s && s_vk.sc_count == 2 && s_vk.sc_done[1]);
     acquires++;
     *index = 1;
+    if (timeouts) { timeouts--; return VK_TIMEOUT; }
     return acquire_result;
 }
 
@@ -106,7 +118,7 @@ static void destroy_surface(VkInstance i, VkSurfaceKHR s, const VkAllocationCall
 }
 static VkResult support(VkPhysicalDevice d, u32 family, VkSurfaceKHR s, VkBool32* ok)
 {
-    *ok = VK_TRUE;
+    *ok = !unsupported;
     return VK_SUCCESS;
 }
 static VkResult reset_cmd(VkCommandBuffer cb, VkCommandBufferResetFlags f) { return VK_SUCCESS; }
@@ -158,6 +170,7 @@ static void* worker_loss(void* arg)
 int main(int argc, char** argv)
 {
     owner = pthread_self();
+    assert(!rsx_vulkan_backend_pump_messages());  /* intentionally headless */
     s_vk.instance = (VkInstance)1;
     pvkDestroySurfaceKHR = destroy_surface;
     pvkGetPhysicalDeviceSurfaceSupportKHR = support;
@@ -188,7 +201,7 @@ int main(int argc, char** argv)
     /* Match startup on both the original and the fixed backend. */
     s_vk.sem_acquire = (VkSemaphore)1;
     semaphores = 1;
-    assert(vk_create_swapchain() == 0);
+    assert(vk_create_swapchain(&(int){0}) == 0);
 
     if (argc > 1 && !strcmp(argv[1], "quit")) {
         width = 0;
@@ -201,21 +214,62 @@ int main(int argc, char** argv)
         puts("PASS quit while suspended");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "retry")) {
+        simulated_ms = 1000;
+        width = 0;
+        lose();
+        for (int i = 0; i < 10; ++i) {
+            simulated_ms += 100;
+            assert(!rsx_vulkan_backend_pump_messages() && !live);
+        }
+        width = 640;
+        create_result = VK_NOT_READY;
+        simulated_ms += 100;
+        assert(!rsx_vulkan_backend_pump_messages() && creates == 2);
+        create_result = VK_ERROR_INITIALIZATION_FAILED;
+        for (int i = 1; i <= 300; ++i) {
+            simulated_ms++;
+            assert(!rsx_vulkan_backend_pump_messages() && creates == 2 + i / 100);
+        }
+        create_result = acquire_result = VK_SUCCESS;
+        simulated_ms += 100;
+        assert(!rsx_vulkan_backend_pump_messages() && live);
+        vk_present_window();
+        assert(presents == 1);
+        puts("PASS changed reasons and 100 ms retry interval");
+        return 0;
+    }
     if (argc > 1) {
-        /* The optional show thread must never touch SDL, even on failure. */
+        simulated_ms = 1000;
         surface_fails = !strcmp(argv[1], "surface");
-        acquire_result = surface_fails ? VK_ERROR_SURFACE_LOST_KHR : VK_ERROR_DEVICE_LOST;
+        unsupported = !strcmp(argv[1], "support");
+        if (!strcmp(argv[1], "lost")) create_result = VK_ERROR_SURFACE_LOST_KHR;
+        timeouts = 1;  /* A visible present thread keeps this picture. */
+        acquire_result = !strcmp(argv[1], "device") ? VK_ERROR_DEVICE_LOST : VK_ERROR_SURFACE_LOST_KHR;
         s_vpt.img[0].img = (VkImage)1;
         s_vpt.show_acquire[0] = (VkSemaphore)4;
         pthread_t worker;
         assert(!pthread_create(&worker, NULL, worker_loss, NULL));
         assert(!pthread_join(worker, NULL));
-        assert(!closed && acquires == 1);
-        assert(rsx_vulkan_backend_pump_messages() == 0);
-        assert(closed == 1 && !live && !semaphores && !s_vk.windowed && surfaces == 1);
-        vk_present_window();
-        assert(rsx_vulkan_backend_pump_messages() == 0 && creates == 1 && acquires == 1);
-        printf("PASS permanent %s loss handled on window thread\n", argv[1]);
+        assert(!closed && acquires == 2);
+        if (acquire_result == VK_ERROR_SURFACE_LOST_KHR) {
+            width = 0;
+            for (int i = 0; i < 40; ++i) {
+                assert(!rsx_vulkan_backend_pump_messages() && !replacements);
+                simulated_ms += 100;
+            }
+            width = 640;
+            for (int i = 0; i < 30; ++i) {
+                assert(!rsx_vulkan_backend_pump_messages() && replacements == i + 1 && !closed);
+                simulated_ms += 100;
+            }
+        }
+        assert(rsx_vulkan_backend_pump_messages() == -2);
+        unsigned attempts = creates;
+        assert(rsx_vulkan_backend_pump_messages() == -2 && creates == attempts);
+        vk_window_drop(NULL);  /* as with close, teardown belongs to the host */
+        assert(closed == 1 && !live && !semaphores);
+        printf("PASS permanent %s failure ends the session\n", argv[1]);
         return 0;
     }
 
@@ -258,10 +312,12 @@ int main(int argc, char** argv)
     vk_present_record_end((VkCommandBuffer)1);
     assert(presents == 3);
 
+    simulated_ms = (long)(vkpt_now() / 1000000ull) + 100;
     create_result = VK_ERROR_INITIALIZATION_FAILED;
     lose();
     assert(!live && destroys == 3 && creates == 4);
     create_result = VK_SUCCESS;
+    simulated_ms += 100;
     assert(rsx_vulkan_backend_pump_messages() == 0 && live && creates == 5);
     acquire_result = VK_SUCCESS;
     vk_present_window();
@@ -270,10 +326,19 @@ int main(int argc, char** argv)
     fail_semaphore = 2;
     lose();
     assert(!live && semaphores == 2 && !s_vk.sc_done[0]);
+    simulated_ms += 100;
     assert(rsx_vulkan_backend_pump_messages() == 0 && live && semaphores == 4);
     acquire_result = VK_ERROR_SURFACE_LOST_KHR;
     vk_present_window();
-    assert(rsx_vulkan_backend_pump_messages() == 0 && surfaces == 1 && live);
+    surface_fails = 1;
+    assert(!rsx_vulkan_backend_pump_messages() && !closed && !live);
+    surface_fails = 0;
+    unsupported = 1;
+    simulated_ms += 100;
+    assert(!rsx_vulkan_backend_pump_messages() && !closed && !live);
+    unsupported = 0;
+    simulated_ms += 100;
+    assert(!rsx_vulkan_backend_pump_messages() && replacements == 3 && live);
     acquire_result = VK_SUCCESS;
     vk_present_window();
     assert(presents == 5);
