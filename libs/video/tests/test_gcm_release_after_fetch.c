@@ -4,7 +4,10 @@
  * the instant it is written -- the worst case of a walker thread that loses
  * its CPU right after publishing -- and recycles the segment that holds the
  * release, branch included. No GPU, no guest content. */
+static void during_copy(unsigned io);
+#define GCM_RELEASE_COPY_TEST(io) during_copy(io)
 #include "../cellGcmSys.c"
+#undef GCM_RELEASE_COPY_TEST
 #include <assert.h>
 #include <sys/mman.h>
 
@@ -20,14 +23,45 @@ void ppu_dump_bctrl_ring(uint32_t id,const char* t) {(void)id;(void)t;}
 static unsigned locked;
 void ppu_resv_break_store(uint64_t ea) { (void)ea; assert(locked); }
 void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a;(void)v;(void)w; }
-int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
-void spu_coh_notify_write(uint32_t a) { (void)a; assert(locked); }
+static u32 recycle_get, recycled_at_get, appended;
+static void recycle_on_get(void);
+int spu_coh_is_reserved(uint32_t a) { return recycle_get && a==GCM_CONTROL_GUEST_ADDR+4; }
+static u32 mixed_report, publications, replayed, replay_ea, landed;
+static int expect_copy;
+void spu_coh_notify_write(uint32_t a) {
+    assert(locked);
+    if(recycle_get && a==GCM_CONTROL_GUEST_ADDR+4 && vm_read32(a)==recycle_get)
+        recycle_on_get();
+    if(mixed_report && a==mixed_report){
+        assert(publications==1 && vm_read32(a+8)==0xffff && vm_read32(a+12)==0);
+        ++publications;
+    }
+}
 void spu_lockline_lock(void) { assert(!locked); locked=1; }
 void spu_lockline_unlock(void) { assert(locked); locked=0; }
 int rsx_draw_engine_enabled(void) { return 1; }
 int rsx_live_draw_enabled(void) { return 0; }
 void rsx_draw_engine_method(u32 m, u32 v) { (void)m; (void)v; }
-void rsx_draw_engine_method_at(u32 m,u32 v,u32 ea){(void)ea;rsx_draw_engine_method(m,v);}
+void rsx_draw_engine_method_at(u32 m,u32 v,u32 ea){
+    if(m==0x208 && v==0x7766)++appended;
+    if(mixed_report && m==0x300){
+        assert(publications==4 && replayed==34 && v==0x55 && !landed);
+        ++landed;
+    }
+    if(mixed_report && (m==0x1f00 || m==0x200 || m==0x204)){
+        /* Replaying a recycled packet must use its original payload and EA. */
+        assert(publications==(expect_copy?4u:0u));
+        if(replayed<32){
+            assert(m==0x1f00 && v==0x20000000u+4*replayed);
+            assert(ea==replay_ea+4*replayed);
+        }else{
+            assert(replayed<34 && m==0x200+4*(replayed-32) && v==replayed);
+            assert(ea==replay_ea+4*(replayed+1));
+        }
+        ++replayed;
+    }
+    rsx_draw_engine_method(m,v);
+}
 void rsx_live_draw_method(u32 m, u32 v) { (void)m; (void)v; }
 void rsx_draw_engine_flush(void) {}
 void rsx_live_draw_flush(void) {}
@@ -81,7 +115,42 @@ static unsigned producer_runs;
 static u32 producer_seen_get;
 static u32 producer_clear_from, producer_clear_to;
 void (*g_host_line_write_hook)(uint32_t line);
+/* The GET store itself permits recycling, even before the label hook.
+ * Poison the private copy's entire source, including the closing JUMP. */
+static void recycle_on_get(void)
+{
+    assert(!publications && !replayed && !recycled_at_get);
+    for(u32 i=0;i<producer_clear_to;i+=4)raw32(IO_EA(i),0xffffffffu);
+    ++recycled_at_get;
+    recycle_get=0;
+}
+
+static u32 move_put, change_context, nested_scan;
+static void during_copy(unsigned io)
+{
+    if(nested_scan) assert(io<=8); /* stop before following even the first CALL */
+    if(move_put){
+        const u32 extra[]={0x40208,0x7766};
+        put_words(move_put,extra,2);
+        raw32(GCM_CONTROL_GUEST_ADDR,move_put+8);
+        move_put=0;
+    }
+    if(change_context){
+        raw32(s_gcm_ctx_out_ea,change_context);
+        change_context=0;
+    }
+}
 static void producer(uint32_t line) {
+    if(mixed_report){
+        if(!publications){
+            assert(line==label_ea(0x900) && vm_read32(line)==0x11);
+            assert(vm_read32(mixed_report+12)==UNTOUCHED);
+        }else{
+            assert((publications==2 || publications==3) && line==label_ea(0x980));
+            assert(vm_read32(line)==0x22);
+        }
+        ++publications;
+    }
     if(!producer_label||producer_runs||line!=(producer_label&~127u))return;   /* it recycles once */
     if(vm_read32(producer_label)!=producer_value)return;
     producer_runs++;
@@ -107,7 +176,124 @@ static void run(u32 put) {
     cellGcm_rsx_process_fifo();
 }
 
-int main(void) {
+/* First label, main-memory report, two identical semaphore writes. Recycle
+ * all bytes at the first hook. A JUMP-shaped payload is data. The second
+ * packet, which crosses neither PUT nor a page, must still execute once.
+ * At ordinary completion the queue retires without repeating any write. */
+static void mixed_tail(int jump)
+{
+    reset();
+    mixed_report=IO_EA(0x6000);
+    raw32(mixed_report+12,UNTOUCHED);
+    s_report_dma=GCM_REPORT_DMA_HOST;
+    publications=replayed=landed=0;
+    const u32 head[]={0x41d6c,0x900,0x41d74,0x11,0x41800,0x01006000,
+                      0x40064,0x980,0x4006c,0x22,0x4006c,0x22,
+                      0x40000000u|(32u<<18)|0x1f00u};
+    put_words(0,head,sizeof head/4);
+    u32 io=sizeof head;
+    replay_ea=IO_EA(io);
+    for(u32 i=0;i<32;++i,io+=4)raw32(IO_EA(io),JUMP(i*4));
+    const u32 tail[]={0x80200,32,33,JUMP(0x300)};
+    const u32 destination[]={0x40300,0x55,JUMP(0x400)};
+    put_words(0x300,destination,3);
+    put_words(io,tail,3+jump);
+    io+=12+4*jump;
+    producer_label=label_ea(0x900);producer_value=0x11;
+    producer_clear_from=0;producer_clear_to=io;
+    const u32 put=jump?0x400:io;
+    recycled_at_get=0;
+    if(expect_copy && jump)recycle_get=0x300;
+    run(put);
+    assert(producer_runs==1 && publications==4 && replayed==34);
+    assert(recycled_at_get==(u32)(expect_copy && jump));
+    assert(landed==(u32)jump && producer_seen_get==(jump?0x300u:put));
+    assert(s_fifo_getoff==put && !s_release_hold_n);
+    assert(!s_reports.failed && s_reports.applied_early==4);
+    cellGcm_rsx_consumer_begin();
+    assert(gcm_reports_progress(RSX_REPORTS_WAIT_ALL,1));
+    cellGcm_rsx_consumer_end();
+    assert(!s_reports.count && publications==4);
+    mixed_report=producer_clear_to=0;
+    s_report_dma=GCM_REPORT_DMA_LOCAL;
+}
+
+/* Rejected scans must be side-effect free, including a rejection after
+ * copying an apparently valid prefix. Do not send malformed data through
+ * the ordinary walker to check this. */
+static void rejected_tails(void)
+{
+    const u32 stops[]={JUMP(8),JUMP(0),CALL(0x400),RET,0x40068,0x40050,0x41800,
+                       0xfead0000u,0x4e920u,0x40000,0x40188,0x42000,0x80200,JUMP(0x300000)};
+    cellGcm_rsx_consumer_begin();
+    for(unsigned i=0;i<sizeof stops/sizeof stops[0];++i){
+        const u32 words[]={0x40200,7,stops[i],8};
+        put_words(0,words,4);
+        cellGcm_syscall_set_fifo_consumer_body(16,0);
+        int budget=4;
+        assert(!gcm_release_copy_tail(16,&budget,1));
+        assert(budget==4 && !s_fifo_getoff && !vm_read32(GCM_CONTROL_GUEST_ADDR+4));
+    }
+    /* Outer CALL at 8 would return to the JUMP at 12. The callee at 16
+     * itself calls 24. Neither call may consume the one real return slot. */
+    const u32 nested[]={0x40200,7,CALL(16),JUMP(36),CALL(24),RET,0x40204,8,RET};
+    put_words(0,nested,sizeof nested/4);
+    cellGcm_syscall_set_fifo_consumer_body(sizeof nested,0);
+    int nested_budget=16;
+    nested_scan=1;
+    assert(!gcm_release_copy_tail(sizeof nested,&nested_budget,1));
+    nested_scan=0;
+    assert(!s_fifo_calloff && !s_fifo_getoff && !vm_read32(GCM_CONTROL_GUEST_ADDR+4));
+    assert(nested_budget==16);
+    const u32 plain[]={0x40200,7,0x40204,8};
+    cellGcm_syscall_set_fifo_consumer_body(sizeof plain,0);
+    put_words(0,plain,4);
+    int budget=0;
+    assert(!gcm_release_copy_tail(16,&budget,1) && !budget && !s_fifo_getoff);
+    budget=4;
+    atomic_store(&s_native_handoff_count,1);
+    assert(!gcm_release_copy_tail(16,&budget,1));
+    atomic_store(&s_native_handoff_count,0);
+    s_fifo_calloff=0x200; /* no lookahead while a return address is live */
+    assert(!gcm_release_copy_tail(16,&budget,1) && s_fifo_calloff==0x200);
+    s_fifo_calloff=0;
+    s_gcm_context_ea=0x8000;
+    s_gcm_ctx_out_ea=0x9000;
+    raw32(0x9000,0x8000);
+    raw32(0x8000,IO_EA(0));
+    raw32(0x8004,IO_EA(12)); /* final argument is beyond this ring */
+    assert(!gcm_release_copy_tail(16,&budget,1));
+    raw32(0x8004,IO_EA(16));
+    change_context=0xa000;
+    assert(!gcm_release_copy_tail(16,&budget,1) && !change_context);
+    s_gcm_context_ea=s_gcm_ctx_out_ea=0;
+    assert(budget==4 && !s_fifo_getoff && !vm_read32(GCM_CONTROL_GUEST_ADDR+4));
+    put_words(0xffff8,plain,4);
+    cellGcm_syscall_set_fifo_consumer_body(0x100008,0xffff8);
+    assert(!gcm_release_copy_tail(0x100008,&budget,1) && budget==4);
+    cellGcm_syscall_set_fifo_consumer_body(0x80,0xffff8);
+    assert(!gcm_release_copy_tail(0x80,&budget,1) && budget==4);
+    cellGcm_rsx_consumer_end();
+}
+
+/* Appending during the scan invalidates the early path. The normal pass
+ * still owns its old PUT, and the next pass consumes the append once. */
+static void moving_put(void)
+{
+    reset();
+    const u32 seg[]={0x41d6c,0x900,0x41d74,0x11,0x40200,0x55,0x40204,0x66};
+    put_words(0,seg,sizeof seg/4);
+    move_put=sizeof seg;
+    run(sizeof seg);
+    assert(!move_put && !appended && s_fifo_getoff==sizeof seg);
+    assert(vm_read32(label_ea(0x900))==0x11);
+    cellGcm_rsx_process_fifo();
+    assert(appended==1 && s_fifo_getoff==sizeof seg+8);
+    cellGcm_rsx_process_fifo();
+    assert(appended==1);
+}
+
+int main(int argc,char** argv) {
     vm_base=mmap(NULL,0x100000000ULL,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
     assert(vm_base!=MAP_FAILED);
     ppu_hle_inject_base=0x3000000; ppu_vm_size=0x4000000;
@@ -116,6 +302,12 @@ int main(void) {
     s_gcm_syscall_mode=1;s_config.localAddress=0;
     setenv("PS3RECOMP_RSX_REPORT_SPURS_KICK","1",1);
     g_host_line_write_hook=producer;
+
+    expect_copy=argc==2 && !strcmp(argv[1],"copy");
+    mixed_tail(1);
+    mixed_tail(0);
+    assert(s_release_copy==expect_copy);
+    if(expect_copy){rejected_tails();moving_put();}
 
     /* 1. A segment that ends in a backend release and a JUMP out of it. The
      * producer recycles the segment on that release and re-points the JUMP

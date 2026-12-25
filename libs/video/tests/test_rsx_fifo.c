@@ -1,10 +1,8 @@
 /*
  * ps3recomp - RSX FIFO parser test
  *
- * Verifies rsx_process_command_buffer: big-endian command-word decode and
- * method dispatch into the registered backend. This is the core of the
- * cellGcm -> RSX bridge (cellGcmSys's gcm_consume_fifo() just hands a
- * [get,put) slice of guest memory to this function).
+ * Dispatch a host-order segment into the recording backend. The real
+ * GCM walker decodes guest byte order before forwarding method arguments.
  *
  * No D3D12: a tiny recording backend captures the dispatched calls.
  *
@@ -15,6 +13,15 @@
 #include "rsx_commands.h"
 #include <stdio.h>
 #include <string.h>
+
+/* The command processor also links label and notification methods. This
+ * draw-only stream must never perform a guest write. */
+#include <stdlib.h>
+uint32_t ppu_hle_inject_base;
+void vm_write32(uint32_t addr, uint32_t value) { (void)addr; (void)value; abort(); }
+void ps3_ms(const char* key) { (void)key; }
+uint32_t gcm_io_offset_to_ea(uint32_t io) { (void)io; return 0; }
+unsigned long long ps3_ms_now(void) { return 0; }
 
 /* --- recording backend ------------------------------------------------- */
 static int      rec_clear_calls;
@@ -77,7 +84,14 @@ int main(void)
     emit_method(NV4097_DRAW_ARRAYS,           (2u << 24) | 0u); /* count 3, first 0 */
     emit_method(NV4097_SET_BEGIN_END,         0);
 
-    int n = rsx_process_command_buffer(&st, (const u32*)g_fifo, g_fifo_len);
+    /* The segment parser accepts aligned host words. Decode the guest
+     * stream just as the FIFO walker does before calling the method API. */
+    u32 host[sizeof g_fifo / sizeof(u32)];
+    for (u32 i = 0; i < g_fifo_len / 4; ++i) {
+        const u8* p = g_fifo + 4*i;
+        host[i] = (u32)p[0]<<24 | (u32)p[1]<<16 | (u32)p[2]<<8 | p[3];
+    }
+    int n = rsx_process_command_buffer(&st, host, g_fifo_len);
 
     printf("methods processed: %d\n", n);
     CHECK(n == 6, "all 6 methods dispatched");

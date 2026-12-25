@@ -198,10 +198,50 @@ static void request_driven_case(unsigned request)
     finalize(0x2000);
 }
 
-int main(void)
+/* One worker and one coordinator. Use the same store and optional line hook
+ * as the graphics publisher. The watch alone must also deliver a request. */
+static void release_trace_case(void)
+{
+    const u32 ea=0x2000;
+    CellSpurs* inst=(CellSpurs*)(uintptr_t)ea;
+    register_pm(0x9A00,0xAA,requested_policy,85);
+    assert(cellSpursInitialize(inst,1,0,0,0)==0);
+    for(unsigned i=0;i<=6;i++){
+        assert(cellSpursAddWorkload(inst,(u32*)0x8000,(void*)0x9A00,16,0,NULL,1,1)==0);
+        assert(vm_read32(0x8000)==i);
+    }
+    atomic_store(&request_gate,1);
+    /* Wait for actual idle scans instead of assuming the coordinator ran
+     * within a fixed sleep. At most one kick is pending after registration. */
+    struct SpursInst* si=spurs_inst_find(ea);
+    assert(si);
+    u32 first=0;
+    for(unsigned i=0;;++i){
+        assert(i<3000);
+        AcquireSRWLockExclusive(&si->lock);
+        const u32 pass=si->pass_no;
+        ReleaseSRWLockExclusive(&si->lock);
+        if(!i)first=pass;
+        if(pass-first>=3)break;
+        Sleep(1);
+    }
+    vm_write32(ea+4,0x00000100u); /* ready byte 6 */
+    wait_for(&request_done,1,"workload 6");
+    vm_write32(ea+4,0x01000000u); /* ready byte 4 */
+    spurs_line_committed(ea);
+    wait_for(&request_done,2,"workload 4");
+    finalize(ea);
+    assert(atomic_load(&request_entered)==2);
+}
+
+int main(int argc,char** argv)
 {
     setvbuf(stdout,NULL,_IONBF,0);
     vm_base=calloc(1,ppu_vm_size);assert(vm_base);
+    if(argc==2 && !strcmp(argv[1],"--release-trace")){
+        release_trace_case();
+        return 0;
+    }
     register_pm(0x9A00,0xAA,requested_policy,85);
     for(unsigned r=0;r<3;r++)request_driven_case(r);
     puts("SPURS no unsolicited admission / ready, signal, flag requests / returned contention PASS");

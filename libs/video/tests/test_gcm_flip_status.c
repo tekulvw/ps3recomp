@@ -21,6 +21,10 @@ void spu_coh_notify_write(uint32_t a) { (void)a; }
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 ps3_guest_caller_fn g_ps3_guest_caller;
+PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+void ppu_dump_guest_stack(ppu_context* c,const char* t) { (void)c;(void)t; }
+void ppu_dump_bctrl_ring(uint32_t id,const char* t) { (void)id;(void)t; }
+void rsx_draw_engine_note_flip(u32 id) { (void)id; }
 static unsigned flips;
 static void callback(uint32_t opd, uint64_t a, uint64_t b, uint64_t c,
                      uint64_t d, uint64_t e, uint64_t f, uint64_t h, uint64_t i)
@@ -33,8 +37,17 @@ int main(void)
     g_ps3_guest_caller = callback;
     s_flip_handler_opd = 0x400;
 
-    /* The plain case: request, tick, deliver. */
+    /* A reset alone is not an executed flip. Use real direct requests
+     * below, with the handler configured for tick delivery only. */
+    setenv("GCM_FLIPCB_ONTICK","1",1);
+    s_display_buffer_set[0] = 1;
     cellGcmResetFlipStatus();
+    cellGcmTickFlip();
+    ppu_gcm_pump();
+    assert(!flips && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_WAITING);
+
+    /* The plain case: request, tick, deliver. */
+    assert(cellGcmSetFlipCommand(0)==CELL_OK);
     assert(cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_WAITING);
     cellGcmTickFlip();
     ppu_gcm_pump();
@@ -46,9 +59,9 @@ int main(void)
 
     /* A newer request between the tick and the delivery: the late completion
      * runs the handler for the old flip but leaves the new one WAITING. */
-    cellGcmResetFlipStatus();
+    assert(cellGcmSetFlipCommand(0)==CELL_OK);
     cellGcmTickFlip();
-    cellGcmResetFlipStatus();
+    assert(cellGcmSetFlipCommand(0)==CELL_OK);
     ppu_gcm_pump();
     assert(flips == 2 && cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_WAITING);
     cellGcmTickFlip();
@@ -57,7 +70,7 @@ int main(void)
 
     /* cellGcmSetWaitFlip gives up after its bound, but the flip it waited
      * for is still outstanding and its handler still has to run. */
-    cellGcmResetFlipStatus();
+    assert(cellGcmSetFlipCommand(0)==CELL_OK);
     cellGcmSetWaitFlip();
     assert(cellGcmGetFlipStatus() == CELL_GCM_FLIP_STATUS_WAITING);
     cellGcmTickFlip();
