@@ -19,6 +19,7 @@
 #include "../../include/ps3emu/log_first.h"
 #include "../output_provenance.h"
 #include "spu_coherency.h"
+#include "spu_coh_put.h"
 #include "spu_dma_source_trace.h"
 #include "spu_dma_publication.h"
 #include "../diagnostics/job_io_recorder.h"
@@ -321,6 +322,8 @@ SPU_DMA_BODY int mfc_do_transfer_body(spu_context* spu, uint32_t lsa, uint64_t e
          * advances tracked PPU epochs, including ABA stores. Issuer exclusion
          * follows the existing plain-MFC-write model; issuer reservation
          * behavior for storage controls is not separately modeled here. */
+        if (size > 128 && g_spu_coh_crossing)
+            g_spu_coh_crossing("dma", (uint32_t)ea, size, NULL, spu->pc & SPU_LS_MASK);
         if(ps3_jobio_is(spu))ps3_jobio_event(spu,PS3_JOBIO_ZERO,cmd,lsa,ea,size,NULL,0);
         if (spu_pm_extras_on() && spu->pm_observer) spu->pm_observer->transfer(spu, SPURS_PM_XFER_ZERO, cmd, lsa, ea, size, NULL);
         if (g_spu_coh_ops) {   /* PS3RECOMP_COH_VERSIONS: each marked line under its count */
@@ -939,13 +942,10 @@ SPU_DMA_BODY int mfc_do_transfer_body(spu_context* spu, uint32_t lsa, uint64_t e
          * snapshot against a line this copy has already replaced and commits
          * over it, and a peer parked on RdEventStat sleeps through the write.
          *
-         * So when the span touches a reserved line the copy and the notify run
-         * as ONE critical section under the lock-line lock -- the same contract
-         * the PPU store path and the PUTLLC commit keep, and the only way the
-         * copy cannot land inside a peer's compare-and-commit window. Spans
-         * that touch no reserved line keep the lock-free copy: bulk asset PUTs
-         * are large and hot, and the scan is a bitmap bit per 128 bytes against
-         * a global that stays zero until an SPU reserves its first line.
+         * Serialize each marked piece with compare-and-commit, in address
+         * order. Check each line when we reach it, since holders can appear
+         * while earlier lines are still being copied. A critical trace may
+         * keep the whole default-mode span under the lock for capture.
          *
          * The unreserved path re-checks afterwards because a line can be
          * reserved between the scan and the end of the copy. That peer's
@@ -965,12 +965,11 @@ SPU_DMA_BODY int mfc_do_transfer_body(spu_context* spu, uint32_t lsa, uint64_t e
             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
             ps3_critical_write_token critical_write = {0};
             uint32_t critical_generation = ps3_critical_write_watched(ea,size) ? ps3_critical_context_generation(spu) : 0;
-            int span_reserved = 0;
-            for (uint32_t a = a0; ; a += 128u) {
-                if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
-                if (a == a1) break;
-            }
-            if (span_reserved && g_spu_coh_ops) {
+            if (a0 != a1 && g_spu_coh_crossing)
+                g_spu_coh_crossing("dma", (uint32_t)ea, size, NULL, spu->pc & SPU_LS_MASK);
+            const int split = a0 != a1;
+            const int needs_coherence = split || spu_coh_is_reserved(a0);
+            if (needs_coherence && g_spu_coh_ops) {
                 /* PS3RECOMP_COH_VERSIONS: each reserved line is written under
                  * its own count, the rest plainly; holders of those lines see
                  * the counts move, and this SPU keeps its own reservation. */
@@ -980,47 +979,14 @@ SPU_DMA_BODY int mfc_do_transfer_body(spu_context* spu, uint32_t lsa, uint64_t e
                 if(critical_write.capture)ps3_critical_write_end(&critical_write,ea_ptr);
                 spu_dma_disposition_after(&disposition, ea_ptr);
                 copy_disposition = SPU_DMA_DISPOSITION_PUT;
-            } else if (span_reserved && a0 != a1 && ((a1 - a0) >> 7) < 64u * 3u &&
-                !ps3_critical_write_watched(ea,size)) {
-                /* Only the reserved lines need the lock: they are the ones a
-                 * peer's compare-and-commit can be inside. The others are
-                 * copied first, without it, exactly as the unreserved path
-                 * copies a whole span. The locked pass copies the lines the
-                 * first one skipped and notifies every reserved line. A line
-                 * reserved after its unlocked copy is notified but NOT copied
-                 * again: a peer may already have reserved and committed it on
-                 * top of our bytes, and a second copy would write that commit
-                 * back over. A multi-line PUT that touches one queue line no
-                 * longer holds every other SPU's atomics off for the whole
-                 * copy. A 16 KiB transfer spans at most 129 lines. */
-                uint64_t locked_lines[3] = {0, 0, 0};
+            } else if (split && !ps3_critical_write_watched(ea,size)) {
+                /* Publish in address order. Copying all unmarked lines first
+                 * could expose the tail before a locked head was written. */
                 spu_dma_disposition_before(&disposition, ls_ptr, ea, size);
-                const uint32_t ea32 = (uint32_t)ea;
-                uint32_t i = 0;
-                for (uint32_t a = a0; ; a += 128u, i++) {
-                    const uint32_t lo = a > ea32 ? a - ea32 : 0u;
-                    const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
-                    if (spu_coh_is_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
-                    else spu_line_store_piece(ea_ptr + lo, ls_ptr + lo, hi - lo);
-                    if (a == a1) break;
-                }
-                spu_lockline_lock();
-                i = 0;
-                for (uint32_t a = a0; ; a += 128u, i++) {
-                    const uint32_t lo = a > ea32 ? a - ea32 : 0u;
-                    const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
-                    if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
-                        spu_line_store_piece(ea_ptr + lo, ls_ptr + lo, hi - lo);
-                        spu_coh_notify_write_except(a, spu);
-                    } else if (spu_coh_is_reserved(a)) {
-                        spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
-                    }
-                    if (a == a1) break;
-                }
-                spu_lockline_unlock();
+                spu_coh_put_lines((uint32_t)ea, ea_ptr, ls_ptr, size, spu);
                 spu_dma_disposition_after(&disposition, ea_ptr);
                 copy_disposition = SPU_DMA_DISPOSITION_PUT;
-            } else if (span_reserved) {
+            } else if (needs_coherence) {
                 spu_lockline_lock();
                 spu_dma_disposition_before(&disposition, ls_ptr, ea, size);
                 if(ps3_critical_write_watched(ea,size))ps3_critical_write_begin(&critical_write,(uint64_t)(uintptr_t)spu,ea,size,ea_ptr,ls_ptr,9,cmd|((uint32_t)spu->image_id<<16),spu->pc,spu->gpr[0]._u32[0],critical_generation,1);

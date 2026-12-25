@@ -113,9 +113,10 @@ static inline int vm_inl_store_ok(uint32_t ea, uint32_t n)
         *g_vm_critical_range) return 0;
     if (ea < 0x10000u || ea >= 0xE0000000u || (ppu_vm_size != 0 && (uint64_t)ea + n > ppu_vm_size) ||
         ea == g_gcm_consumer_put_wake_ea) return 0;
-    if (*g_spu_coh_armed) {
-        const uint32_t l0 = ea >> 7, l1 = (ea + n - 1) >> 7;
-        if (((g_spu_coh_bitmap[l0 >> 3] >> (l0 & 7)) | (g_spu_coh_bitmap[l1 >> 3] >> (l1 & 7))) & 1u) return 0;
+    if (n > 128u - (ea & 127u)) return 0;
+    if (__atomic_load_n(g_spu_coh_armed, __ATOMIC_ACQUIRE)) {
+        const uint32_t line = ea >> 7;
+        if ((__atomic_load_n(g_spu_coh_bitmap + (line >> 3), __ATOMIC_ACQUIRE) >> (line & 7)) & 1u) return 0;
     }
     return 1;
 }

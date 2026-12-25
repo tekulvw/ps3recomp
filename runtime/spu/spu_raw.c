@@ -28,6 +28,7 @@
 
 #include "spu_raw.h"
 #include "spu_context.h"
+#include "spu_coh_put.h"
 #include "spu_workload.h"
 #include "spu_lifted_job.h"
 #include "../syscalls/lv2_syscall_table.h"
@@ -450,7 +451,11 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
             if (r < s->get_runs)   s->get_hi[r] += size;
             else if (r < 8)      { s->get_lo[r] = lsa; s->get_hi[r] = lsa + size; s->get_runs++; }
         }
-        else if (cmd & 0x20u) memcpy(vm_base + ea, ls, size);   /* PUT: LS -> EA */
+        else if (cmd & 0x20u) {   /* Proxy PUT belongs to this MFC. */
+            if (size > 128u - (ea & 127u) && g_spu_coh_crossing)
+                g_spu_coh_crossing("proxy", ea, size, NULL, 0);
+            spu_coh_put_lines(ea, vm_base + ea, ls, size, s->ctx);
+        }
         if (dbg())
             fprintf(stderr, "[spu-raw] spu%u proxy cmd=0x%02X lsa=0x%05X ea=0x%08X size=0x%X\n",
                     (unsigned)(s - s_spu), cmd, lsa, ea, size);

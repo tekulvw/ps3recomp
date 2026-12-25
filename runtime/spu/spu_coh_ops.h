@@ -72,6 +72,11 @@ typedef struct spu_coh_ops {
 
 SPU_COH_SHARED const spu_coh_ops* g_spu_coh_ops = 0;
 
+/* Optional diagnostics installed at startup by the loader. One event per
+ * original operation, before splitting it. pc is the issuing SPU's PC. */
+SPU_COH_SHARED void (*g_spu_coh_crossing)(const char* kind, uint32_t ea, uint64_t size,
+                                          void* caller, uint32_t pc) = 0;
+
 /* Set by ppu_loader.cpp once a store-conditional of an older lift (one that
  * carries no line token) runs under the version scheme: from then on, its
  * writers also break those reservations through ppu_resv_break_line. */

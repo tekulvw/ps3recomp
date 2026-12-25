@@ -13,7 +13,7 @@
 
 #include "../../include/ps3emu/endian.h"
 #include "ppu_context.h"
-#include "../spu/spu_coh_ops.h"   /* PS3RECOMP_COH_VERSIONS (NULL when off) */
+#include "../spu/spu_coh_store.h"   /* PS3RECOMP_COH_VERSIONS (NULL when off) */
 
 #include <stdint.h>
 #include <string.h>
@@ -131,35 +131,11 @@ void        ppu_resv_break_store_range(uint32_t ea, uint64_t bytes);
  * SPU lock-line lock -- otherwise it can land inside a PUTLLC's compare and be
  * written straight back over -- and has to raise SPU_EVENT_LR, which is how an
  * SPURS idle service parked in `rdch SPU_RdEventStat` learns work was posted.
- * Declared here rather than pulling spu_coherency.h into every HLE module.
- *
- * spu_coh_is_reserved is a load of a global that stays zero until an SPU
- * reserves its first line, so the ordinary store pays one predictable branch. */
-int         spu_coh_is_reserved(uint32_t addr);
-void        spu_lockline_lock(void);
-void        spu_lockline_unlock(void);
-void        spu_coh_notify_write(uint32_t addr);
+ * The shared header supplies the bitmap and the original predicate for
+ * small standalone hosts. */
 #ifdef __cplusplus
 }
 #endif
-
-#define VM_WRITE_COH(addr, src, n)                                            \
-    do {                                                                      \
-        if (spu_coh_is_reserved((uint32_t)(addr))) {                          \
-            const spu_coh_ops* _coh_ops = g_spu_coh_ops;                      \
-            if (_coh_ops) {                                                   \
-                _coh_ops->write((uint32_t)(addr), vm_ptr8((uint32_t)(addr)),  \
-                                (src), (uint32_t)(n), 0);                     \
-            } else {                                                          \
-                spu_lockline_lock();                                          \
-                memcpy(vm_ptr8((uint32_t)(addr)), (src), (n));                \
-                spu_coh_notify_write((uint32_t)(addr));                       \
-                spu_lockline_unlock();                                        \
-            }                                                                 \
-        } else {                                                              \
-            memcpy(vm_ptr8((uint32_t)(addr)), (src), (n));                    \
-        }                                                                     \
-    } while (0)
 
 /* ---------------------------------------------------------------------------
  * Write-watch hook for the INLINE writers.
@@ -184,34 +160,45 @@ void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width);
             ps3_ww_report_inline((uint32_t)(a), (uint64_t)(v), (w));          \
     } while (0)
 
-static inline void vm_write8(uint32_t addr, uint8_t val)
-{
-    PS3_WW_CHECK(addr, val, 1);
-    VM_WRITE_COH(addr, &val, 1);
+/* Keep address-taken temporaries and calls out of ordinary scalar stores.
+ * Both slow cases recheck the bitmap after any write-watch callback. */
+#define VM_HLE_STORE(T, name, swap)                                          \
+static __attribute__((noinline)) void name##_checked(uint32_t a, T v)        \
+{                                                                            \
+    PS3_WW_CHECK(a, v, sizeof(T));                                           \
+    T raw = swap(v);                                                         \
+    if (sizeof(T) > 128u - (a & 127u) || g_spu_coh_ops) {                    \
+        spu_coh_block(a, vm_ptr8(a), &raw, 0, sizeof(T), "hle");             \
+    } else if (spu_coh_is_reserved(a)) {                                     \
+        spu_lockline_lock();                                                 \
+        memcpy(vm_ptr8(a), &raw, sizeof raw);                                \
+        spu_coh_notify_write(a);                                             \
+        spu_lockline_unlock();                                               \
+    } else {                                                                 \
+        memcpy(vm_ptr8(a), &raw, sizeof raw);                                \
+    }                                                                        \
+    if (sizeof(T) >= 2 && g_resv_store_active > 0) {                         \
+        for (uint32_t i = 0; i < sizeof(T); i += 4u - ((a+i)&3u))            \
+            ppu_resv_break_store(a+i);                                       \
+    }                                                                        \
+}                                                                            \
+static inline void name(uint32_t a, T v)                                     \
+{                                                                            \
+    if (__builtin_expect((a >= g_ww_lo && a < g_ww_hi) ||                    \
+                         sizeof(T) > 128u - (a & 127u) ||                     \
+                         (sizeof(T) >= 4 && g_resv_store_active > 0) ||       \
+                         spu_coh_store_check(a) , 0)) {                      \
+        name##_checked(a, v);                                                \
+        return;                                                              \
+    }                                                                        \
+    T raw = swap(v);                                                         \
+    memcpy(vm_ptr8(a), &raw, sizeof raw);                                    \
 }
-
-static inline void vm_write16(uint32_t addr, uint16_t val)
-{
-    PS3_WW_CHECK(addr, val, 2);
-    uint16_t raw = ps3_bswap16(val);
-    VM_WRITE_COH(addr, &raw, sizeof(raw));
-}
-
-static inline void vm_write32(uint32_t addr, uint32_t val)
-{
-    PS3_WW_CHECK(addr, val, 4);
-    uint32_t raw = ps3_bswap32(val);
-    VM_WRITE_COH(addr, &raw, sizeof(raw));
-    if (g_resv_store_active > 0) ppu_resv_break_store(addr);
-}
-
-static inline void vm_write64(uint32_t addr, uint64_t val)
-{
-    PS3_WW_CHECK(addr, val, 8);
-    uint64_t raw = ps3_bswap64(val);
-    VM_WRITE_COH(addr, &raw, sizeof(raw));
-    if (g_resv_store_active > 0) ppu_resv_break_store(addr);
-}
+VM_HLE_STORE(uint8_t, vm_write8, (uint8_t))
+VM_HLE_STORE(uint16_t, vm_write16, ps3_bswap16)
+VM_HLE_STORE(uint32_t, vm_write32, ps3_bswap32)
+VM_HLE_STORE(uint64_t, vm_write64, ps3_bswap64)
+#undef VM_HLE_STORE
 
 static inline void vm_write_f32(uint32_t addr, float val)
 {
@@ -235,66 +222,14 @@ static inline void vm_memcpy_from(void* host_dst, uint32_t guest_src, size_t len
     memcpy(host_dst, vm_ptr8(guest_src), len);
 }
 
-/* A block store is a store to every 128-byte line it touches, so it breaks
- * an SPU reservation on any of them the same way vm_write32 does on one:
- * under the lock-line lock, with the lost-reservation event raised per line.
- * Only the lines that are reserved are notified, and a block that touches
- * none takes the plain path. */
-static inline int vm_block_reserved(uint32_t guest_dst, size_t len)
-{
-    if (len == 0) return 0;
-    uint32_t first = guest_dst & ~127u;
-    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        if (spu_coh_is_reserved(line)) return 1;
-        if (line == last) break;
-    }
-    return 0;
-}
-
-static inline void vm_block_notify(uint32_t guest_dst, size_t len)
-{
-    uint32_t first = guest_dst & ~127u;
-    uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
-    for (uint32_t line = first; ; line += 128u) {
-        if (spu_coh_is_reserved(line)) spu_coh_notify_write(line);
-        if (line == last) break;
-    }
-}
-
 static inline void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t len)
 {
-    if (vm_block_reserved(guest_dst, len) && g_spu_coh_ops) {
-        g_spu_coh_ops->write(guest_dst, vm_ptr8(guest_dst), host_src, (uint32_t)len, 0);
-    } else if (vm_block_reserved(guest_dst, len)) {
-        spu_lockline_lock();
-        memcpy(vm_ptr8(guest_dst), host_src, len);
-        vm_block_notify(guest_dst, len);
-        spu_lockline_unlock();
-    } else {
-        memcpy(vm_ptr8(guest_dst), host_src, len);
-    }
+    spu_coh_block(guest_dst, vm_ptr8(guest_dst), host_src, 0, len, "copy");
 }
 
 static inline void vm_memset(uint32_t guest_dst, int val, size_t len)
 {
-    if (vm_block_reserved(guest_dst, len) && g_spu_coh_ops) {
-        unsigned char fill[128];
-        memset(fill, val, sizeof fill);
-        for (size_t off = 0; off < len;) {
-            size_t chunk = len - off < sizeof fill ? len - off : sizeof fill;
-            g_spu_coh_ops->write(guest_dst + (uint32_t)off, vm_ptr8(guest_dst + (uint32_t)off),
-                                 val ? fill : NULL, (uint32_t)chunk, 0);
-            off += chunk;
-        }
-    } else if (vm_block_reserved(guest_dst, len)) {
-        spu_lockline_lock();
-        memset(vm_ptr8(guest_dst), val, len);
-        vm_block_notify(guest_dst, len);
-        spu_lockline_unlock();
-    } else {
-        memset(vm_ptr8(guest_dst), val, len);
-    }
+    spu_coh_block(guest_dst, vm_ptr8(guest_dst), NULL, val, len, "fill");
 }
 
 /* ---------------------------------------------------------------------------

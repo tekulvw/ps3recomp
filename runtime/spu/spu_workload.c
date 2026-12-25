@@ -574,6 +574,7 @@ void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint3
         e[15] = 2;   /* exited, not yet joined; byte 14 must stay 0 or the join reports ESRCH */
     }
     spu_coh_notify_write(ea);
+    if ((ea & 127u) > 112u) spu_coh_notify_write(ea + 15u);
     spu_coh_write_end();
 }
 
@@ -1330,6 +1331,7 @@ static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
     v = set ? (v | mask) : (v & ~mask);
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
     spu_coh_notify_write(word);
+    if ((word & 127u) > 124u) spu_coh_notify_write(word + 3u);
     spu_coh_write_end();
 }
 

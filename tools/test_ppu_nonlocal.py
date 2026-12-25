@@ -56,6 +56,7 @@ static unsigned char memory[0x10000];
 extern "C" { uint8_t* vm_base=memory; PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*)=nullptr; }
 extern "C" uint64_t vm_read64(uint64_t p){assert(p+8<=sizeof(memory));uint64_t v=0;for(int i=0;i<8;i++)v=v*256+memory[p+i];return v;}
 extern "C" uint32_t vm_read32(uint64_t p){assert(p+4<=sizeof(memory));uint32_t v=0;for(int i=0;i<4;i++)v=v*256+memory[p+i];return v;}
+extern "C" void vm_write_raw(uint32_t p,const void* s,uint32_t n){assert(p+n<=sizeof(memory));memcpy(memory+p,s,n);}
 extern "C" void vm_write64(uint64_t p,uint64_t v){assert(p+8<=sizeof(memory));for(int i=7;i>=0;i--){memory[p+i]=v;v>>=8;}}
 extern "C" void vm_write32(uint64_t p,uint32_t v){assert(p+4<=sizeof(memory));for(int i=3;i>=0;i--){memory[p+i]=v;v>>=8;}}
 static const char* mode;

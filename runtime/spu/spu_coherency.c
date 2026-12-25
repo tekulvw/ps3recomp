@@ -21,6 +21,8 @@ uint64_t g_spu_atomic_observe_state;
 #include "ps3emu/log_first.h"
 #include "spu_coh_version.h"
 #include "spu_coh_ops.h"
+#include "spu_coh_store.h"
+#include "../memory/guest_output.h"
 #include "spu_line_store.h"
 #include "spu_ppu_read.h"
 #include "spu_coh_quiet.h"
@@ -1373,6 +1375,8 @@ void spu_coh_versions_install(int on)
  * while lines are held. */
 __attribute__((constructor)) static void spu_coh_versions_init(void)
 {
+    g_spu_coh_store_bits = s_coh_bitmap;
+    g_guest_output = spu_coh_block;
     if (!spu_cohv_enabled()) return;
     g_spu_coh_ops = &s_cohv_ops;
     quiet_init_from_env();
