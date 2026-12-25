@@ -6683,7 +6683,7 @@ static int vk_bat_init(void)
       memset(&s_up_chain, 0, sizeof s_up_chain); s_up_chain.on = !(c && !strcmp(c, "0")); }
     { const char* a = getenv("PS3RECOMP_VK_TEXTURE_STAGE_ARENA"); s_stage_arena = !(a && !strcmp(a, "0")); }
     memset(&s_pass, 0, sizeof s_pass);
-    memset(&s_e2.vs_cache, 0, sizeof s_e2.vs_cache);
+    rsx_vk_vs_init(&s_e2.vs_cache);
     VkPhysicalDeviceProperties p; pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
     s_bat.align = 256u;
     if (p.limits.minUniformBufferOffsetAlignment > s_bat.align) s_bat.align = p.limits.minUniformBufferOffsetAlignment;
