@@ -2683,6 +2683,7 @@ typedef struct {
     u32 gamma_out, expand_out;
     u64 hash_seed, hash;
 } eng_fp_memo;
+static int s_fp_snapshot;
 static eng_fp_memo s_fpm[ENG_FP_MEMO];
 static u32 s_fpm_next;
 static unsigned long long s_fpm_hits, s_fpm_misses;
@@ -2693,7 +2694,7 @@ void rsx_draw_engine_fp_memo_counts(unsigned long long* hits, unsigned long long
 }
 
 /* The entry for these bytes, made (with the sampled units) on a miss; NULL
- * only when a copy cannot be allocated, and the caller walks as before. */
+ * on allocation failure or an inconsistent snapshot length. */
 static eng_fp_memo* eng_fp_products(const u8* uc, u32 size)
 {
     if (!uc || !size) return NULL;
@@ -2710,12 +2711,20 @@ static eng_fp_memo* eng_fp_products(const u8* uc, u32 size)
     }
     memcpy(m->copy, uc, size);
     m->uc = uc; m->size = size;
-    m->tex_units = rsx_fp_texture_units(uc, size);
+    /* The guest size walk bounds the copy. Reject a changed instruction
+     * extent instead of caching a truncated program under the old size. */
+    if (s_fp_snapshot && rsx_fp_program_size(m->copy, size) != size) {
+        m->uc = NULL; m->size = 0;
+        return NULL;
+    }
+    m->tex_units = rsx_fp_texture_units(s_fp_snapshot ? m->copy : uc, size);
     m->wpos = -1;
     m->const_state = 0;
     m->gamma_ok = m->expand_ok = m->hash_ok = 0;
     return m;
 }
+#include "rsx_flash_probe.inc"
+
 static void eng_pkm_reset(void);
 static void eng_fp_memo_reset(void)
 {
@@ -2957,7 +2966,7 @@ void rsx_draw_engine_pipeline_memo_counts(unsigned long long* hits, unsigned lon
     if (misses) *misses = s_pkm.misses;
 }
 
-static u32 eng_pipeline_get_full(const rsx_vertex_layout_plan* layout,
+static u32 eng_pipeline_get_full(eng_fp_memo* snapshot, const rsx_vertex_layout_plan* layout,
                             const rsx_be_render_state* rs,
                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
                             u32* out_tex_used, u64* out_fp_hash,
@@ -2973,7 +2982,7 @@ static u32 eng_pipeline_get_full(const rsx_vertex_layout_plan* layout,
     const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size);
     /* Observe only pointers the normal pipeline path already resolved. */
     draw_observer_programs(vp_uc, vp_instrs, fp_uc, fp_size);
-    eng_fp_memo* fpm = fixed ? NULL : eng_fp_products(fp_uc, fp_size);
+    eng_fp_memo* fpm = fixed ? NULL : snapshot ? snapshot : eng_fp_products(fp_uc, fp_size);
 
     rsx_dsp_surface surface;
     rsx_dsp_get_surface(&g.rsx, &surface);
@@ -3035,8 +3044,13 @@ static u32 eng_pipeline_get_full(const rsx_vertex_layout_plan* layout,
             unnorm_dim[u][0] = unnorm_dim[u][1] = 0;
 
     g.fp_constants.count = 0;
-    if (!fixed && eng_fp_constants(fpm, fp_uc, fp_size) < 0)
-        return 0;
+    if (!fixed) {
+        const int drift = s_flash_on > 0 && eng_flash_drift(fpm, 0);
+        const int cached = drift && fpm->const_state == 1;
+        const int rc = eng_fp_constants(fpm, fp_uc, fp_size);
+        if (drift) eng_flash_product(fpm, 0, cached, 0, rc);
+        if (rc < 0) return 0;
+    }
 
     /* Identity: the vertex program's own bytes, the fragment program's
      * STRUCTURE (its inline constants are hoisted into the buffered block, so
@@ -3055,7 +3069,11 @@ static u32 eng_pipeline_get_full(const rsx_vertex_layout_plan* layout,
          * targets are absolute slots), so a program off slot 0 keys it too;
          * at slot 0 the key is what it always was. */
         if (vp_start) key = eng_fnv1a(&vp_start, sizeof vp_start, key);
-        key = eng_fp_structural_hash(fpm, fp_uc, fp_size, key);
+        const int drift = s_flash_on > 0 && eng_flash_drift(fpm, 1);
+        const int cached = drift && fpm->hash_ok && fpm->hash_seed == key;
+        const u64 seed = key;
+        key = eng_fp_structural_hash(fpm, fp_uc, fp_size, seed);
+        if (drift) eng_flash_product(fpm, 1, cached, seed, key);
         if (!key) return 0;
     }
     /* The previous draw's answer when nothing the key is made of changed. */
@@ -3425,6 +3443,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
     rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, dc.n_refs);
+    if (eng_flash_geometry()) eng_flash_arrays();
     if (!dc_reserve_verts((u64)dc.n_refs * layout->stride)) {
         dc.fetch_ok = 0;
         return;
@@ -3485,6 +3504,7 @@ static int dc_fetch_host(const rsx_vertex_layout_plan* layout, rsx_vertex_host_s
         rsx_vertex_ref ends[2] = { { lo, base }, { hi, base } };
         rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
         rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, ends, 2);
+        if (eng_flash_geometry()) eng_flash_arrays();
         ok = dc_reserve_verts(range * 16u * RSX_DSP_NUM_VERTEX_ATTR) &&
              rsx_vertex_host_streams_build(&dc.fetch_plan, lo + base, (u32)range, dc.verts,
                                            (u32)(range * 16u * RSX_DSP_NUM_VERTEX_ATTR), hs);
@@ -4831,15 +4851,26 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                             u32* out_tex_used, u64* out_fp_hash,
                             const u8* host_formats)
 {
+    /* Select once before even the pipeline reuse check. All consumers of
+     * the draw-local program (including observer, text and debug identity)
+     * now see this entry's bytes. The memo retains the live address for
+     * lookup and drift checks. No other FP lookup can evict it mid-draw. */
+    eng_fp_memo* snapshot = NULL;
+    if (s_fp_snapshot && eng_guest_programs(NULL, NULL, NULL, NULL)) {
+        snapshot = eng_fp_products(s_dprog.fp, s_dprog.fp_size);
+        if (!snapshot) return 0;
+        s_dprog.fp = snapshot->copy;
+    }
     const int mode = eng_preuse_on();
-    if (!mode) return eng_pipeline_get_full(layout, rs, rt_fmt, rt_count, out_fixed, out_tex_used,
+    if (!mode) return eng_pipeline_get_full(snapshot, layout, rs, rt_fmt, rt_count, out_fixed, out_tex_used,
                                             out_fp_hash, host_formats);
     const u8* vp = NULL; const u8* fp = NULL; u32 vp_instrs = 0, fp_size = 0;
     const int fixed_now = !eng_guest_programs(&vp, &vp_instrs, &fp, &fp_size);
     if (fixed_now) { fp = NULL; fp_size = 0; }
+    const u8* identity = snapshot ? snapshot->uc : fp;
     const u32 host_on = host_formats != NULL;
     const int same = s_preuse.valid && s_preuse.gen == s_preuse_gen && s_preuse.fixed_now == fixed_now &&
-        s_preuse.fp == fp && s_preuse.fp_size == fp_size && (!fp_size || !memcmp(s_preuse.fp_copy, fp, fp_size)) &&
+        s_preuse.fp == identity && s_preuse.fp_size == fp_size && (!fp_size || !memcmp(s_preuse.fp_copy, fp, fp_size)) &&
         s_preuse.layout_mask == layout->mask && s_preuse.layout_stride == layout->stride &&
         s_preuse.rt_fmt == (u32)rt_fmt && s_preuse.rt_count == rt_count && s_preuse.host_on == host_on &&
         (!host_on || (s_preuse.layout_count == layout->count && !memcmp(s_preuse.host_formats, host_formats, layout->count))) &&
@@ -4850,7 +4881,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         *out_fixed = s_preuse.fixed; *out_tex_used = s_preuse.tex_used; *out_fp_hash = s_preuse.fp_hash;
         return s_preuse.handle;
     }
-    const u32 handle = eng_pipeline_get_full(layout, rs, rt_fmt, rt_count, out_fixed, out_tex_used,
+    const u32 handle = eng_pipeline_get_full(snapshot, layout, rs, rt_fmt, rt_count, out_fixed, out_tex_used,
                                              out_fp_hash, host_formats);
     if (same) {
         s_preuse.hits++;
@@ -4873,7 +4904,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                     for (u32 b = 0; b < 32u; b++)
                         if ((s_preuse.since[w] >> b) & 1u) s_preuse.bumps[w * 32u + b]++;
         }
-        else if (s_preuse.fixed_now != fixed_now || s_preuse.fp != fp || s_preuse.fp_size != fp_size) why = 2;
+        else if (s_preuse.fixed_now != fixed_now || s_preuse.fp != identity || s_preuse.fp_size != fp_size) why = 2;
         else if (fp_size && memcmp(s_preuse.fp_copy, fp, fp_size)) why = 3;
         else if (s_preuse.layout_mask != layout->mask || s_preuse.layout_stride != layout->stride) why = 4;
         else if (memcmp(&s_preuse.rs, rs, sizeof *rs)) why = 5;
@@ -4908,7 +4939,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         s_preuse.fp_copy = n; s_preuse.fp_cap = fp_size;
     }
     if (fp_size) memcpy(s_preuse.fp_copy, fp, fp_size);
-    s_preuse.fp = fp; s_preuse.fp_size = fp_size; s_preuse.fixed_now = fixed_now;
+    s_preuse.fp = identity; s_preuse.fp_size = fp_size; s_preuse.fixed_now = fixed_now;
     s_preuse.gen = s_preuse_gen;
     s_preuse.layout_mask = layout->mask; s_preuse.layout_stride = layout->stride;
     s_preuse.layout_count = layout->count;
@@ -4975,6 +5006,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
         if (dc.n_idx && s_external.indices!=3) { (void)eng_external_fail(9,s_external.indices!=1?0x181C:0x1820);return; }
     }
     DRAW_OBSERVER_STAGE("fetch");
+    eng_flash_on();
     rsx_vertex_host_streams hs;
     u32 host_verts = 0, host_indices = 0, host_isize = 0;
     const int host = s_host_vf > 0 && prim == RSX_PRIMITIVE_TRIANGLES && !dc.n_immediate &&
@@ -5031,6 +5063,7 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
     if (!pipeline) {ENG_CHECKED_FAIL();return;}
     if (fp_hash && eng_debug_fp(fp_hash, pipeline)) return;
     if (fp_hash) eng_vtx_probe(fp_hash, pipeline, prim, rs.blend_enable, &layout);
+    if (fp_hash && eng_flash_geometry()) eng_flash_textures(tex_used);
 
     /* Textures before any pipeline or target binding: a cache refresh can
      * replace a resource, and the backend is free to submit while doing it. */
@@ -5199,12 +5232,16 @@ static void sink_end_core(void* user, const rsx_dispatch* r)
         g.be->set_depth_bounds(g.be->user, fmin, fmax);
     }
 
+    if (s_flash_on > 0)
+        eng_flash_draw(fp_hash, &rs, &layout, tex_used, fp_bytes, uploaded,
+                       indexed ? n_draw : 0, host ? host_isize : 4u, host ? &hs : NULL);
     if (host)
         g.be->draw_host(g.be->user, topology, dc.verts, hs.bytes, hs.offset, hs.count,
                         host_verts, g.indices, n_draw, host_isize);
     else
         g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
                    indexed ? g.indices : NULL, indexed ? n_draw : 0);
+    if (s_flash_on > 0) s_flash.item = NULL;
     /* Counted only when the draw ran the guest's OWN programs, which is what
      * the test hook means: a draw through the built-in pair is a draw, not
      * evidence that the decompile-translate-compile path worked. */
@@ -5380,6 +5417,7 @@ static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
 {
     (void)user; (void)r;
     g.last_flip_buffer = arg & 7u;
+    if (s_flash_on > 0) eng_flash_flip();
     if (eng_churn_enabled()) { s_churn_flips++; eng_churn_flip(); }
     /* RSX_ENG_COUNTS=1: engine resource slots every 600 flips, to see a
      * long session approach a capacity limit. */
@@ -5455,6 +5493,8 @@ static int original_rsx_draw_engine_init(u32 width, u32 height)
     g.vp_cb_serial = 1; g.vs_bound_serial = 0;
     eng_pkm_reset();
     s_preuse_mode = -1;   /* PS3RECOMP_RSX_PIPELINE_REUSE is read again at the first draw */
+    { const char* e = getenv("PS3RECOMP_RSX_FP_SNAPSHOT");
+      s_fp_snapshot = e && !strcmp(e, "1"); }
     { const char* e = getenv("PS3RECOMP_RSX_HOST_VERTEX_FORMATS");
       s_host_vf = e && !strcmp(e, "1") && g.be->pipeline_create_host && g.be->draw_host;
       if (e && !strcmp(e, "1") && !s_host_vf)
@@ -5516,6 +5556,15 @@ static void original_rsx_draw_engine_shutdown(void)
     memset(&dc, 0, sizeof dc);
     free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);
     eng_fp_memo_reset();
+    if (s_flash_on > 0) {
+        eng_flash_totals();
+        free(s_flash_items);
+        free(s_flash_pending);
+        memset(&s_flash, 0, sizeof s_flash);
+        s_flash_on = -1;
+        s_flash_frame = 1;
+        s_flash_used = s_flash_lines = s_flash_draw = s_flash_full = 0;
+    }
     const rsx_draw_backend* be = g.be;
     memset(&g, 0, sizeof g);
     g.be = be;

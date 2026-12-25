@@ -76,6 +76,7 @@
 #include "rsx_build_counters.h"
 #include "rsx_shader_spirv.h"
 #include "rsx_draw_engine.h"
+#include "rsx_vk_vs_cache.h"
 #include "rsx_present_thread.h"
 #include "metal_frame_rate.h"   /* portable bounded present-rate statistics */
 #include "vulkan/rsx_vk_fallback_vert.spv.h"
@@ -5075,8 +5076,9 @@ static struct {
      * whose constants the engine reports unchanged (rebind_vs_constants)
      * points at it again instead of copying the same bytes. */
     VkDescriptorBufferInfo vs_last;
-    u64                   vs_last_batch;
-    int                   vs_last_valid, vs_rebind;
+    rsx_vk_vs_cache       vs_cache;
+    int                   flash_spans;
+    u32                   flash_mask[16];
     u64                   vs_uploads, vs_reused;
 } s_e2;
 
@@ -5566,7 +5568,7 @@ static u8* vk_bat_shadow(int ps, u32 cap)
 static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    s_e2.vs_rebind = 0;
+    rsx_vk_vs_bind(&s_e2.vs_cache);
     if (!s_g.on || !data) { s_e2.vs_bytes = 0; return; }
     const u32 cap = (u32)s_g.ps_off;
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
@@ -5585,7 +5587,7 @@ static void vk_eng_bind_vs_constant_rows(void* user, const void* data, u32 bytes
         vk_eng_bind_vs_constants(user, data, bytes);
         return;
     }
-    s_e2.vs_rebind = 0;
+    rsx_vk_vs_bind(&s_e2.vs_cache);
     u8* shadow = vk_bat_shadow(0, cap);
     if (!shadow) { vk_eng_bind_vs_constants(user, data, bytes); return; }
     const u8* src = (const u8*)data;
@@ -5604,7 +5606,7 @@ static int vk_eng_rebind_vs_constants(void* user)
 {
     (void)user;
     if (!s_bat_on || !s_g.on || !s_e2.vs_bytes || !s_bat.vsc) return 0;
-    s_e2.vs_rebind = 1;
+    s_e2.vs_cache.rebind = 1;
     return 1;
 }
 static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
@@ -6001,6 +6003,9 @@ static void vk_eng_draw_core(rsx_topology topology, vk_eng_pipe* P, const vk_eng
     VkDeviceSize voff = 0, ioff = 0;
     VkDescriptorSet set;
     u32 dyn_off[2] = { 0, 0 };
+    const int flash = rsx_draw_engine_flash_active();
+    const u8 *flash_vs = NULL, *flash_ps = NULL;
+    int flash_reuse = 0;
     if (s_bat_on) {
         /* Everything the GPU reads from host memory, in this batch's arena;
          * a set of its own. The unbound-unit dummies are made before the
@@ -6014,8 +6019,8 @@ static void vk_eng_draw_core(rsx_topology topology, vk_eng_pipe* P, const vk_eng
         /* The previous draw's constants, still in this batch's arena, when
          * the engine reported them unchanged (after the reservation, which
          * may have submitted that batch). */
-        const int reuse_vs = s_e2.vs_rebind && s_e2.vs_last_valid && s_bat.open &&
-                             s_e2.vs_last_batch == s_bat.batches && s_e2.vs_last.range == vsb;
+        const int reuse_vs = rsx_vk_vs_reuse(&s_e2.vs_cache, s_bat.open, s_bat.batches,
+                                              s_e2.vs_last.range, vsb);
         void* vp = vk_bat_alloc(vbytes, &vbuf, &voff);
         void* ip = ibytes ? vk_bat_alloc(ibytes, &ibuf, &ioff) : NULL;
         void* vc = reuse_vs ? NULL : vk_bat_alloc(vsb, &cb[0].buffer, &cb[0].offset);
@@ -6035,11 +6040,21 @@ static void vk_eng_draw_core(rsx_topology topology, vk_eng_pipe* P, const vk_eng
             } else if (s_e2.vs_bytes && s_bat.vsc) memcpy(vc, s_bat.vsc, s_e2.vs_bytes);
             else memset(vc, 0, vsb);
             cb[0].range = vsb;
-            s_e2.vs_last = cb[0]; s_e2.vs_last_batch = s_bat.batches; s_e2.vs_last_valid = 1;
+            s_e2.vs_last = cb[0];
+            rsx_vk_vs_uploaded(&s_e2.vs_cache, s_bat.batches);
+            if (flash) {
+                s_e2.flash_spans = s_e2.vs_spans;
+                if (s_e2.vs_spans) memcpy(s_e2.flash_mask, s_e2.vs_mask, sizeof s_e2.flash_mask);
+            }
             s_e2.vs_uploads++;
         }
         if (s_e2.ps_bytes && s_bat.psc) memcpy(pc, s_bat.psc, s_e2.ps_bytes); else memset(pc, 0, psb);
         cb[1].range = psb;
+        if (flash) {
+            flash_vs = (const u8*)s_bat.s[s_bat.cur].arena.ptr + cb[0].offset;
+            flash_ps = (const u8*)pc;
+            flash_reuse = reuse_vs;
+        }
         if (s_bat.desc_reuse) {
             set = vk_eng_dyn_set(P, cb);
             dyn_off[0] = (u32)cb[0].offset; dyn_off[1] = (u32)cb[1].offset;
@@ -6131,6 +6146,17 @@ static void vk_eng_draw_core(rsx_topology topology, vk_eng_pipe* P, const vk_eng
         pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
     } else {
         pvkCmdDraw(s_vk.cmd, V->vertex_count, 1, 0, 0);
+    }
+    /* Only count recorded draws. Read the selected ranges while the batch
+     * still owns them, including the old row mask on an arena hit. */
+    if (flash) {
+        if (!s_bat_on) {
+            flash_vs = (const u8*)s_g.ubo.ptr;
+            flash_ps = flash_vs + s_g.ps_off;
+        }
+        rsx_draw_engine_flash_upload(flash_vs, s_e2.vs_bytes,
+            s_bat_on && s_e2.flash_spans ? s_e2.flash_mask : NULL,
+            flash_ps, s_e2.ps_bytes, flash_reuse, flash_reuse && s_e2.vs_cache.pending);
     }
     if (merge) {
         s_pass.pipe = pipe; s_pass.layout = layout; s_pass.vp = vp; s_pass.sc = sc;
@@ -6657,7 +6683,7 @@ static int vk_bat_init(void)
       memset(&s_up_chain, 0, sizeof s_up_chain); s_up_chain.on = !(c && !strcmp(c, "0")); }
     { const char* a = getenv("PS3RECOMP_VK_TEXTURE_STAGE_ARENA"); s_stage_arena = !(a && !strcmp(a, "0")); }
     memset(&s_pass, 0, sizeof s_pass);
-    s_e2.vs_last_valid = 0;
+    rsx_vk_vs_init(&s_e2.vs_cache);
     VkPhysicalDeviceProperties p; pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
     s_bat.align = 256u;
     if (p.limits.minUniformBufferOffsetAlignment > s_bat.align) s_bat.align = p.limits.minUniformBufferOffsetAlignment;
