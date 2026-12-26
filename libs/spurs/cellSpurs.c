@@ -2609,8 +2609,12 @@ static int spurs_dispatch_wid(struct SpursInst* si, struct SpursPmSlot* slot, u3
         return 0;
     }
     si->idle[wid] = 0;
+    /* A guest reading ready then contention must not see an idle gap
+     * during handoff. Publish both in the same line transaction. */
+    si->active[wid]++;
+    __atomic_store_n(vm_base + ea + SPURS_WKL_CURCONT + wid, si->active[wid], __ATOMIC_RELEASE);
     if (ready && !target_mode)
-        vm_base[ea + SPURS_WKL_READY1 + wid] = (u8)(ready - 1);
+        __atomic_store_n(vm_base + ea + SPURS_WKL_READY1 + wid, (u8)(ready - 1), __ATOMIC_RELEASE);
     if (signal & (0x8000u >> wid))
         ef_w16(ea + SPURS_WKL_SIGNAL1, (u16)(signal & ~(0x8000u >> wid)));
     ef_line_end(ea);
@@ -2619,10 +2623,6 @@ static int spurs_dispatch_wid(struct SpursInst* si, struct SpursPmSlot* slot, u3
     slot->pm_size = s_workloads[wid].sizePm;
     slot->data = vm_read64(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 8);
     slot->wid = wid; slot->ea = ea;
-    si->active[wid]++;
-    spu_coh_write_begin(ea, 0x80);
-    vm_base[ea + SPURS_WKL_CURCONT + wid] = si->active[wid];
-    ef_line_end(ea);
     slot->busy = 1;
     if (g_spurs_lat.stats) slot->lat_dispatch_ns = spurs_lat_now();
     if (wid == __atomic_load_n(&si->preempt_wid, __ATOMIC_RELAXED))
@@ -2889,28 +2889,22 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         const uint64_t diag_t0 = s_diag_on > 0 ? ps3_ft_now() : 0;
         const int pm_rc = spu_run_policy_module_native(slot->native, slot->fn, slot->image_id, slot->pm,
                               slot->pm_size, slot->data, slot->wid, slot->ea, slot->spu_num);
-        if (ft_t0) {
-            extern void spu_ft_job_end(void);
-            spu_ft_job_end();
-            ps3_ft_span(PS3_FT_SPU_BUSY, lane, (uint32_t)slot->image_id, slot->wid, ft_t0, ps3_ft_now());
-        }
+        const uint64_t ft_end = ft_t0 ? ps3_ft_now() : 0;
+        const int image = slot->image_id;  /* self-dispatch may replace the slot */
+        const uint64_t lat_end = lat_t0 ? spurs_lat_now() : 0;
         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
         unsigned polls = g_spurs_pm_polls;
-        if (lat_t0) {
-            const uint64_t t1 = spurs_lat_now();
-            spurs_lat_record(SPURS_LAT_PM_RUN, t1 - lat_t0);
-            slot->lat_idle_ns = t1;
-            spurs_lat_maybe_print(t1);
-        }
         AcquireSRWLockExclusive(&si->lock);
         t_spurs_scheduler_write = 1;   /* bookkeeping and self-dispatch below */
         u32 wid = slot->wid;
         if (si->active[wid]) si->active[wid]--;
         spu_coh_write_begin(slot->ea, 0x80);
-        vm_base[slot->ea + SPURS_WKL_CURCONT + wid] = si->active[wid];
+        /* Publish the completed module's stores to guest idle observers. */
+        __atomic_store_n(vm_base + slot->ea + SPURS_WKL_CURCONT + wid, si->active[wid], __ATOMIC_RELEASE);
         ef_line_end(slot->ea);
         if (polls) si->idle[wid] = 0;
         else if (si->idle[wid] < 4) si->idle[wid]++;
+        slot->busy = 0;
         if (diag_t0 && spurs_diag_active()) {
             extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_exited;
             spurs_diag_line("[spurs-diag] t=%llu inst=%d return wid=%u spu=%u image=%d rc=%d polls=%u exited=%u run_us=%llu ready=%u active=%u idle=%u\n",
@@ -2918,7 +2912,6 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
                             g_spurs_pm_exited, (unsigned long long)((ps3_ft_now() - diag_t0) / 1000u),
                             vm_read8(slot->ea + SPURS_WKL_READY1 + wid), si->active[wid], si->idle[wid]);
         }
-        slot->busy = 0;
         /* PS3RECOMP_SPURS_SELF_DISPATCH=1: take the next requested workload
          * now, on this thread, instead of sleeping until the coordinator's
          * pass hands it back. A PM that requests the next stage of a serial
@@ -2931,6 +2924,20 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
             ReleaseSRWLockExclusive(&s_workload_registry_lock);
         }
         WakeAllConditionVariable(&si->wake);   /* the coordinator: contention changed */
+        if (ft_t0 || lat_t0) {
+            ReleaseSRWLockExclusive(&si->lock);
+            if (ft_t0) {
+                extern void spu_ft_job_end(uint64_t end);
+                spu_ft_job_end(ft_end);
+                ps3_ft_span(PS3_FT_SPU_BUSY, lane, (uint32_t)image, wid, ft_t0, ft_end);
+            }
+            if (lat_t0) {
+                spurs_lat_record(SPURS_LAT_PM_RUN, lat_end - lat_t0);
+                slot->lat_idle_ns = lat_end;
+                spurs_lat_maybe_print(lat_end);
+            }
+            AcquireSRWLockExclusive(&si->lock);
+        }
         /* SPURS_WORKER_SPIN_US / _PPU: look for requested work before sleeping */
         if (!slot->busy && !si->stopping) spurs_worker_spin(si, slot);
     }
