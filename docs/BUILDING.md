@@ -301,6 +301,12 @@ the draw engine path only; the fixed-function path keeps the display size and
 logs that. Without the call (or with 100) nothing changes.
 `python3 tools/test_vulkan_present_scale.py` checks it on any Vulkan device.
 
+The window shows the whole picture undistorted, with black bars where its shape
+differs from the display size's. A host whose picture is meant for another shape
+can say so at any time with `rsx_vulkan_backend_set_present_aspect(width, height)`.
+Readback and `PS3RECOMP_VK_DUMP` frames never have bars.
+`python3 tools/test_vulkan_window_fit.py` checks it without a device.
+
 Without a GPU, Mesa's lavapipe runs every check, e.g.
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ./build/ps3recomp_host --tex`
 (the ICD file name varies by distribution). Without guest programs, the modes

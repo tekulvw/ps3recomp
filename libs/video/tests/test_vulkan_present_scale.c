@@ -4,6 +4,8 @@
  * colour target of that size reaches it pixel for pixel, and the read-back
  * present reads it whole. With 100 everything keeps the display size; on the
  * fixed-function path the request is refused and the display size kept.
+ * The window's recorder then draws into images of other shapes in place of a
+ * swapchain image: the whole picture, centred, with opaque black around it.
  *
  * argv[1]: the percentage (100..400); argv[2]: "direct" (the engine path's
  * default present), "readback" (PS3RECOMP_VK_PRESENT_READBACK=1), "thread"
@@ -45,19 +47,19 @@ static void pattern(u8* p, u32 x, u32 y)
     p[0] = (u8)x; p[1] = (u8)y; p[2] = (u8)(x * 7u + y * 13u); p[3] = 0xFF;
 }
 
-/* The display image's bytes, after every present submitted so far. */
-static void read_display(u8* out)
+/* An image's bytes, after every present submitted so far. */
+static void read_image(VkImage image, u32 w, u32 h, u8* out)
 {
     vk_present_wait_gpu();
     vk_device_idle();
-    const VkDeviceSize bytes = (VkDeviceSize)s_vk.out_w * s_vk.out_h * 4u;
+    const VkDeviceSize bytes = (VkDeviceSize)w * h * 4u;
     vk_buffer st = {0};
     assert(vk_create_host_buffer(&st, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0);
     assert(vk_begin() == 0);
-    vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    vk_barrier_image(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
     VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                                 .imageExtent = { s_vk.out_w, s_vk.out_h, 1 } };
-    pvkCmdCopyImageToBuffer(s_vk.cmd, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, st.buf, 1, &region);
+                                 .imageExtent = { w, h, 1 } };
+    pvkCmdCopyImageToBuffer(s_vk.cmd, image, VK_IMAGE_LAYOUT_GENERAL, st.buf, 1, &region);
     VkBufferMemoryBarrier hb = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -68,6 +70,59 @@ static void read_display(u8* out)
     vk_invalidate(&st);
     memcpy(out, st.ptr, (size_t)bytes);
     vk_destroy_buffer_now(&st);
+}
+static void read_display(u8* out) { read_image(s_vk.color.img, s_vk.out_w, s_vk.out_h, out); }
+
+/* No swapchain here, so no PRESENT_SRC layout: leave the image in GENERAL. */
+static PFN_vkCmdPipelineBarrier real_barrier;
+static VKAPI_ATTR void VKAPI_CALL window_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+    VkDependencyFlags flags, u32 nm, const VkMemoryBarrier* m, u32 nb, const VkBufferMemoryBarrier* b,
+    u32 ni, const VkImageMemoryBarrier* i)
+{
+    VkImageMemoryBarrier copy;
+    if (ni == 1 && i->newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        copy = *i;
+        copy.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        i = &copy;
+    }
+    real_barrier(cb, src, dst, flags, nm, m, nb, b, ni, i);
+}
+
+/* The recorder used for every window present, twice per image as when a
+ * swapchain image comes round again. A picture as large as the display image
+ * must arrive byte for byte. */
+static void window_fit(const u8* shown, u32 w, u32 h, u32 x, u32 y, u32 pw, u32 ph)
+{
+    vk_image target = {0};
+    assert(!vk_create_image(&target, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT));
+    s_vk.sc_images[0] = target.img;
+    s_vk.sc_extent = (VkExtent2D){ w, h };
+    real_barrier = pvkCmdPipelineBarrier;
+    pvkCmdPipelineBarrier = window_barrier;
+    for (int again = 0; again < 2; again++) {
+        assert(!vk_begin());
+        vk_record_window_blit(s_vk.cmd, 0);
+        assert(!vk_sync());
+    }
+    pvkCmdPipelineBarrier = real_barrier;
+    u8* got = malloc((size_t)w * h * 4u);
+    assert(got);
+    read_image(target.img, w, h, got);
+    u32 bars = 0, picture = 0;
+    for (u32 r = 0; r < h; r++) for (u32 c = 0; c < w; c++) {
+        const u8* p = got + ((size_t)r * w + c) * 4u;
+        if (c < x || c >= x + pw || r < y || r >= y + ph) bars += p[0] || p[1] || p[2] || p[3] != 0xFF;
+        else if (pw == s_vk.out_w && ph == s_vk.out_h)
+            picture += memcmp(p, shown + ((size_t)(r - y) * pw + (c - x)) * 4u, 4) != 0;
+    }
+    CHECK(!bars, "the window is opaque black around the picture");
+    CHECK(!picture, "the window shows the whole picture unchanged");
+    s_vk.sc_images[0] = VK_NULL_HANDLE;
+    s_vk.sc_extent = (VkExtent2D){0};
+    free(got);
+    vk_destroy_image(&target);
 }
 
 static void wait_shown(uint64_t want)
@@ -149,6 +204,15 @@ int main(int argc, char** argv)
     }
     read_display(got);
     CHECK(!memcmp(got, seed, (size_t)ow * oh * 4u), "the flipped target reaches the display image pixel for pixel");
+
+    if (percent == 100) {
+        window_fit(got, DW, DH, 0, 0, DW, DH);
+        window_fit(got, DW + 41, DH, 20, 0, DW, DH);
+        window_fit(got, DW, DH + 40, 0, 20, DW, DH);
+    }
+    CHECK(rsx_vulkan_backend_set_present_aspect(2, 1) == 0, "the host's shape is accepted");
+    window_fit(got, 200, 200, 0, 50, 200, 100);
+    window_fit(got, 300, 100, 50, 0, 200, 100);
 
     /* A display-sized target still fills the whole (larger) image. */
     const u32 small = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, DW, DH, seed, ow * 4u);
