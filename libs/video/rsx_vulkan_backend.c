@@ -292,8 +292,10 @@ typedef struct vk_state {
     VkSwapchainKHR   swapchain;
     VkQueue          wsi_queue;      /* dedicated to Wayland FIFO, if available */
     u32              wsi_family;
-    int              wsi_mailbox;
-    atomic_int       wsi_stalled, wsi_resize;
+    int              wsi_single;     /* Wayland without a spare queue */
+    uint64_t         mailbox_period_ns; /* current chain, zero for FIFO */
+    atomic_int       wsi_stalled;
+    atomic_uint_fast64_t wsi_resize_ns; /* last size event plus settling time */
     atomic_int       sc_pending;     /* VkResult: non-success hands WSI to the pump */
     const char*      sc_reason;      /* until the first successful present */
     VkResult         sc_last_result;
@@ -1507,11 +1509,9 @@ static void vk_pg_waited(uint64_t t0, int whole_frame)
     }
 }
 
-/* A frame left out of the window waits for its 60 Hz slot, as the display
- * would have paced it (counted as "drawable", the wait it stands in for). */
-static void vk_pg_pace_on(rsx_present_guard* clock)
+/* Count pacing as the drawable wait it replaces. */
+static void vk_pg_sleep(uint64_t wait)
 {
-    const uint64_t wait = rsx_present_guard_pace_ns(clock, vkpt_now());
     if (!wait) return;
     rsx_fifo_busy_enter(RSX_FIFO_BUSY_DRAWABLE);
 #ifdef _WIN32
@@ -1523,7 +1523,7 @@ static void vk_pg_pace_on(rsx_present_guard* clock)
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_DRAWABLE);
 }
 
-static void vk_pg_pace(void) { vk_pg_pace_on(&s_pg); }
+static void vk_pg_pace(void) { vk_pg_sleep(rsx_present_guard_pace_ns(&s_pg, vkpt_now())); }
 
 /* PS3RECOMP_RSX_FIFO_BUSY: swapchain acquire and present block the presenting
  * thread like Metal's drawable wait; both count as "drawable". The present
@@ -1545,11 +1545,11 @@ static VkResult vk_busy_acquire(VkDevice device, VkSwapchainKHR swapchain, uint6
         const unsigned long long before = __atomic_load_n(&s_pg.stalls, __ATOMIC_RELAXED);
         rsx_present_guard_acquired(&s_pg, 0);
         vk_pg_pace();
-        if ((s_vk.wsi_queue || s_vk.wsi_mailbox) && !s_vk.sc_reason) {
+        if ((s_vk.wsi_queue || s_vk.wsi_single) && !s_vk.sc_reason) {
             s_vk.sc_reason = "acquire stalled";
             s_vk.sc_last_result = VK_TIMEOUT;
             VK_LOG("window presentation stalled acquiring an image; continuing offscreen\n");
-        } else if (!s_vk.wsi_queue && !s_vk.wsi_mailbox &&
+        } else if (!s_vk.wsi_queue && !s_vk.wsi_single &&
                    __atomic_load_n(&s_pg.stalls, __ATOMIC_RELAXED) != before && before < 8)
             VK_LOG("swapchain gave no image within %llu ms; frames skip the window until it does\n",
                    (unsigned long long)(s_pg.bound_ns / 1000000ull));
@@ -1567,12 +1567,13 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     pthread_t thread;
-    int busy, stop;
+    int busy, stop, quick;
+    uint64_t dispatched_ns;
     VkSwapchainKHR chain;
     VkSemaphore done;
     u32 image;
     VkResult result;
-} s_wsi = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+} s_wsi = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static void* vk_wsi_main(void* unused)
 {
@@ -1589,6 +1590,7 @@ static void* vk_wsi_main(void* unused)
         pthread_mutex_unlock(&s_wsi.mu);
         VkResult r = pvkQueuePresentKHR(s_vk.wsi_queue, &pi);
         pthread_mutex_lock(&s_wsi.mu);
+        s_wsi.quick = r == VK_SUCCESS && vkpt_now() - s_wsi.dispatched_ns < s_pg.bound_ns;
         s_wsi.result = r;
         s_wsi.busy = 0;
         pthread_cond_broadcast(&s_wsi.cv);
@@ -1599,27 +1601,50 @@ static void* vk_wsi_main(void* unused)
 
 static int vk_wsi_start(VkQueue queue)
 {
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) return 0;
+    int err = 0;
+#ifndef __APPLE__
+    err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    if (!err) err = pthread_cond_init(&s_wsi.cv, &attr);
+    pthread_condattr_destroy(&attr);
+    if (err) return 0;
     s_vk.wsi_queue = queue;
     s_wsi.stop = 0;
     if (!pthread_create(&s_wsi.thread, NULL, vk_wsi_main, NULL)) return 1;
+    pthread_cond_destroy(&s_wsi.cv);
     s_vk.wsi_queue = VK_NULL_HANDLE;
     return 0;
 }
 
 static VkResult vk_wsi_present(const VkPresentInfoKHR* pi)
 {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    uint64_t ns = until.tv_nsec + s_pg.bound_ns;
-    until.tv_sec += ns / 1000000000ull;
-    until.tv_nsec = ns % 1000000000ull;
+    /* Once stalled, probe without waiting. Only a timely completion
+     * observed by vk_window_for_present restores synchronous FIFO. */
+    const int probe = atomic_load(&s_vk.wsi_stalled);
     pthread_mutex_lock(&s_wsi.mu);
+    s_wsi.dispatched_ns = vkpt_now();
     s_wsi.chain = *pi->pSwapchains;
     s_wsi.done = *pi->pWaitSemaphores;
     s_wsi.image = *pi->pImageIndices;
     s_wsi.busy = 1;
     pthread_cond_broadcast(&s_wsi.cv);
-    while (s_wsi.busy && !pthread_cond_timedwait(&s_wsi.cv, &s_wsi.mu, &until)) {}
+    const uint64_t deadline = s_wsi.dispatched_ns + s_pg.bound_ns;
+    while (!probe && s_wsi.busy) {
+#ifdef __APPLE__
+        /* Darwin has relative waits. Keep the original monotonic deadline
+         * across spurious wakeups. */
+        const uint64_t now = vkpt_now();
+        if (now >= deadline) break;
+        const uint64_t left = deadline - now;
+        const struct timespec timeout = { left / 1000000000ull, left % 1000000000ull };
+        if (pthread_cond_timedwait_relative_np(&s_wsi.cv, &s_wsi.mu, &timeout)) break;
+#else
+        const struct timespec until = { deadline / 1000000000ull, deadline % 1000000000ull };
+        if (pthread_cond_timedwait(&s_wsi.cv, &s_wsi.mu, &until)) break;
+#endif
+    }
     VkResult r = s_wsi.result;
     if (s_wsi.busy) {
         atomic_store(&s_vk.wsi_stalled, 1);
@@ -1631,6 +1656,7 @@ static VkResult vk_wsi_present(const VkPresentInfoKHR* pi)
         r = VK_TIMEOUT;  /* private sentinel, not a failed swapchain */
     }
     pthread_mutex_unlock(&s_wsi.mu);
+    if (probe) vk_pg_pace();
     return r;
 }
 
@@ -1650,6 +1676,7 @@ static int vk_wsi_stop(void)
         return 0;
     }
     pthread_join(s_wsi.thread, NULL);
+    pthread_cond_destroy(&s_wsi.cv);
     s_vk.wsi_queue = VK_NULL_HANDLE;
     atomic_store(&s_vk.wsi_stalled, 0);
     return 1;
@@ -3157,7 +3184,19 @@ static VkResult vk_create_swapchain(int* zero)
         sci.queueFamilyIndexCount = 2;
         sci.pQueueFamilyIndices = families;
     }
-    if (s_vk.wsi_mailbox) sci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+#ifdef VK_WAYLAND_PRESENTER
+    if (s_vk.wsi_single) {
+        /* SDL queries stay on the window owner. Resample when rebuilding
+         * for a display or fullscreen change. Never invent a refresh cap. */
+        SDL_DisplayMode mode;
+        int display = SDL_GetWindowDisplayIndex(s_vk.window);
+        s_vk.mailbox_period_ns = 0;
+        if (display >= 0 && !SDL_GetCurrentDisplayMode(display, &mode) && mode.refresh_rate > 0) {
+            sci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            s_vk.mailbox_period_ns = 1000000000ull / mode.refresh_rate;
+        }
+    }
+#endif
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     r = pvkCreateSwapchainKHR(s_vk.device, &sci, NULL, &sc);
     if (r != VK_SUCCESS) return r;
@@ -3185,7 +3224,7 @@ static VkResult vk_create_swapchain(int* zero)
     }
     s_vk.sc_extent = ext;
     s_vk.sc_count = n;
-    if (!s_vk.sc_reason)
+    if (!s_vk.sc_reason && !atomic_load(&s_vk.wsi_resize_ns))
         VK_LOG("window swapchain %ux%u, %u images, format %d\n", ext.width, ext.height, n, (int)fmt.format);
     return VK_SUCCESS;
 }
@@ -3228,18 +3267,25 @@ static int vk_window_for_present(void)
         pthread_mutex_lock(&s_wsi.mu);
         int busy = s_wsi.busy;
         VkResult r = s_wsi.result;
+        if (!busy) {
+            /* Consume errors exactly once, even if a rebuild or a hidden
+             * window delays the next probe. Keep the producer paced. */
+            s_wsi.result = VK_SUCCESS;
+            if (s_wsi.quick) atomic_store(&s_vk.wsi_stalled, 0);
+        }
         pthread_mutex_unlock(&s_wsi.mu);
         if (busy) { vk_pg_pace(); return 0; }
-        atomic_store(&s_vk.wsi_stalled, 0);
         if (r != VK_SUCCESS) {
             vk_swapchain_lost(r, "late present failed");
             vk_pg_pace();
             return 0;
         }
     }
-    /* Wayland can keep accepting the old extent across a resize. */
-    if (atomic_exchange(&s_vk.wsi_resize, 0)) {
-        vk_swapchain_lost(VK_ERROR_OUT_OF_DATE_KHR, "resized");
+    /* Wayland can keep accepting the old extent during a drag. Hand the
+     * chain to the owner once the size settles, without reporting a loss. */
+    const uint64_t resize = atomic_load(&s_vk.wsi_resize_ns);
+    if (resize && vkpt_now() >= resize) {
+        atomic_store(&s_vk.sc_pending, VK_ERROR_OUT_OF_DATE_KHR);
         vk_pg_pace();
         return 0;
     }
@@ -3261,7 +3307,8 @@ static int vk_window_acquired(VkResult r)
 static void vk_window_presented(VkResult r)
 {
     if (r == VK_TIMEOUT && s_vk.wsi_queue) return;  /* still pending */
-    if (s_vk.wsi_mailbox && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) vk_pg_pace();
+    if (s_vk.mailbox_period_ns && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+        vk_pg_sleep(rsx_present_guard_period_ns(&s_pg, vkpt_now(), s_vk.mailbox_period_ns));
     if (r != VK_SUCCESS) {
         vk_swapchain_lost(r, "present failed");
         if (r != VK_SUBOPTIMAL_KHR) vk_pg_pace();
@@ -3299,8 +3346,8 @@ static void vk_recovery_failed(const char* why, VkResult r)
 static void vk_swapchain_try(void)
 {
     int zero = 0;
-    atomic_store(&s_vk.wsi_resize, 0);  /* re-sample the latest drawable size */
     const VkResult r = vk_create_swapchain(&zero);
+    atomic_store(&s_vk.wsi_resize_ns, 0);  /* sampled the latest drawable size */
     if (r == VK_SUCCESS) {
         s_vk.sc_retry_ns = s_vk.sc_failed_ns = s_vk.sc_last_failure_ns = 0;
     } else {
@@ -3332,7 +3379,11 @@ static void vk_swapchain_pump(void)
         s_vk.sc_last_failure_ns = 0;
         return;
     }
-    if (vkpt_now() < s_vk.sc_retry_ns) return;
+    const uint64_t now = vkpt_now();
+    if (now < s_vk.sc_retry_ns) return;
+    /* The WSI may invalidate the chain before the last size event. */
+    if ((reason == VK_ERROR_OUT_OF_DATE_KHR || reason == VK_SUBOPTIMAL_KHR) &&
+        now < atomic_load(&s_vk.wsi_resize_ns)) return;
     if (s_vk.swapchain) {
         if (vk_hold_active()) { s_vk.sc_last_failure_ns = 0; return; }
         VkResult idle = vk_idle(1);
@@ -4690,7 +4741,7 @@ static int vk_pt_show(void* user, uint32_t slot, rsx_present_show_timing* timing
     pthread_mutex_unlock(&s_vk.queue_mu);
     u32 idx = 0;
     int window = vk_window_for_present();
-    if (window && (s_vk.wsi_queue || s_vk.wsi_mailbox)) {
+    if (window && (s_vk.wsi_queue || s_vk.wsi_single)) {
         VkResult r = vk_busy_acquire(s_vk.device, s_vk.swapchain, 100000000ull,
                                      s_vpt.show_acquire[k], VK_NULL_HANDLE, &idx);
         if (!vk_window_acquired(r)) { timing->acquire_ns = vkpt_now() - t0; return 0; }
@@ -4848,11 +4899,11 @@ static void vk_eng_present(void* user, u32 surface)
         if (s_bat_on) (void)vk_bat_flush(0);
         /* The ring drops READY frames, so pacing only the consumer would
          * leave a fast guest free to spin while the display is stopped. */
-        if ((s_vk.wsi_queue || s_vk.wsi_mailbox) &&
+        if ((s_vk.wsi_queue || s_vk.wsi_single) &&
             (atomic_load(&s_vk.wsi_stalled) || atomic_load(&s_vk.sc_pending) != VK_SUCCESS ||
              __atomic_load_n(&s_pg.hidden, __ATOMIC_RELAXED) ||
              __atomic_load_n(&s_pg.acquire_stalled, __ATOMIC_RELAXED)))
-            vk_pg_pace_on(&s_vpt.flip_clock);
+            vk_pg_sleep(rsx_present_guard_pace_ns(&s_vpt.flip_clock, vkpt_now()));
         (void)rsx_present_thread_submit(s_vpt.pt, surface);
         s_g.last_draws = s_g.draws;
         s_g.draws = 0;
@@ -7757,7 +7808,7 @@ static void vk_wsi_queues(VkDeviceQueueCreateInfo qci[2], VkDeviceCreateInfo* dc
 
 /* A single VkQueue cannot be used concurrently, even by two threads.
  * VK_KHR_wayland_surface requires MAILBOX. Avoid legacy FIFO's callback
- * wait in this fallback and replace its backpressure with the flip clock. */
+ * wait if SDL can supply the display period for pacing MAILBOX. */
 static void vk_wsi_open(int spare)
 {
     if (spare) {
@@ -7768,8 +7819,8 @@ static void vk_wsi_open(int spare)
             return;
         }
     }
-    s_vk.wsi_mailbox = 1;
-    VK_LOG("Wayland without separate presenter: paced MAILBOX (PS3RECOMP_VK_WAYLAND_GUARD=0 restores FIFO)\n");
+    s_vk.wsi_single = 1;
+    VK_LOG("Wayland without separate presenter: display-paced MAILBOX when refresh is known, otherwise FIFO\n");
 }
 #endif
 
@@ -8028,7 +8079,7 @@ static int vulkan_original_init(u32 width, u32 height, const char* title)
     }
     memset(&s_vk, 0, sizeof s_vk);
     atomic_init(&s_vk.sc_pending, VK_SUCCESS);
-    atomic_init(&s_vk.wsi_resize, 0);
+    atomic_init(&s_vk.wsi_resize_ns, 0);
     atomic_init(&s_vk.wsi_stalled, 0);
     if (vk_init_all(width, height, title)) {
         rsx_vulkan_backend_shutdown();
@@ -8222,9 +8273,12 @@ static int vk_pump_messages_core(void)
         /* A minimized or hidden window is skipped by the present guard. */
         else if (e.type == SDL_WINDOWEVENT && s_vk.window && e.window.windowID == SDL_GetWindowID(s_vk.window)) {
             const Uint8 ev = e.window.event;
-            if ((s_vk.wsi_queue || s_vk.wsi_mailbox) &&
-                (ev == SDL_WINDOWEVENT_SIZE_CHANGED || ev == SDL_WINDOWEVENT_RESIZED))
-                atomic_store(&s_vk.wsi_resize, 1);
+            int resize = ev == SDL_WINDOWEVENT_SIZE_CHANGED || ev == SDL_WINDOWEVENT_RESIZED;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+            if (s_vk.wsi_single && ev == SDL_WINDOWEVENT_DISPLAY_CHANGED) resize = 1;
+#endif
+            if (resize && (s_vk.wsi_queue || s_vk.wsi_single))
+                atomic_store(&s_vk.wsi_resize_ns, vkpt_now() + 100000000ull);
             if (ev == SDL_WINDOWEVENT_MINIMIZED || ev == SDL_WINDOWEVENT_HIDDEN) {
                 s_vk.sc_last_failure_ns = 0;
                 rsx_present_guard_set_hidden(&s_pg, 1);

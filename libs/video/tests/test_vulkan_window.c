@@ -2,9 +2,14 @@
  * python3 tools/test_vulkan_window.py */
 #include <time.h>
 static long simulated_ms;
+static int skew_realtime;
 static int fixture_clock(clockid_t id, struct timespec* out)
 {
-    if (!simulated_ms) return clock_gettime(id, out);
+    if (!simulated_ms) {
+        int rc = clock_gettime(id, out);
+        if (id == CLOCK_REALTIME && skew_realtime) out->tv_sec -= 10;
+        return rc;
+    }
     *out = (struct timespec){simulated_ms / 1000, simulated_ms % 1000 * 1000000L};
     return 0;
 }
@@ -35,7 +40,20 @@ static VkResult queue_idle(VkQueue q) { assert(q == s_vk.queue); return VK_SUCCE
 #endif
 static VkQueue last_queue;
 static VkPresentModeKHR mode;
-static int concurrent;
+static int concurrent, display_hz = 60;
+static atomic_int delay_ms;
+
+int SDL_GetWindowDisplayIndex(SDL_Window* window)
+{
+    assert(pthread_equal(owner, pthread_self()));
+    return 0;
+}
+int SDL_GetCurrentDisplayMode(int display, SDL_DisplayMode* out)
+{
+    assert(pthread_equal(owner, pthread_self()) && display == 0);
+    *out = (SDL_DisplayMode){ .refresh_rate = display_hz };
+    return 0;
+}
 
 int SDL_PollEvent(SDL_Event* e)
 {
@@ -147,7 +165,7 @@ static void blit(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst,
                  u32 n, const VkImageBlit* region, VkFilter f)
 {
     if (dst == s_vk.color.img) return; /* show also copies the staged image */
-    assert(live && dst == s_vk.sc_images[1] && region->dstOffsets[1].x == width);
+    assert(live && dst == s_vk.sc_images[1] && region->dstOffsets[1].x == (int)s_vk.sc_extent.width);
 }
 static VkResult reset(VkDevice d, u32 n, const VkFence* f) { return VK_SUCCESS; }
 static VkResult wait_fences(VkDevice d, u32 n, const VkFence* f, VkBool32 all, uint64_t t)
@@ -169,6 +187,8 @@ static VkResult present(VkQueue q, const VkPresentInfoKHR* pi)
     assert(pi->waitSemaphoreCount == 1 && *pi->pWaitSemaphores == s_vk.sc_done[1]);
     last_queue = q;
     presents++;
+    int ms = atomic_load(&delay_ms);
+    if (ms) nanosleep(&(struct timespec){0, ms * 1000000L}, NULL);
     if (block) {
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
@@ -254,6 +274,137 @@ static void queue_cases(void)
     assert(!live && closed && !semaphores);
     puts("PASS same family, concurrent sharing and paced single-queue fallback");
 }
+
+static void refresh_case(int hz)
+{
+    display_hz = hz;
+    vk_wsi_open(0);
+    vk_swapchain_clear();
+    assert(vk_create_swapchain(&(int){0}) == VK_SUCCESS);
+    assert(mode == (hz ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR));
+    if (hz) {
+        vk_present_window();
+        uint64_t start = vkpt_now();
+        for (int i = 0; i < 30; i++) vk_present_window();
+        uint64_t elapsed = vkpt_now() - start;
+        fprintf(stderr, "30 frames at %d Hz in %.1f ms\n", hz, elapsed / 1e6);
+        assert(elapsed >= 210000000ull && elapsed < 390000000ull);
+        event.window = (SDL_WindowEvent){ .type = SDL_WINDOWEVENT, .windowID = 1,
+                                         .event = SDL_WINDOWEVENT_HIDDEN };
+        assert(!rsx_vulkan_backend_pump_messages());
+        start = vkpt_now();
+        for (int i = 0; i < 12; i++) vk_present_window();
+        assert(presents == 31 && vkpt_now() - start >= 160000000ull);
+    }
+    vk_window_drop(NULL);
+    puts("PASS single-queue refresh selection");
+}
+
+static void resize_burst(void)
+{
+    for (int i = 0; i < 30; i++) {
+        width++;
+        event.window = (SDL_WindowEvent){ .type = SDL_WINDOWEVENT, .windowID = 1,
+            .event = i % 2 ? SDL_WINDOWEVENT_SIZE_CHANGED : SDL_WINDOWEVENT_RESIZED };
+        assert(!rsx_vulkan_backend_pump_messages());
+        vk_present_window();
+        assert(!rsx_vulkan_backend_pump_messages());
+        vk_present_window();
+        nanosleep(&(struct timespec){0, 5000000}, NULL);
+    }
+    nanosleep(&(struct timespec){0, 150000000}, NULL);
+    vk_present_window();
+    assert(!rsx_vulkan_backend_pump_messages());
+    vk_present_window();
+    fprintf(stderr, "30 size events: %u retirements, %u idle waits\n", destroys, waits);
+    assert(destroys == 1 && waits == 1 && creates == 2 && s_vk.sc_extent.width == 670);
+    vk_window_drop(NULL);
+    puts("PASS one rebuild after resize burst");
+}
+
+/* Use the real ring, producer pacing and show thread. Stage stands in for
+ * the guest GPU copy but still submits through the shared graphics queue. */
+static int fake_stage(void* user, u32 slot, u32 surface)
+{
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    return vk_queue_submit(&si, VK_NULL_HANDLE) == VK_SUCCESS;
+}
+
+static void delayed_frame(int drain)
+{
+    if (!s_vpt.pt) {
+        vk_present_record_end(vk_present_record_begin());
+        return;
+    }
+    vk_eng_present(NULL, 1);
+    if (drain) {
+        pthread_mutex_lock(&s_vpt.pt->mu);
+        while (s_vpt.pt->stats.occupancy)
+            pthread_cond_wait(&s_vpt.pt->cv, &s_vpt.pt->mu);
+        pthread_mutex_unlock(&s_vpt.pt->mu);
+    }
+}
+
+static void repeated_slow(int threaded)
+{
+    if (threaded) {
+        for (int i = 0; i < VK_PT_SHOW_SLOTS; ++i) s_vpt.show_acquire[i] = (VkSemaphore)4;
+        for (int i = 0; i < RSX_PRESENT_THREAD_MAX_DEPTH; ++i) s_vpt.img[i].img = (VkImage)1;
+        const rsx_present_hooks hooks = { NULL, fake_stage, vk_pt_show, vk_pt_discard };
+        s_vpt.pt = rsx_present_thread_create(&hooks, 3);
+        assert(s_vpt.pt);
+    }
+    atomic_store(&delay_ms, 300);
+    delayed_frame(1);   /* pay the first bound once */
+    assert(atomic_load(&s_vk.wsi_stalled));
+    uint64_t start = vkpt_now();
+    unsigned frames = 0;
+    while (vkpt_now() - start < 3000000000ull && frames <= 190) {
+        delayed_frame(0);
+        frames++;
+    }
+    fprintf(stderr, "%s: %u flips in %.3f s with 300 ms presents\n",
+            threaded ? "show" : "direct", frames, (vkpt_now() - start) / 1e9);
+    assert(frames >= 165 && frames <= 190 && atomic_load(&s_vk.wsi_stalled));
+    if (threaded) {
+        rsx_present_thread_stats stats;
+        rsx_present_thread_get_stats(s_vpt.pt, &stats);
+        assert(stats.presented >= 160 && !stats.stage_failed);
+    }
+    atomic_store(&delay_ms, 20);
+    start = vkpt_now();
+    while (atomic_load(&s_vk.wsi_stalled) && vkpt_now() - start < 1000000000ull)
+        delayed_frame(1);
+    assert(!atomic_load(&s_vk.wsi_stalled));
+    start = vkpt_now();
+    delayed_frame(1);
+    assert(vkpt_now() - start >= 18000000ull);   /* synchronous again */
+    if (threaded) {
+        rsx_present_thread_destroy(s_vpt.pt);
+        s_vpt.pt = NULL;
+    }
+}
+
+static void followup(const char* which)
+{
+    if (!strcmp(which, "burst")) resize_burst();
+    else if (!strcmp(which, "clock")) {
+        atomic_store(&delay_ms, 300);
+        skew_realtime = 1;
+        uint64_t start = vkpt_now();
+        vk_present_window();
+        uint64_t elapsed = vkpt_now() - start;
+        fprintf(stderr, "bound with skewed realtime: %.1f ms\n", elapsed / 1e6);
+        assert(elapsed >= 85000000ull && elapsed < 240000000ull);
+        assert(atomic_load(&s_vk.wsi_stalled));
+        pthread_mutex_lock(&s_wsi.mu);
+        while (s_wsi.busy) pthread_cond_wait(&s_wsi.cv, &s_wsi.mu);
+        pthread_mutex_unlock(&s_wsi.mu);
+    } else repeated_slow(!strcmp(which, "slow-show"));
+    if (live) vk_window_drop(NULL);
+    assert(!live && closed);
+    printf("PASS %s\n", which);
+}
 #endif
 
 /* Run unchanged against aff256af too. Only the optional queue setup differs. */
@@ -272,7 +423,14 @@ static void covered(const char* which)
     assert(mode == VK_PRESENT_MODE_FIFO_KHR);
 #ifdef VK_WAYLAND_PRESENTER
     if (!strcmp(which, "queues")) { queue_cases(); return; }
+    if (!strcmp(which, "refresh")) { refresh_case(120); return; }
+    if (!strcmp(which, "unknown")) { refresh_case(0); return; }
     assert(vk_wsi_start((VkQueue)2));
+    if (!strcmp(which, "burst") || !strcmp(which, "clock") ||
+        !strcmp(which, "slow-direct") || !strcmp(which, "slow-show")) {
+        followup(which);
+        return;
+    }
 #endif
     if (!strcmp(which, "normal")) {
         for (unsigned i = 1; i <= 12; ++i) {
@@ -328,7 +486,10 @@ static void covered(const char* which)
             .event = quit ? SDL_WINDOWEVENT_CLOSE : SDL_WINDOWEVENT_SIZE_CHANGED };
         assert(rsx_vulkan_backend_pump_messages() == (quit ? -1 : 0));
         if (quit) vk_window_drop(NULL);
-        else vk_present_window();
+        else {
+            nanosleep(&(struct timespec){0, 150000000}, NULL);
+            vk_present_window();
+        }
         assert(!waits && !destroys && live && !closed);
     }
     pthread_mutex_lock(&driver_mu);
@@ -348,12 +509,15 @@ static void covered(const char* which)
 #endif
     if (!quit) {
         start = vkpt_now();
-        while (presents == 1 && vkpt_now() - start < 1000000000ull) {
+        present_result = VK_SUCCESS;
+        /* A fast probe, then a synchronous frame. Don't inspect the
+         * driver's counters until the worker has handed them back. */
+        while (atomic_load(&s_vk.wsi_stalled) && vkpt_now() - start < 1000000000ull) {
             vk_present_window();
             assert(!rsx_vulkan_backend_pump_messages());
-            present_result = VK_SUCCESS;
         }
-        assert(presents == 2 && acquires == 2 && vkpt_now() - start < 1000000000ull);
+        assert(!atomic_load(&s_vk.wsi_stalled));
+        assert(presents == 3 && acquires == 3 && vkpt_now() - start < 1000000000ull);
         if (resize) assert(destroys == 1 && s_vk.sc_extent.width == 960);
         if (!strcmp(which, "late-loss")) assert(replacements == 1 && destroys == 1);
     }
