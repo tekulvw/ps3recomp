@@ -27,6 +27,15 @@ static unsigned replacements;
 static VkSwapchainKHR live;
 static unsigned creates, destroys, acquires, waits, semaphores;
 static pthread_t owner;
+static pthread_mutex_t driver_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t driver_cv = PTHREAD_COND_INITIALIZER;
+static int block, entered, returned, expired, slow;
+#ifdef VK_WAYLAND_PRESENTER
+static VkResult queue_idle(VkQueue q) { assert(q == s_vk.queue); return VK_SUCCESS; }
+#endif
+static VkQueue last_queue;
+static VkPresentModeKHR mode;
+static int concurrent;
 
 int SDL_PollEvent(SDL_Event* e)
 {
@@ -74,6 +83,10 @@ static VkResult create(VkDevice d, const VkSwapchainCreateInfoKHR* info,
                        const VkAllocationCallbacks* a, VkSwapchainKHR* sc)
 {
     assert(width && info->imageExtent.width == width && info->oldSwapchain == live);
+    mode = info->presentMode;
+    concurrent = info->imageSharingMode == VK_SHARING_MODE_CONCURRENT;
+    if (concurrent) assert(info->queueFamilyIndexCount == 2 &&
+                           !info->pQueueFamilyIndices[0] && info->pQueueFamilyIndices[1] == 1);
     creates++;
     if (create_result) return create_result;
     *sc = live = (VkSwapchainKHR)(uintptr_t)creates;
@@ -133,6 +146,7 @@ static void barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStag
 static void blit(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl,
                  u32 n, const VkImageBlit* region, VkFilter f)
 {
+    if (dst == s_vk.color.img) return; /* show also copies the staged image */
     assert(live && dst == s_vk.sc_images[1] && region->dstOffsets[1].x == width);
 }
 static VkResult reset(VkDevice d, u32 n, const VkFence* f) { return VK_SUCCESS; }
@@ -142,6 +156,7 @@ static VkResult wait_fences(VkDevice d, u32 n, const VkFence* f, VkBool32 all, u
 }
 static VkResult submit(VkQueue q, u32 n, const VkSubmitInfo* si, VkFence f)
 {
+    assert(q == s_vk.queue);
     if (si->signalSemaphoreCount)
         assert(live && si->waitSemaphoreCount && *si->pSignalSemaphores == s_vk.sc_done[1]);
     else assert(!si->waitSemaphoreCount);
@@ -151,7 +166,25 @@ static VkResult submit(VkQueue q, u32 n, const VkSubmitInfo* si, VkFence f)
 static VkResult present(VkQueue q, const VkPresentInfoKHR* pi)
 {
     assert(live && *pi->pSwapchains == live && *pi->pImageIndices == 1);
+    assert(pi->waitSemaphoreCount == 1 && *pi->pWaitSemaphores == s_vk.sc_done[1]);
+    last_queue = q;
     presents++;
+    if (block) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += slow ? 45 : 3;  /* watchdog lets the old shared-queue path fail cleanly */
+        pthread_mutex_lock(&driver_mu);
+        entered = 1;
+        pthread_cond_broadcast(&driver_cv);
+        while (block && !expired)
+            expired = pthread_cond_timedwait(&driver_cv, &driver_mu, &until) != 0;
+        assert(live && *pi->pSwapchains == live && *pi->pImageIndices == 1);
+        const VkResult result = present_result;
+        returned = 1;
+        pthread_cond_broadcast(&driver_cv);
+        pthread_mutex_unlock(&driver_mu);
+        return result;
+    }
     return present_result;
 }
 
@@ -168,6 +201,166 @@ static void* worker_loss(void* arg)
     rsx_present_show_timing timing = {0};
     assert(!vk_pt_show(NULL, 0, &timing));
     return NULL;
+}
+
+static void* show_one(void* arg)
+{
+    rsx_present_show_timing timing = {0};
+    vk_pt_show(NULL, 0, &timing);
+    return NULL;
+}
+
+#ifdef VK_WAYLAND_PRESENTER
+static u32 graphics_count;
+static void families(VkPhysicalDevice d, u32* count, VkQueueFamilyProperties* props)
+{
+    *count = 2;
+    if (props) {
+        props[0] = (VkQueueFamilyProperties){.queueCount = graphics_count};
+        props[1] = (VkQueueFamilyProperties){.queueCount = 1};
+    }
+}
+static void get_queue(VkDevice d, u32 family, u32 index, VkQueue* queue)
+{
+    assert(family == (graphics_count == 1) && index == (graphics_count == 2));
+    *queue = (VkQueue)2;
+}
+
+static void queue_cases(void)
+{
+    pvkGetPhysicalDeviceQueueFamilyProperties = families;
+    pvkGetDeviceQueue = get_queue;
+    for (int i = 0; i < 3; ++i) {
+        graphics_count = i ? 1 : 2;
+        unsupported = i == 2;
+        VkDeviceQueueCreateInfo qci[2] = {{.queueCount = 1}};
+        VkDeviceCreateInfo dci = {.queueCreateInfoCount = 1, .pQueueCreateInfos = qci};
+        vk_wsi_queues(qci, &dci);
+        assert(qci[0].queueCount == graphics_count && dci.queueCreateInfoCount == 1 + (i == 1));
+        if (i == 1) assert(qci[1].queueFamilyIndex == 1 && qci[1].queueCount == 1);
+        vk_wsi_open(qci[0].queueCount == 2 || dci.queueCreateInfoCount == 2);
+        vk_swapchain_clear();
+        assert(vk_create_swapchain(&(int){0}) == VK_SUCCESS);
+        assert(mode == (i == 2 ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR));
+        assert(concurrent == (i == 1));
+        vk_present_window();
+        assert(last_queue == (i == 2 ? (VkQueue)1 : (VkQueue)2));
+        assert(vk_wsi_stop());
+    }
+    uint64_t start = vkpt_now();
+    for (int i = 0; i < 12; i++) vk_present_window();
+    assert(vkpt_now() - start >= 150000000ull);
+    vk_window_drop(NULL);
+    assert(!live && closed && !semaphores);
+    puts("PASS same family, concurrent sharing and paced single-queue fallback");
+}
+#endif
+
+/* Run unchanged against aff256af too. Only the optional queue setup differs. */
+static void covered(const char* which)
+{
+    const int direct = !strcmp(which, "direct");
+    vk_pg_init();
+    s_vk.queue = (VkQueue)1;
+    s_vk.eng_active = 1;
+    for (u32 i = 0; i < VK_PRESENT_SLOTS; i++) {
+        s_vk.present_cmds[i] = (VkCommandBuffer)(uintptr_t)(i + 1);
+        s_vk.present_fences[i] = (VkFence)(uintptr_t)(i + 1);
+    }
+    s_vpt.img[0].img = (VkImage)1;
+    s_vpt.show_acquire[0] = (VkSemaphore)4;
+    assert(mode == VK_PRESENT_MODE_FIFO_KHR);
+#ifdef VK_WAYLAND_PRESENTER
+    if (!strcmp(which, "queues")) { queue_cases(); return; }
+    assert(vk_wsi_start((VkQueue)2));
+#endif
+    if (!strcmp(which, "normal")) {
+        for (unsigned i = 1; i <= 12; ++i) {
+            vk_present_window();
+            assert(presents == i && acquires == i && submissions == i);
+        }
+        assert(last_queue == (VkQueue)2);
+        vk_window_drop(NULL);
+        assert(!live && closed && !semaphores);
+        puts("PASS normal FIFO, one synchronous return per frame");
+        return;
+    }
+    slow = !strcmp(which, "long");
+    block = 1;
+    pthread_t show;
+    if (direct) vk_present_record_end((VkCommandBuffer)1);
+    else assert(!pthread_create(&show, NULL, show_one, NULL));
+    pthread_mutex_lock(&driver_mu);
+    while (!entered) pthread_cond_wait(&driver_cv, &driver_mu);
+    pthread_mutex_unlock(&driver_mu);
+    /* A real guest submission needs queue_mu. On the old backend it can
+     * return only AFTER the driver's watchdog ends the present. */
+    for (int i = 0; i < 64; ++i)
+        assert(vk_queue_submit(&(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO}, NULL) == VK_SUCCESS);
+    pthread_mutex_lock(&driver_mu);
+    assert(!returned && !expired && "guest submissions blocked behind present");
+    pthread_mutex_unlock(&driver_mu);
+    if (!direct) assert(!pthread_join(show, NULL));
+    assert(last_queue == (VkQueue)2 && submissions == 65);
+    uint64_t start = vkpt_now();
+    const int frames = slow ? 1951 : 24;
+    for (int i = 0; i < frames; ++i) {
+        VkCommandBuffer cb = vk_present_record_begin();
+        assert(cb);
+        vk_present_record_end(cb);
+    }
+    assert(vkpt_now() - start >= 300000000ull);
+    assert(submissions == 65u + frames && presents == 1 && acquires == 1);
+    if (slow) {
+        assert(vkpt_now() - start >= 32000000000ull);
+        printf("submitted %d offscreen frames over %.3f s while present was blocked\n",
+               frames, (vkpt_now() - start) / 1e9);
+    }
+#ifdef VK_WAYLAND_PRESENTER
+    pvkQueueWaitIdle = queue_idle;
+    assert(vk_device_idle() == VK_SUCCESS && !waits);
+#endif
+    const int quit = !strcmp(which, "blocked-quit");
+    const int resize = !strcmp(which, "resize");
+    if (quit || resize) {
+        width = 960;
+        event.window = (SDL_WindowEvent){ .type = SDL_WINDOWEVENT, .windowID = 1,
+            .event = quit ? SDL_WINDOWEVENT_CLOSE : SDL_WINDOWEVENT_SIZE_CHANGED };
+        assert(rsx_vulkan_backend_pump_messages() == (quit ? -1 : 0));
+        if (quit) vk_window_drop(NULL);
+        else vk_present_window();
+        assert(!waits && !destroys && live && !closed);
+    }
+    pthread_mutex_lock(&driver_mu);
+    assert(!returned && !expired);
+    if (!strcmp(which, "late-loss")) present_result = VK_ERROR_SURFACE_LOST_KHR;
+    block = 0;
+    pthread_cond_broadcast(&driver_cv);
+    while (!returned) pthread_cond_wait(&driver_cv, &driver_mu);
+    pthread_mutex_unlock(&driver_mu);
+#ifdef VK_WAYLAND_PRESENTER
+    if (quit) {
+        /* Simulate a later shutdown after the driver has fully returned. */
+        pthread_mutex_lock(&s_wsi.mu);
+        while (s_wsi.busy) pthread_cond_wait(&s_wsi.cv, &s_wsi.mu);
+        pthread_mutex_unlock(&s_wsi.mu);
+    }
+#endif
+    if (!quit) {
+        start = vkpt_now();
+        while (presents == 1 && vkpt_now() - start < 1000000000ull) {
+            vk_present_window();
+            assert(!rsx_vulkan_backend_pump_messages());
+            present_result = VK_SUCCESS;
+        }
+        assert(presents == 2 && acquires == 2 && vkpt_now() - start < 1000000000ull);
+        if (resize) assert(destroys == 1 && s_vk.sc_extent.width == 960);
+        if (!strcmp(which, "late-loss")) assert(replacements == 1 && destroys == 1);
+    }
+    vk_window_drop(NULL);
+    if (s_vk.present_acquire[0]) release(s_vk.device, s_vk.present_acquire[0], NULL);
+    assert(closed && !live && !semaphores);
+    printf("PASS guest progress during blocked present, %s\n", which);
 }
 
 int main(int argc, char** argv)
@@ -206,6 +399,10 @@ int main(int argc, char** argv)
     semaphores = 1;
     assert(vk_create_swapchain(&(int){0}) == 0);
 
+    if (argc > 1 && !strncmp(argv[1], "covered-", 8)) {
+        covered(argv[1] + 8);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "quit")) {
         width = 0;
         lose();
