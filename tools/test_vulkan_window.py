@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the real Vulkan window code with fake SDL events and Vulkan calls.
 Needs only headers (PS3RECOMP_VULKAN_INCLUDE_DIR and PS3RECOMP_SDL2_INCLUDE_DIR if outside the
-compiler's search path), a POSIX C compiler and a dead-stripping linker."""
+compiler's search path), a POSIX C compiler and a dead-stripping linker.
+Add --long for a real 32.5 s blocked present with paced flips."""
 import os
 from pathlib import Path
 import subprocess
@@ -31,11 +32,25 @@ def main():
                              "libs/video/tests/test_vulkan_window.c", "libs/video/rsx_fifo_busy.c",
                              strip, "-pthread", "-lm", "-o", str(exe)], cwd=ROOT, check=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith("PS3RECOMP_")}
-        for case in ("retry", "device", "surface", "support", "lost", "formats", "quit", ""):
+        cases = ("covered-refresh", "covered-unknown", "covered-burst", "covered-clock",
+                 "covered-slow-direct", "covered-slow-show", "covered-thread", "covered-normal", "covered-direct", "covered-resize",
+                 "covered-blocked-quit", "covered-late-loss", "covered-queues",
+                 "retry", "device", "surface", "support", "lost", "formats", "quit", "")
+        if "--long" in sys.argv:
+            cases += ("covered-long",)
+        for case in cases:
             run = subprocess.run([exe, case] if case else [exe], env=env, text=True,
-                                 stderr=subprocess.PIPE, timeout=30)
+                                 stderr=subprocess.PIPE, timeout=60 if case == "covered-long" else 30)
             print(run.stderr, file=sys.stderr, end="")
             run.check_returncode()
+            if case == "covered-burst" and run.stderr.count("[RSX vulkan]") > 1:
+                raise SystemExit("resize burst produced repeated diagnostics")
+            if case.startswith("covered-") and case not in (
+                    "covered-normal", "covered-queues", "covered-refresh", "covered-unknown", "covered-burst"):
+                if run.stderr.count("stalled in vkQueuePresentKHR") != 1:
+                    raise SystemExit(f"expected a single stalled present for {case}")
+                if run.stderr.count("presentation resumed") != (case not in ("covered-blocked-quit", "covered-clock")):
+                    raise SystemExit(f"unexpected recovery count for {case}")
             if case == "retry":
                 for reason in ("out of date", "zero size", "not ready", "creation failed", "resumed"):
                     if run.stderr.count(reason) != 1:
