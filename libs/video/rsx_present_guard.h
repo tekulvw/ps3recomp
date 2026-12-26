@@ -133,19 +133,22 @@ static inline int rsx_present_guard_slot_wait(const rsx_present_guard* g, uint64
 {
     return g->bound_ns && took_ns > g->bound_ns;
 }
-/* A frame was left out of the window at now_ns: how long to wait so frames
- * left out go no faster than 60 Hz, as the display paced them. Returns 0
- * once the slot is due; a presenter that fell behind by more than a period
- * starts a new grid rather than catching up. Presenting threads only. */
-static inline uint64_t rsx_present_guard_pace_ns(rsx_present_guard* g, uint64_t now_ns)
+/* Return 0 once the slot is due. Start a new grid after missing a full
+ * period so a slow presenter does not need to catch up. */
+static inline uint64_t rsx_present_guard_period_ns(rsx_present_guard* g, uint64_t now_ns, uint64_t period)
 {
     const uint64_t next = g->pace_next_ns;
     if (!next || now_ns >= next) {
-        g->pace_next_ns = (next && now_ns - next < RSX_PRESENT_GUARD_PACE_NS ? next : now_ns) +
-                          RSX_PRESENT_GUARD_PACE_NS;
+        g->pace_next_ns = (next && now_ns - next < period ? next : now_ns) + period;
         return 0;
     }
-    g->pace_next_ns = next + RSX_PRESENT_GUARD_PACE_NS;
+    g->pace_next_ns = next + period;
     return next - now_ns;
+}
+
+/* Frames left out of the window stay at 60 Hz. */
+static inline uint64_t rsx_present_guard_pace_ns(rsx_present_guard* g, uint64_t now_ns)
+{
+    return rsx_present_guard_period_ns(g, now_ns, RSX_PRESENT_GUARD_PACE_NS);
 }
 #endif

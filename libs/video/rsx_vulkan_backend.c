@@ -93,6 +93,7 @@
 #include "../input/pad_sdl_keyboard.h"
 
 #include <dlfcn.h>
+#define VK_WAYLAND_PRESENTER  /* POSIX, enabled only for SDL's Wayland driver */
 #endif
 #include "rsx_vk_thread.h"
 #include <stddef.h>
@@ -113,7 +114,7 @@
     X(vkGetPhysicalDeviceFeatures) \
     X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)
 #define VK_DEVICE_FNS(X) \
-    X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) \
+    X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueWaitIdle) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
     X(vkCreateImageView) X(vkDestroyImageView) \
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
@@ -245,9 +246,9 @@ typedef struct vk_state {
     /* A present records and submits on its own pool, command buffer and
      * fences, so its second half can run on a host thread of its own while
      * the FIFO walker records the next frame (rsx_vulkan_backend.h,
-     * present_begin/_finish). The queue is shared, and Vulkan wants every
-     * vkQueueSubmit / vkQueuePresentKHR / vkDeviceWaitIdle on it externally
-     * synchronised: queue_mu. present_mu keeps the present's own objects to
+     * present_begin/_finish). queue_mu externally synchronises all host
+     * access to the graphics queue. On Wayland the FIFO worker alone uses
+     * wsi_queue, when available. present_mu keeps the present's own objects to
      * one present at a time, which matters when a flip in the command stream
      * presents on the walker's thread while a host thread finishes the last. */
     VkCommandPool    present_pool;
@@ -289,6 +290,12 @@ typedef struct vk_state {
     u32              inst_ext_count;
     VkSurfaceKHR     surface;
     VkSwapchainKHR   swapchain;
+    VkQueue          wsi_queue;      /* dedicated to Wayland FIFO, if available */
+    u32              wsi_family;
+    int              wsi_single;     /* Wayland without a spare queue */
+    uint64_t         mailbox_period_ns; /* current chain, zero for FIFO */
+    atomic_int       wsi_stalled;
+    atomic_uint_fast64_t wsi_resize_ns; /* last size event plus settling time */
     atomic_int       sc_pending;     /* VkResult: non-success hands WSI to the pump */
     const char*      sc_reason;      /* until the first successful present */
     VkResult         sc_last_result;
@@ -1502,11 +1509,9 @@ static void vk_pg_waited(uint64_t t0, int whole_frame)
     }
 }
 
-/* A frame left out of the window waits for its 60 Hz slot, as the display
- * would have paced it (counted as "drawable", the wait it stands in for). */
-static void vk_pg_pace(void)
+/* Count pacing as the drawable wait it replaces. */
+static void vk_pg_sleep(uint64_t wait)
 {
-    const uint64_t wait = rsx_present_guard_pace_ns(&s_pg, vkpt_now());
     if (!wait) return;
     rsx_fifo_busy_enter(RSX_FIFO_BUSY_DRAWABLE);
 #ifdef _WIN32
@@ -1517,6 +1522,8 @@ static void vk_pg_pace(void)
 #endif
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_DRAWABLE);
 }
+
+static void vk_pg_pace(void) { vk_pg_sleep(rsx_present_guard_pace_ns(&s_pg, vkpt_now())); }
 
 /* PS3RECOMP_RSX_FIFO_BUSY: swapchain acquire and present block the presenting
  * thread like Metal's drawable wait; both count as "drawable". The present
@@ -1538,7 +1545,12 @@ static VkResult vk_busy_acquire(VkDevice device, VkSwapchainKHR swapchain, uint6
         const unsigned long long before = __atomic_load_n(&s_pg.stalls, __ATOMIC_RELAXED);
         rsx_present_guard_acquired(&s_pg, 0);
         vk_pg_pace();
-        if (__atomic_load_n(&s_pg.stalls, __ATOMIC_RELAXED) != before && before < 8)
+        if ((s_vk.wsi_queue || s_vk.wsi_single) && !s_vk.sc_reason) {
+            s_vk.sc_reason = "acquire stalled";
+            s_vk.sc_last_result = VK_TIMEOUT;
+            VK_LOG("window presentation stalled acquiring an image; continuing offscreen\n");
+        } else if (!s_vk.wsi_queue && !s_vk.wsi_single &&
+                   __atomic_load_n(&s_pg.stalls, __ATOMIC_RELAXED) != before && before < 8)
             VK_LOG("swapchain gave no image within %llu ms; frames skip the window until it does\n",
                    (unsigned long long)(s_pg.bound_ns / 1000000ull));
     }
@@ -1546,13 +1558,138 @@ static VkResult vk_busy_acquire(VkDevice device, VkSwapchainKHR swapchain, uint6
 }
 /* The guard's skip and bound are not failures. */
 static int vk_acquire_skipped(VkResult r) { return r == VK_NOT_READY || r == VK_TIMEOUT; }
+#ifdef VK_WAYLAND_PRESENTER
+/* One caller (present_mu or the show thread), one outstanding call. Keep
+ * the synchronous handoff for FIFO backpressure and immediate error handling.
+ * Only the worker touches the second queue. It owns copies of all arguments,
+ * never takes queue_mu and never touches SDL or publishes sc_pending. */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    int busy, stop, quick;
+    uint64_t dispatched_ns;
+    VkSwapchainKHR chain;
+    VkSemaphore done;
+    u32 image;
+    VkResult result;
+} s_wsi = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void* vk_wsi_main(void* unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&s_wsi.mu);
+    for (;;) {
+        while (!s_wsi.stop && !s_wsi.busy) pthread_cond_wait(&s_wsi.cv, &s_wsi.mu);
+        if (!s_wsi.busy) break;
+        VkPresentInfoKHR pi = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .waitSemaphoreCount = 1, .pWaitSemaphores = &s_wsi.done,
+            .swapchainCount = 1, .pSwapchains = &s_wsi.chain, .pImageIndices = &s_wsi.image,
+        };
+        pthread_mutex_unlock(&s_wsi.mu);
+        VkResult r = pvkQueuePresentKHR(s_vk.wsi_queue, &pi);
+        pthread_mutex_lock(&s_wsi.mu);
+        s_wsi.quick = r == VK_SUCCESS && vkpt_now() - s_wsi.dispatched_ns < s_pg.bound_ns;
+        s_wsi.result = r;
+        s_wsi.busy = 0;
+        pthread_cond_broadcast(&s_wsi.cv);
+    }
+    pthread_mutex_unlock(&s_wsi.mu);
+    return NULL;
+}
+
+static int vk_wsi_start(VkQueue queue)
+{
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) return 0;
+    int err = 0;
+#ifndef __APPLE__
+    err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    if (!err) err = pthread_cond_init(&s_wsi.cv, &attr);
+    pthread_condattr_destroy(&attr);
+    if (err) return 0;
+    s_vk.wsi_queue = queue;
+    s_wsi.stop = 0;
+    if (!pthread_create(&s_wsi.thread, NULL, vk_wsi_main, NULL)) return 1;
+    pthread_cond_destroy(&s_wsi.cv);
+    s_vk.wsi_queue = VK_NULL_HANDLE;
+    return 0;
+}
+
+static VkResult vk_wsi_present(const VkPresentInfoKHR* pi)
+{
+    /* Once stalled, probe without waiting. Only a timely completion
+     * observed by vk_window_for_present restores synchronous FIFO. */
+    const int probe = atomic_load(&s_vk.wsi_stalled);
+    pthread_mutex_lock(&s_wsi.mu);
+    s_wsi.dispatched_ns = vkpt_now();
+    s_wsi.chain = *pi->pSwapchains;
+    s_wsi.done = *pi->pWaitSemaphores;
+    s_wsi.image = *pi->pImageIndices;
+    s_wsi.busy = 1;
+    pthread_cond_broadcast(&s_wsi.cv);
+    const uint64_t deadline = s_wsi.dispatched_ns + s_pg.bound_ns;
+    while (!probe && s_wsi.busy) {
+#ifdef __APPLE__
+        /* Darwin has relative waits. Keep the original monotonic deadline
+         * across spurious wakeups. */
+        const uint64_t now = vkpt_now();
+        if (now >= deadline) break;
+        const uint64_t left = deadline - now;
+        const struct timespec timeout = { left / 1000000000ull, left % 1000000000ull };
+        if (pthread_cond_timedwait_relative_np(&s_wsi.cv, &s_wsi.mu, &timeout)) break;
+#else
+        const struct timespec until = { deadline / 1000000000ull, deadline % 1000000000ull };
+        if (pthread_cond_timedwait(&s_wsi.cv, &s_wsi.mu, &until)) break;
+#endif
+    }
+    VkResult r = s_wsi.result;
+    if (s_wsi.busy) {
+        atomic_store(&s_vk.wsi_stalled, 1);
+        if (!s_vk.sc_reason) {
+            VK_LOG("window presentation stalled in vkQueuePresentKHR; continuing offscreen\n");
+            s_vk.sc_reason = "present stalled";  /* clear on the next healthy present */
+            s_vk.sc_last_result = VK_TIMEOUT;
+        }
+        r = VK_TIMEOUT;  /* private sentinel, not a failed swapchain */
+    }
+    pthread_mutex_unlock(&s_wsi.mu);
+    if (probe) vk_pg_pace();
+    return r;
+}
+
+/* No Vulkan cancellation primitive. If the host quits before the driver
+ * returns, retain its device, window, loader and synchronization until
+ * process exit (or a later shutdown after return). Never destroy under it. */
+static int vk_wsi_stop(void)
+{
+    if (!s_vk.wsi_queue) return 1;
+    pthread_mutex_lock(&s_wsi.mu);
+    s_wsi.stop = 1;
+    pthread_cond_broadcast(&s_wsi.cv);
+    int busy = s_wsi.busy;
+    pthread_mutex_unlock(&s_wsi.mu);
+    if (busy) {
+        VK_LOG("present still in driver at shutdown; retaining Vulkan window and device\n");
+        return 0;
+    }
+    pthread_join(s_wsi.thread, NULL);
+    pthread_cond_destroy(&s_wsi.cv);
+    s_vk.wsi_queue = VK_NULL_HANDLE;
+    atomic_store(&s_vk.wsi_stalled, 0);
+    return 1;
+}
+#endif
+
 static VkResult vk_queue_present_core(const VkPresentInfoKHR* pi);
 static VkResult vk_queue_present(const VkPresentInfoKHR* pi)
 {
     rsx_fifo_busy_enter(RSX_FIFO_BUSY_DRAWABLE);
     const uint64_t t0 = vkpt_now();
     const VkResult r = vk_queue_present_core(pi);
-    vk_pg_waited(t0, 0);
+    if (!s_vk.wsi_queue) vk_pg_waited(t0, 0);
     rsx_fifo_busy_leave(RSX_FIFO_BUSY_DRAWABLE);
     return r;
 }
@@ -1562,21 +1699,32 @@ static VkResult vk_queue_present_core(const VkPresentInfoKHR* pi)
     const uint64_t th = s_vkpt_on > 0 ? vkpt_now() : 0;
     vk_hold_wait_locked("present");     /* it waits on a semaphore a held submission signals */
     vkpt_add(VKPT_HOLD, th);
+#ifdef VK_WAYLAND_PRESENTER
+    if (s_vk.wsi_queue) {
+        pthread_mutex_unlock(&s_vk.queue_mu);
+        return vk_wsi_present(pi);
+    }
+#endif
     const VkResult r = pvkQueuePresentKHR(s_vk.queue, pi);
     pthread_mutex_unlock(&s_vk.queue_mu);
     return r;
 }
 
-static VkResult vk_device_idle(void)
+/* Internal resources only ever run on the graphics queue. Device-wide
+ * waits also require external synchronization of the WSI queue and are
+ * reserved for retirement after present has returned. */
+static VkResult vk_idle(int window)
 {
     if (!s_vk.device || !pvkDeviceWaitIdle) return VK_SUCCESS;
     pthread_mutex_lock(&s_vk.queue_mu);
     vk_hold_wait_locked("device idle"); /* held work is not on the queue yet */
-    VkResult status=pvkDeviceWaitIdle(s_vk.device);
+    VkResult status = s_vk.wsi_queue && !window ? pvkQueueWaitIdle(s_vk.queue)
+                                               : pvkDeviceWaitIdle(s_vk.device);
     if(status!=VK_SUCCESS)vulkan_owner_fault();
     pthread_mutex_unlock(&s_vk.queue_mu);
     return status;
 }
+static VkResult vk_device_idle(void) { return vk_idle(0); }
 
 /* A full execution and memory dependency on everything submitted before
  * this command buffer, the present's copy included. */
@@ -2768,6 +2916,9 @@ static void vk_window_failed(const char* why)
 static void vk_window_drop(const char* why)
 {
     if (why) vk_window_failed(why);
+#ifdef VK_WAYLAND_PRESENTER
+    if (!vk_wsi_stop()) return;
+#endif
     if (s_vk.device && pvkDeviceWaitIdle) {
         vk_device_idle();
         vk_swapchain_clear();
@@ -3027,6 +3178,25 @@ static VkResult vk_create_swapchain(int* zero)
         .presentMode = VK_PRESENT_MODE_FIFO_KHR,   /* the one mode every driver has */
         .clipped = VK_TRUE, .oldSwapchain = VK_NULL_HANDLE,
     };
+    const u32 families[] = { s_vk.queue_family, s_vk.wsi_family };
+    if (s_vk.wsi_queue && families[0] != families[1]) {
+        sci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        sci.queueFamilyIndexCount = 2;
+        sci.pQueueFamilyIndices = families;
+    }
+#ifdef VK_WAYLAND_PRESENTER
+    if (s_vk.wsi_single) {
+        /* SDL queries stay on the window owner. Resample when rebuilding
+         * for a display or fullscreen change. Never invent a refresh cap. */
+        SDL_DisplayMode mode;
+        int display = SDL_GetWindowDisplayIndex(s_vk.window);
+        s_vk.mailbox_period_ns = 0;
+        if (display >= 0 && !SDL_GetCurrentDisplayMode(display, &mode) && mode.refresh_rate > 0) {
+            sci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            s_vk.mailbox_period_ns = 1000000000ull / mode.refresh_rate;
+        }
+    }
+#endif
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     r = pvkCreateSwapchainKHR(s_vk.device, &sci, NULL, &sc);
     if (r != VK_SUCCESS) return r;
@@ -3054,7 +3224,7 @@ static VkResult vk_create_swapchain(int* zero)
     }
     s_vk.sc_extent = ext;
     s_vk.sc_count = n;
-    if (!s_vk.sc_reason)
+    if (!s_vk.sc_reason && !atomic_load(&s_vk.wsi_resize_ns))
         VK_LOG("window swapchain %ux%u, %u images, format %d\n", ext.width, ext.height, n, (int)fmt.format);
     return VK_SUCCESS;
 }
@@ -3088,9 +3258,39 @@ static int vk_window_available(void)
 
 static int vk_window_for_present(void)
 {
-    if (atomic_load(&s_vk.sc_pending) == VK_SUCCESS) return s_vk.windowed && s_vk.swapchain;
-    vk_pg_pace();
-    return 0;
+    if (atomic_load(&s_vk.sc_pending) != VK_SUCCESS) { vk_pg_pace(); return 0; }
+    if (!s_vk.windowed || !s_vk.swapchain) return 0;
+#ifdef VK_WAYLAND_PRESENTER
+    /* Do not acquire, resubmit, retire, or hand the chain to the
+     * window owner while the old call still owns it. */
+    if (atomic_load(&s_vk.wsi_stalled)) {
+        pthread_mutex_lock(&s_wsi.mu);
+        int busy = s_wsi.busy;
+        VkResult r = s_wsi.result;
+        if (!busy) {
+            /* Consume errors exactly once, even if a rebuild or a hidden
+             * window delays the next probe. Keep the producer paced. */
+            s_wsi.result = VK_SUCCESS;
+            if (s_wsi.quick) atomic_store(&s_vk.wsi_stalled, 0);
+        }
+        pthread_mutex_unlock(&s_wsi.mu);
+        if (busy) { vk_pg_pace(); return 0; }
+        if (r != VK_SUCCESS) {
+            vk_swapchain_lost(r, "late present failed");
+            vk_pg_pace();
+            return 0;
+        }
+    }
+    /* Wayland can keep accepting the old extent during a drag. Hand the
+     * chain to the owner once the size settles, without reporting a loss. */
+    const uint64_t resize = atomic_load(&s_vk.wsi_resize_ns);
+    if (resize && vkpt_now() >= resize) {
+        atomic_store(&s_vk.sc_pending, VK_ERROR_OUT_OF_DATE_KHR);
+        vk_pg_pace();
+        return 0;
+    }
+#endif
+    return 1;
 }
 
 static int vk_window_acquired(VkResult r)
@@ -3106,6 +3306,9 @@ static int vk_window_acquired(VkResult r)
 
 static void vk_window_presented(VkResult r)
 {
+    if (r == VK_TIMEOUT && s_vk.wsi_queue) return;  /* still pending */
+    if (s_vk.mailbox_period_ns && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+        vk_pg_sleep(rsx_present_guard_period_ns(&s_pg, vkpt_now(), s_vk.mailbox_period_ns));
     if (r != VK_SUCCESS) {
         vk_swapchain_lost(r, "present failed");
         if (r != VK_SUBOPTIMAL_KHR) vk_pg_pace();
@@ -3144,6 +3347,7 @@ static void vk_swapchain_try(void)
 {
     int zero = 0;
     const VkResult r = vk_create_swapchain(&zero);
+    atomic_store(&s_vk.wsi_resize_ns, 0);  /* sampled the latest drawable size */
     if (r == VK_SUCCESS) {
         s_vk.sc_retry_ns = s_vk.sc_failed_ns = s_vk.sc_last_failure_ns = 0;
     } else {
@@ -3175,10 +3379,14 @@ static void vk_swapchain_pump(void)
         s_vk.sc_last_failure_ns = 0;
         return;
     }
-    if (vkpt_now() < s_vk.sc_retry_ns) return;
+    const uint64_t now = vkpt_now();
+    if (now < s_vk.sc_retry_ns) return;
+    /* The WSI may invalidate the chain before the last size event. */
+    if ((reason == VK_ERROR_OUT_OF_DATE_KHR || reason == VK_SUBOPTIMAL_KHR) &&
+        now < atomic_load(&s_vk.wsi_resize_ns)) return;
     if (s_vk.swapchain) {
         if (vk_hold_active()) { s_vk.sc_last_failure_ns = 0; return; }
-        VkResult idle = vk_device_idle();
+        VkResult idle = vk_idle(1);
         if (idle != VK_SUCCESS) {
             vk_recovery_failed("could not retire swapchain", idle);
             return;
@@ -3202,7 +3410,8 @@ static void vk_swapchain_pump(void)
             return;
         }
         VkBool32 supported = VK_FALSE;
-        r = pvkGetPhysicalDeviceSurfaceSupportKHR(s_vk.phys, s_vk.queue_family, s_vk.surface, &supported);
+        r = pvkGetPhysicalDeviceSurfaceSupportKHR(s_vk.phys,
+                s_vk.wsi_queue ? s_vk.wsi_family : s_vk.queue_family, s_vk.surface, &supported);
         if (r != VK_SUCCESS || !supported) {
             vk_recovery_failed(r == VK_SUCCESS ? "surface unsupported" : "surface support check failed", r);
             return;
@@ -3254,7 +3463,7 @@ static void vk_present_window(void)
         .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx,
     };
     r = vk_queue_present(&pi);
-    vk_pg_waited(t_window, 1);
+    if (!s_vk.wsi_queue) vk_pg_waited(t_window, 1);
     if (s_vk.fps_on && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
         metal_frame_rate_presented(&s_vk.fps, vk_now_seconds());
     vk_window_presented(r);
@@ -3418,6 +3627,9 @@ static VkResult vk_queue_submit_unheld(const VkSubmitInfo* si, VkFence fence)
 /* Its semaphore's signal is already on the queue: no hold wait. */
 static VkResult vk_queue_present_unheld(const VkPresentInfoKHR* pi)
 {
+#ifdef VK_WAYLAND_PRESENTER
+    if (s_vk.wsi_queue) return vk_wsi_present(pi);
+#endif
     pthread_mutex_lock(&s_vk.queue_mu);
     const VkResult r = pvkQueuePresentKHR(s_vk.queue, pi);
     pthread_mutex_unlock(&s_vk.queue_mu);
@@ -4348,6 +4560,7 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
 #define VK_PT_SHOW_SLOTS 3
 static struct {
     rsx_present_thread* pt;
+    rsx_present_guard flip_clock;  /* producer only, distinct from the show clock */
     int stopping;  /* atomic */
     VkCommandPool stage_pool;                       /* presenting thread */
     VkCommandBuffer stage_cmds[VK_PT_STAGE_CMDS];
@@ -4528,7 +4741,11 @@ static int vk_pt_show(void* user, uint32_t slot, rsx_present_show_timing* timing
     pthread_mutex_unlock(&s_vk.queue_mu);
     u32 idx = 0;
     int window = vk_window_for_present();
-    if (window) {
+    if (window && (s_vk.wsi_queue || s_vk.wsi_single)) {
+        VkResult r = vk_busy_acquire(s_vk.device, s_vk.swapchain, 100000000ull,
+                                     s_vpt.show_acquire[k], VK_NULL_HANDLE, &idx);
+        if (!vk_window_acquired(r)) { timing->acquire_ns = vkpt_now() - t0; return 0; }
+    } else if (window) {
         /* A timeout is a shutdown/visibility check. Keep this picture while
          * visible, without switching the worker to zero-timeout polling. */
         VkResult r;
@@ -4680,6 +4897,13 @@ static void vk_eng_present(void* user, u32 surface)
     if (s_vpt.pt) {
         /* Present thread: stage the surface and return (see above). */
         if (s_bat_on) (void)vk_bat_flush(0);
+        /* The ring drops READY frames, so pacing only the consumer would
+         * leave a fast guest free to spin while the display is stopped. */
+        if ((s_vk.wsi_queue || s_vk.wsi_single) &&
+            (atomic_load(&s_vk.wsi_stalled) || atomic_load(&s_vk.sc_pending) != VK_SUCCESS ||
+             __atomic_load_n(&s_pg.hidden, __ATOMIC_RELAXED) ||
+             __atomic_load_n(&s_pg.acquire_stalled, __ATOMIC_RELAXED)))
+            vk_pg_sleep(rsx_present_guard_pace_ns(&s_vpt.flip_clock, vkpt_now()));
         (void)rsx_present_thread_submit(s_vpt.pt, surface);
         s_g.last_draws = s_g.draws;
         s_g.draws = 0;
@@ -7553,8 +7777,58 @@ static rsx_backend s_vulkan_backend = {
 /* ---------------------------------------------------------------------------
  * Public entry points
  * -------------------------------------------------------------------------*/
+#ifdef VK_WAYLAND_PRESENTER
+/* Prefer another queue in the same family. Some devices have only one
+ * graphics queue but can present from a compute family. In that case only
+ * swapchain images need concurrent sharing. The existing per-image binary
+ * semaphore orders the blit before presentation on either queue. */
+static void vk_wsi_queues(VkDeviceQueueCreateInfo qci[2], VkDeviceCreateInfo* dci)
+{
+    u32 n = 0;
+    VkQueueFamilyProperties props[64];
+    pvkGetPhysicalDeviceQueueFamilyProperties(s_vk.phys, &n, NULL);
+    if (n > 64 || s_vk.queue_family >= n) return;
+    pvkGetPhysicalDeviceQueueFamilyProperties(s_vk.phys, &n, props);
+    if (props[s_vk.queue_family].queueCount > 1) {
+        qci[0].queueCount = 2;
+        s_vk.wsi_family = s_vk.queue_family;
+        return;
+    }
+    for (u32 i = 0; i < n; i++) {
+        if (i == s_vk.queue_family || !props[i].queueCount) continue;
+        VkBool32 ok = VK_FALSE;
+        if (pvkGetPhysicalDeviceSurfaceSupportKHR(s_vk.phys, i, s_vk.surface, &ok) != VK_SUCCESS || !ok)
+            continue;
+        qci[1] = qci[0];
+        qci[1].queueFamilyIndex = s_vk.wsi_family = i;
+        dci->queueCreateInfoCount = 2;
+        return;
+    }
+}
+
+/* A single VkQueue cannot be used concurrently, even by two threads.
+ * VK_KHR_wayland_surface requires MAILBOX. Avoid legacy FIFO's callback
+ * wait if SDL can supply the display period for pacing MAILBOX. */
+static void vk_wsi_open(int spare)
+{
+    if (spare) {
+        VkQueue queue;
+        pvkGetDeviceQueue(s_vk.device, s_vk.wsi_family, s_vk.wsi_family == s_vk.queue_family, &queue);
+        if (vk_wsi_start(queue)) {
+            VK_LOG("Wayland FIFO on separate present queue (family %u)\n", s_vk.wsi_family);
+            return;
+        }
+    }
+    s_vk.wsi_single = 1;
+    VK_LOG("Wayland without separate presenter: display-paced MAILBOX when refresh is known, otherwise FIFO\n");
+}
+#endif
+
 static int vk_init_all(u32 width, u32 height, const char* title)
 {
+    s_pg_ready = 0;
+    s_pg_logged_stalls = 0;
+    memset(s_pg_slot_window, 0, sizeof s_pg_slot_window);
     pthread_mutex_init(&s_vk.queue_mu, NULL);
     pthread_mutex_init(&s_vk.present_mu, NULL);
     s_vk.width  = width  ? width  : 1280;
@@ -7612,10 +7886,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
         if (vk_pick_device()) return -1;
     }
 
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                                    .queueFamilyIndex = s_vk.queue_family,
-                                    .queueCount = 1, .pQueuePriorities = &prio };
+    const float prio[] = { 1.0f, 1.0f };
+    VkDeviceQueueCreateInfo qci[2] = {{ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                        .queueFamilyIndex = s_vk.queue_family,
+                                        .queueCount = 1, .pQueuePriorities = prio }};
     static const char* dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     /* DXT (BC1-3) is how PS3 titles ship most textures; Vulkan gates it
      * behind a feature, enabled only when the device reports it. */
@@ -7635,7 +7909,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     want.samplerAnisotropy = have.samplerAnisotropy;
     s_vk.anisotropy_ok = have.samplerAnisotropy ? 1 : 0;
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                               .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+                               .queueCreateInfoCount = 1, .pQueueCreateInfos = qci,
                                .enabledExtensionCount = s_vk.windowed ? 1u : 0u,
                                .ppEnabledExtensionNames = s_vk.windowed ? dev_exts : NULL,
                                .pEnabledFeatures = &want };
@@ -7645,11 +7919,28 @@ static int vk_init_all(u32 width, u32 height, const char* title)
 #ifndef PS3RECOMP_VK_TEST_CREATE_DEVICE
 #define PS3RECOMP_VK_TEST_CREATE_DEVICE pvkCreateDevice
 #endif
-    VK_CHECK(PS3RECOMP_VK_TEST_CREATE_DEVICE(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+#ifdef VK_WAYLAND_PRESENTER
+    const char* driver = s_vk.windowed ? SDL_GetCurrentVideoDriver() : NULL;
+    const char* guard = getenv("PS3RECOMP_VK_WAYLAND_GUARD");
+    const int wayland = driver && !strcmp(driver, "wayland") && s_pg.bound_ns &&
+                        (!guard || strcmp(guard, "0"));
+    if (wayland) vk_wsi_queues(qci, &dci);
+#endif
+    VkResult created = PS3RECOMP_VK_TEST_CREATE_DEVICE(s_vk.phys, &dci, NULL, &s_vk.device);
+#ifdef VK_WAYLAND_PRESENTER
+    if (created != VK_SUCCESS && (qci[0].queueCount > 1 || dci.queueCreateInfoCount > 1)) {
+        qci[0].queueCount = dci.queueCreateInfoCount = 1;
+        created = PS3RECOMP_VK_TEST_CREATE_DEVICE(s_vk.phys, &dci, NULL, &s_vk.device);
+    }
+#endif
+    VK_CHECK(created, "vkCreateDevice");
     if (vk_load_device_functions()) return -1;
     if (s_vk.windowed && vk_load_wsi_device_functions())
         vk_window_drop("the driver has no swapchain functions");
     pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
+#ifdef VK_WAYLAND_PRESENTER
+    if (wayland && s_vk.windowed) vk_wsi_open(qci[0].queueCount > 1 || dci.queueCreateInfoCount > 1);
+#endif
     { const char* t = getenv("PS3RECOMP_VK_TEXTURE_HEAP"); s_th_on = !(t && !strcmp(t, "0")); }
     { const char* r = getenv("PS3RECOMP_VK_READBACK_REUSE"); s_rb_reuse = !(r && !strcmp(r, "0")); }
     rsx_build_set_backend("vulkan");
@@ -7782,8 +8073,14 @@ static void vk_apply_present_scale(void)
 
 static int vulkan_original_init(u32 width, u32 height, const char* title)
 {
+    if (s_vk.wsi_queue) {
+        VK_LOG("cannot reinitialize with a live Wayland presenter\n");
+        return -1;
+    }
     memset(&s_vk, 0, sizeof s_vk);
     atomic_init(&s_vk.sc_pending, VK_SUCCESS);
+    atomic_init(&s_vk.wsi_resize_ns, 0);
+    atomic_init(&s_vk.wsi_stalled, 0);
     if (vk_init_all(width, height, title)) {
         rsx_vulkan_backend_shutdown();
         return -1;
@@ -7847,20 +8144,28 @@ rsx_frontend_device *rsx_vulkan_backend_frontend(void)
 
 static void vulkan_original_shutdown(void)
 {
-    rsx_frontend_close(s_vk_frontend); s_vk_frontend = NULL;
+    /* The frontend drains the whole device. Defer that until the second
+     * queue is retired, keeping the original order everywhere else. */
+    if (!s_vk.wsi_queue) { rsx_frontend_close(s_vk_frontend); s_vk_frontend = NULL; }
     rsx_vulkan_backend_present_finish();   /* a host that began one and quit */
     if (rsx_get_backend() == &s_vulkan_backend) rsx_set_backend(NULL);
     if (s_vk.eng_active) { rsx_draw_engine_shutdown(); s_vk.eng_active = 0; }
     rsx_draw_engine_set_backend(NULL);
-    if (!s_vk.window_closed && vk_window_available() && s_vk.presented && s_vk.hold_seconds > 0.0) {
+    if (!s_vk.window_closed && !atomic_load(&s_vk.wsi_stalled) &&
+        vk_window_available() && s_vk.presented && s_vk.hold_seconds > 0.0) {
         VK_LOG("holding the last frame on screen for %.1f s "
                "(Esc or closing the window ends it early)\n", s_vk.hold_seconds);
         const double end = vk_now_seconds() + s_vk.hold_seconds;
         while (s_vk.windowed && vk_now_seconds() < end) {
             if (rsx_vulkan_backend_pump_messages() != 0) break;
             vk_present_window();         /* FIFO: paced by the display */
+            if (atomic_load(&s_vk.wsi_stalled)) break;
         }
     }
+#ifdef VK_WAYLAND_PRESENTER
+    if (!vk_wsi_stop()) return;  /* before even the frontend's device-wide wait */
+#endif
+    if (s_vk_frontend) { rsx_frontend_close(s_vk_frontend); s_vk_frontend = NULL; }
     if (s_vk.windowed || s_vk.window) vk_window_drop(NULL);
     if (s_vk.device) {
         vk_device_idle();
@@ -7968,6 +8273,12 @@ static int vk_pump_messages_core(void)
         /* A minimized or hidden window is skipped by the present guard. */
         else if (e.type == SDL_WINDOWEVENT && s_vk.window && e.window.windowID == SDL_GetWindowID(s_vk.window)) {
             const Uint8 ev = e.window.event;
+            int resize = ev == SDL_WINDOWEVENT_SIZE_CHANGED || ev == SDL_WINDOWEVENT_RESIZED;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+            if (s_vk.wsi_single && ev == SDL_WINDOWEVENT_DISPLAY_CHANGED) resize = 1;
+#endif
+            if (resize && (s_vk.wsi_queue || s_vk.wsi_single))
+                atomic_store(&s_vk.wsi_resize_ns, vkpt_now() + 100000000ull);
             if (ev == SDL_WINDOWEVENT_MINIMIZED || ev == SDL_WINDOWEVENT_HIDDEN) {
                 s_vk.sc_last_failure_ns = 0;
                 rsx_present_guard_set_hidden(&s_pg, 1);
