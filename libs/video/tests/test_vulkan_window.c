@@ -42,6 +42,7 @@ static VkQueue last_queue;
 static VkPresentModeKHR mode;
 static int concurrent, display_hz = 60;
 static atomic_int delay_ms;
+static int clears, picture_w, picture_h;
 
 int SDL_GetWindowDisplayIndex(SDL_Window* window)
 {
@@ -165,7 +166,27 @@ static void blit(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst,
                  u32 n, const VkImageBlit* region, VkFilter f)
 {
     if (dst == s_vk.color.img) return; /* show also copies the staged image */
-    assert(live && dst == s_vk.sc_images[1] && region->dstOffsets[1].x == (int)s_vk.sc_extent.width);
+    const VkOffset3D* d = region->dstOffsets;
+    assert(live && dst == s_vk.sc_images[1]);
+    const int whole = d[1].x - d[0].x == (int)s_vk.sc_extent.width && d[1].y - d[0].y == (int)s_vk.sc_extent.height;
+    assert(clears == !whole);
+    clears = 0;
+    picture_w = d[1].x - d[0].x; picture_h = d[1].y - d[0].y;
+}
+static void clear_window(VkCommandBuffer cb, VkImage image, VkImageLayout layout, const VkClearColorValue* v,
+                         u32 n, const VkImageSubresourceRange* r)
+{
+    assert(live && image == s_vk.sc_images[1] && layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && n == 1);
+    clears++;
+}
+static atomic_int stop_shapes;
+static void* change_shape(void* unused)
+{
+    while (!atomic_load(&stop_shapes)) {
+        assert(!rsx_vulkan_backend_set_present_aspect(2, 1));
+        assert(!rsx_vulkan_backend_set_present_aspect(1, 2));
+    }
+    return NULL;
 }
 static VkResult reset(VkDevice d, u32 n, const VkFence* f) { return VK_SUCCESS; }
 static VkResult wait_fences(VkDevice d, u32 n, const VkFence* f, VkBool32 all, uint64_t t)
@@ -539,6 +560,7 @@ int main(int argc, char** argv)
     pvkEndCommandBuffer = end;
     pvkCmdPipelineBarrier = barrier;
     pvkCmdBlitImage = blit;
+    pvkCmdClearColorImage = clear_window;
     pvkResetFences = reset;
     pvkWaitForFences = wait_fences;
     pvkQueueSubmit = submit;
@@ -764,7 +786,24 @@ int main(int argc, char** argv)
     assert(!rsx_vulkan_backend_pump_messages() && replacements == 4 && live);
     acquire_result = VK_SUCCESS;
     vk_present_window();
-    assert(presents == 5);
+    assert(presents == 5 && picture_w == (int)s_vk.sc_extent.width && picture_h == 480);
+    /* The host's shape: used by the next present, whole when another thread
+     * changes it, and kept until it is set again. */
+    s_vk.width = 1280; s_vk.height = 720;
+    vk_present_window();
+    assert(presents == 6 && picture_w == 853 && picture_h == 480);
+    assert(!rsx_vulkan_backend_set_present_aspect(4, 1));
+    vk_present_window();
+    assert(presents == 7 && picture_w == 960 && picture_h == 240);
+    assert(!rsx_vulkan_backend_set_present_aspect(1, 2));
+    pthread_t shapes;
+    assert(!pthread_create(&shapes, NULL, change_shape, NULL));
+    for (int i = 0; i < 200000; ++i) {
+        vk_record_window_blit((VkCommandBuffer)1, 1);
+        assert((picture_w == 960 && picture_h == 480) || (picture_w == 240 && picture_h == 480));
+    }
+    atomic_store(&stop_shapes, 1);
+    pthread_join(shapes, NULL);
 
     width = 0;
     lose();

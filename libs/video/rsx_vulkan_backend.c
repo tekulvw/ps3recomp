@@ -3746,8 +3746,21 @@ static VkCommandBuffer vk_present_record_begin(void)
     return cb;
 }
 
+/* rsx_vulkan_backend_set_present_aspect: width << 32 | height in one value,
+ * so a present on any thread never reads half of a change. 0 is the default,
+ * the display size's own shape. */
+static atomic_uint_fast64_t s_vk_present_aspect;
+
+int rsx_vulkan_backend_set_present_aspect(u32 width, u32 height)
+{
+    if (!width || !height || width > 65535u || height > 65535u ||
+        width > 16u * height || height > 16u * width) return -1;
+    atomic_store(&s_vk_present_aspect, (u64)width << 32 | height);
+    return 0;
+}
+
 /* Record the blit of the offscreen target into swapchain image `idx`, from
- * GENERAL to PRESENT_SRC. */
+ * GENERAL to PRESENT_SRC: undistorted and centred, black around it. */
 static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
 {
     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
@@ -3760,12 +3773,42 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
     };
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           0, 0, NULL, 0, NULL, 1, &b);
+
+    /* The default is the display size and not out_w x out_h, which present
+     * scaling rounds. Swapchain creation rejects zero extents. Round down and
+     * leave an odd spare pixel on the right or bottom. A single spare pixel in
+     * all is rounding (1366x768 for 16:9): fill it, no black line. */
+    const u32 dw = s_vk.sc_extent.width, dh = s_vk.sc_extent.height;
+    u32 w = dw, h = dh;
+    const u64 shape = atomic_load(&s_vk_present_aspect);
+    const u32 aw = shape ? (u32)(shape >> 32) : s_vk.width, ah = shape ? (u32)shape : s_vk.height;
+    const u64 across = (u64)dw * ah, down = (u64)dh * aw;
+    if (across > down) {
+        w = (u32)(down / ah);
+        if (dw - w == 1) w = dw;
+        else if (!w) w = 1;
+    } else if (across < down) {
+        h = (u32)(across / aw);
+        if (dh - h == 1) h = dh;
+        else if (!h) h = 1;
+    }
+    const u32 x = (dw - w) / 2, y = (dh - h) / 2;
+    if (w != dw || h != dh) {
+        /* Contents were discarded. Clear every acquired image and order
+         * the overlapping transfer writes before blitting over the centre. */
+        const VkClearColorValue black = { .float32 = { 0, 0, 0, 1 } };
+        pvkCmdClearColorImage(cb, b.image, b.newLayout, &black, 1, &b.subresourceRange);
+        b.oldLayout = b.newLayout;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 1, &b);
+    }
     VkImageBlit blit = {
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.out_w, (int32_t)s_vk.out_h, 1 } },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .dstOffsets = { { 0, 0, 0 },
-                        { (int32_t)s_vk.sc_extent.width, (int32_t)s_vk.sc_extent.height, 1 } },
+        .dstOffsets = { { (int32_t)x, (int32_t)y, 0 },
+                        { (int32_t)(x + w), (int32_t)(y + h), 1 } },
     };
     pvkCmdBlitImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
                     s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

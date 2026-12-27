@@ -82,6 +82,16 @@ int  rsx_vulkan_backend_init(u32 width, u32 height, const char* title);
  * nothing. Returns 0, or -1 for a percentage outside 100..400. */
 int rsx_vulkan_backend_set_present_scale(u32 percent);
 
+/* The shape the window shows the finished picture in. A window of another
+ * shape gets the whole picture undistorted and centred, with black bars.
+ * Without a call it is the shape of the display size given to init (16:9 for
+ * 1280x720). For a host whose picture is meant for another one, such as a
+ * wider view rendered into the same display size. Only the ratio counts; the
+ * display image, readback and dumps are unchanged. Any thread, any time: the
+ * next present recorded uses it, and it stays set across init. Returns 0, or
+ * -1 and no change for a side outside 1..65535 or a ratio beyond 16:1. */
+int rsx_vulkan_backend_set_present_aspect(u32 width, u32 height);
+
 /* Requires explicit PS3RECOMP_VK_FRONTEND=1 before init (Vulkan1.1), an
  * existing compute-capable graphics queue, and no implicit device creation. */
 int rsx_vulkan_backend_frontend_available(void);
