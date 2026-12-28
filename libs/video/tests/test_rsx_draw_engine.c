@@ -2651,6 +2651,84 @@ static void test_single_present(void)
     engine_down();
 }
 
+/* A title clears a depth target, later reuses its memory for compressed
+ * textures and samples the one at the target's address. The target's old
+ * clear must not be stored over them. The target is 256 pixels wide at 4
+ * bytes, so 4 KiB is its first four rows. */
+static void test_compressed_texture_over_old_depth(void)
+{
+    printf("-- compressed textures in an old depth target's memory\n");
+    static const u32 fmts[3] = { 0x86u, 0x87u, 0x88u };   /* DXT1, DXT23, DXT45 */
+    u8* z = vm_base + GUEST_LOCAL_EA + ZETA_OFFSET;
+    const int cap = 4096;
+    for (int k = 0; k < 3; k++)
+        for (int linear = 0; linear < 2; linear++) {
+            int sn = 0, rb = 0;
+            engine_up();
+            const unsigned long long c0 = rsx_draw_engine_depth_stores_kept_back();
+            cleared_zeta(1);
+            for (int i = 0; i < cap; i++) z[i] = (u8)(i * 7 + 3);   /* the texture and its neighbours */
+            m(M_ZETA_OFFSET, ZETA_OFFSET + 0x100000u);
+            m(M_COLOR_MASK, 0x01010101u);
+            bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
+            m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((fmts[k] | (linear ? 0x20u : 0u)) << 8) | (1u << 16));
+            const int uploads = stub.n_texture_create;
+            sn = stub.n_depth_snapshot; rb = stub.n_depth_readback;
+            draw_triangle();
+            draw_triangle();
+            int changed = 0;
+            for (int i = 0; i < cap; i++) changed += z[i] != (u8)(i * 7 + 3);
+            CHECK(changed == 0 && stub.n_depth_readback == rb && stub.n_depth_snapshot == sn,
+                  "format 0x%02X%s: the old depth stays out of guest memory (%d bytes changed, %d readbacks)",
+                  fmts[k], linear ? " linear" : "", changed, stub.n_depth_readback - rb);
+            CHECK(stub.n_texture_create == uploads + 1 && stub.bound_tex[0] == stub.last_created_texture,
+                  "the texture is decoded from guest memory");
+            CHECK(rsx_draw_engine_depth_stores_kept_back() == c0 + 1,
+                  "counted once for two draws (%llu)", rsx_draw_engine_depth_stores_kept_back() - c0);
+            engine_down();
+        }
+
+    /* A depth-only pass names its zeta as colour A too: that older colour
+     * target is not the texture either. */
+    int sn = 0, rb = 0;
+    engine_up();
+    cleared_zeta(1);
+    m(M_COLOR_A_OFFSET, ZETA_OFFSET);
+    m(M_DEPTH_TEST, 1u); m(M_DEPTH_WRITE, 1u);
+    draw_triangle();
+    m(M_COLOR_A_OFFSET, 0x90000u);
+    sample_zeta(0x86u, 0, &sn, &rb);
+    CHECK(rb == 0 && stub.bound_tex[0] == stub.last_created_texture,
+          "with a colour target at the address, guest memory is still what is read (%d readbacks)", rb);
+    /* The depth keeps its claim: a read that can be one is served as before. */
+    sample_zeta(0x85u, 0, &sn, &rb);
+    CHECK(rb == 1 && z[0] == 0x80 && z[1] == 0 && z[2] == 0 && z[3] == 0,
+          "a later A8R8G8B8 read of the same target still gets its depth (%d readbacks, %02X%02X%02X%02X)",
+          rb, z[0], z[1], z[2], z[3]);
+    engine_down();
+
+    /* DEPTH16 of a Z16 shadow map, the other store a title needs. */
+    engine_up();
+    cleared_zeta(1);
+    m(M_SURFACE_FORMAT, 8u | (1u << 5));
+    m(M_ZETA_PITCH, 256u * 2u);
+    m(M_DEPTH_TEST, 1u); m(M_DEPTH_WRITE, 1u);
+    draw_triangle();
+    sample_zeta(0x92u, 0, &sn, &rb);
+    CHECK(rb == 1 && z[0] == 0x80 && z[1] == 0x00,
+          "a Z16 target read as DEPTH16 is still stored (%d readbacks, %02X%02X)", rb, z[0], z[1]);
+    engine_down();
+
+    setenv("PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED", "1", 1);
+    engine_up();
+    cleared_zeta(1);
+    memset(z, 0x5A, (size_t)cap);
+    sample_zeta(0x86u, 0, &sn, &rb);
+    CHECK(rb == 1 && z[0] != 0x5A, "PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED=1 stores as before (%d readbacks)", rb);
+    engine_down();
+    unsetenv("PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED");
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -2700,6 +2778,7 @@ int main(int argc, char** argv)
     test_depth_read_as_color_gpu_view();
     test_depth_snapshot_released();
     test_cleared_depth_snapshot();
+    test_compressed_texture_over_old_depth();
     test_depth_snapshot_refilled_in_place();
     test_color_read_as_float();
     test_immediate_compositor();
