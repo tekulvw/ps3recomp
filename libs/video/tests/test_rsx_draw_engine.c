@@ -2697,6 +2697,7 @@ static void test_compressed_texture_over_old_depth(void)
     m(M_DEPTH_TEST, 1u); m(M_DEPTH_WRITE, 1u);
     draw_triangle();
     m(M_COLOR_A_OFFSET, 0x90000u);
+    memset(z, 0x5A, (size_t)cap);
     sample_zeta(0x86u, 0, &sn, &rb);
     CHECK(rb == 0 && stub.bound_tex[0] == stub.last_created_texture,
           "with a colour target at the address, guest memory is still what is read (%d readbacks)", rb);
@@ -2714,9 +2715,10 @@ static void test_compressed_texture_over_old_depth(void)
     m(M_ZETA_PITCH, 256u * 2u);
     m(M_DEPTH_TEST, 1u); m(M_DEPTH_WRITE, 1u);
     draw_triangle();
+    memset(z, 0x5A, (size_t)cap);              /* nothing an earlier case stored may pass for it */
     sample_zeta(0x92u, 0, &sn, &rb);
-    CHECK(rb == 1 && z[0] == 0x80 && z[1] == 0x00,
-          "a Z16 target read as DEPTH16 is still stored (%d readbacks, %02X%02X)", rb, z[0], z[1]);
+    CHECK(rb == 1 && z[0] == 0x80 && z[1] == 0x00 && z[2] == 0x80 && z[3] == 0x00,
+          "a Z16 target read as DEPTH16 is still stored (%d readbacks, %02X%02X %02X%02X)", rb, z[0], z[1], z[2], z[3]);
     engine_down();
 
     setenv("PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED", "1", 1);

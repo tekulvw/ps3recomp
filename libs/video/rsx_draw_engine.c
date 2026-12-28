@@ -6245,7 +6245,7 @@ int rsx_draw_engine_native_publish_external(const rsx_native_external_pass* p)
                 eng_zdepth* v=&g.zdepths[slots[i]];v->depth_serial=++g.write_serial;v->guest_dirty=1;
                 v->snapshot_valid=0;
                 if(w->planes&2)v->had_write=1;
-                v->used_w=w->source_clip_width;v->used_h=w->source_clip_height;
+                v->used_w=w->source_clip_width;v->used_h=w->source_clip_height;v->written_frame=g.frames;
             }
         }
         /* Only the last written physical layout per guest EA becomes current.

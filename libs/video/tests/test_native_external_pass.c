@@ -4,6 +4,7 @@
 #undef main
 #include "rsx_native_handoff.h"
 #include <assert.h>
+#include <unistd.h>
 static rsx_native_external_pass pass(void) {
     rsx_native_external_pass p={.abi_version=1,.struct_size=sizeof(p),
         .source_observation=123,.native_generation=19,.native_ticket=41};
@@ -107,6 +108,31 @@ int main(void){
     assert(rsx_draw_engine_native_image_clear_planes(found.native_handle,4)==-5);
     upload_programs(4);fresh_arrays();draw_triangle();
     assert(!status().failure&&stub.n_depth_snapshot==2);
+    /* A depth write published from outside restarts the target's age: three
+     * frames before the publication, two after it. */
+    engine_down();engine_up();
+    m(M_CONTEXT_DMA_ZETA,DMA_LOCAL);m(M_SURFACE_FORMAT,8u|(2u<<5));
+    m(M_ZETA_OFFSET,ZETA_OFFSET);m(M_ZETA_PITCH,256u*4);m(M_COLOR_A_OFFSET,0x90000);
+    m(M_COLOR_MASK,0);m(M_CLEAR_BUFFERS,RSX_CLEAR_DEPTH);
+    for(int i=0;i<3;++i)rsx_draw_engine_present();
+    found=(rsx_native_image_match){.abi_version=1,.struct_size=sizeof(found)};
+    assert(rsx_draw_engine_native_image(&key,&found)==1);
+    writes[0]=(rsx_native_external_image_write){.key=key,.native_handle=found.native_handle,
+        .planes=2,.source_clip_width=256,.source_clip_height=256};
+    p=pass();p.writes=writes;p.write_count=1;
+    assert(!rsx_draw_engine_native_publish_external(&p));
+    for(int i=0;i<2;++i)rsx_draw_engine_present();
+    m(M_ZETA_OFFSET,ZETA_OFFSET+0x100000);m(M_COLOR_MASK,0x01010101);
+    bind_texture_unit(RSX_LOCATION_LOCAL,ZETA_OFFSET);
+    m(M_TEX_UNIT+4,1u|(2u<<4)|(0x86u<<8)|(1u<<16));
+    upload_programs(4);fresh_arrays();
+    { FILE* log=tmpfile();assert(log);fflush(stderr);
+      const int keep=dup(2);assert(keep>=0&&dup2(fileno(log),2)==2);
+      draw_triangle();fflush(stderr);
+      assert(dup2(keep,2)==2);close(keep);
+      char text[4096];rewind(log);text[fread(text,1,sizeof(text)-1,log)]=0;fclose(log);
+      assert(!status().failure&&strstr(text,"not stored over a compressed texture"));
+      if(!strstr(text,"last written 2 frames")){fputs(text,stderr);assert(!"age counts from the published write");} }
     engine_down();engine_up();p=pass();assert(!rsx_draw_engine_native_publish_external(&p));
     upload_programs(4);fresh_arrays();assert(!rsx_draw_engine_native_abort_external(123,19,41,-7));
     draw_triangle();assert(!stub.n_draw&&status().failure==10&&status().native_ticket==41);
