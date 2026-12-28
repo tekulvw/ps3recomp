@@ -2731,6 +2731,83 @@ static void test_compressed_texture_over_old_depth(void)
     unsetenv("PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED");
 }
 
+static int g_compressed_snapshots;
+static u32 compressed_snapshot(void* user, u32 target)
+{
+    (void)user; (void)target;
+    g_compressed_snapshots++;
+    return 0x7000u;
+}
+
+/* The same for the memory of an old colour target: the texture there is
+ * decoded from guest memory, not a view of the target's image. */
+static void test_compressed_texture_over_old_color(void)
+{
+    printf("-- compressed textures in an old colour target's memory\n");
+    static const u32 fmts[3] = { 0x86u, 0x87u, 0x88u };
+    const u32 at = 0xA0000u;
+    u8* c = vm_base + GUEST_LOCAL_EA + at;
+    for (int k = 0; k < 4; k++) {               /* the last one is an uncompressed read */
+        const u32 fmt = k < 3 ? fmts[k] : 0x85u;
+        engine_up();
+        const unsigned long long c0 = rsx_draw_engine_surfaces_not_sampled();
+        m(M_COLOR_A_OFFSET, at);
+        m(M_CLEAR_BUFFERS, 0xF0u);
+        draw_triangle();
+        m(M_COLOR_A_OFFSET, 0x90000u);
+        for (int i = 0; i < 4096; i++) c[i] = (u8)(i * 5 + 1);
+        bind_texture_unit(RSX_LOCATION_LOCAL, at);
+        m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((fmt | 0x20u) << 8) | (1u << 16));
+        const int uploads = stub.n_texture_create;
+        draw_triangle();
+        draw_triangle();
+        int changed = 0;
+        for (int i = 0; i < 4096; i++) changed += c[i] != (u8)(i * 5 + 1);
+        if (k < 3)
+            CHECK(stub.n_texture_create == uploads + 1 && stub.bound_tex[0] == stub.last_created_texture &&
+                  changed == 0 && rsx_draw_engine_surfaces_not_sampled() == c0 + 1,
+                  "format 0x%02X: decoded from guest memory, counted once (%d uploads, %d bytes changed, %llu)",
+                  fmt, stub.n_texture_create - uploads, changed, rsx_draw_engine_surfaces_not_sampled() - c0);
+        else
+            CHECK(stub.n_texture_create == uploads && rsx_draw_engine_surfaces_not_sampled() == c0,
+                  "an A8R8G8B8 read still samples the target (%d uploads)", stub.n_texture_create - uploads);
+        engine_down();
+    }
+
+    /* At the address of the target the draw itself writes: no copy of it. */
+    engine_up();
+    rsx_draw_backend be = g_stub_backend;
+    be.color_snapshot = compressed_snapshot;
+    rsx_draw_engine_set_backend(&be);
+    g_compressed_snapshots = 0;
+    m(M_COLOR_A_OFFSET, at);
+    draw_triangle();
+    bind_texture_unit(RSX_LOCATION_LOCAL, at);
+    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((0x86u | 0x20u) << 8) | (1u << 16));
+    const int draws = stub.n_draw, uploads = stub.n_texture_create;
+    draw_triangle();
+    CHECK(stub.n_draw == draws + 1 && stub.n_texture_create == uploads + 1 &&
+          stub.bound_tex[0] == stub.last_created_texture,
+          "at the current target's address it is guest memory too (%d draws, %d uploads)",
+          stub.n_draw - draws, stub.n_texture_create - uploads);
+    CHECK(g_compressed_snapshots == 0, "the target is not copied for it (%d)", g_compressed_snapshots);
+    rsx_draw_engine_set_backend(&g_stub_backend);
+    engine_down();
+
+    setenv("PS3RECOMP_RSX_SURFACE_AS_COMPRESSED", "1", 1);
+    engine_up();
+    m(M_COLOR_A_OFFSET, at);
+    draw_triangle();
+    m(M_COLOR_A_OFFSET, 0x90000u);
+    bind_texture_unit(RSX_LOCATION_LOCAL, at);
+    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((0x86u | 0x20u) << 8) | (1u << 16));
+    const int before = stub.n_texture_create;
+    draw_triangle();
+    CHECK(stub.n_texture_create == before, "PS3RECOMP_RSX_SURFACE_AS_COMPRESSED=1 samples the target as before");
+    engine_down();
+    unsetenv("PS3RECOMP_RSX_SURFACE_AS_COMPRESSED");
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -2781,6 +2858,7 @@ int main(int argc, char** argv)
     test_depth_snapshot_released();
     test_cleared_depth_snapshot();
     test_compressed_texture_over_old_depth();
+    test_compressed_texture_over_old_color();
     test_depth_snapshot_refilled_in_place();
     test_color_read_as_float();
     test_immediate_compositor();

@@ -127,6 +127,9 @@ typedef struct {
     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
     u32 queued_clear_planes; /* actual full-allocation clear commands only */
     int guest_dirty;        /* rendered since guest memory last got a copy   */
+    u32 written_frame;      /* g.frames of the last colour write             */
+    u64 kept_serial;        /* the color_serial a compressed texture's read was
+                             * last reported for (eng_surface_under_compressed) */
 } eng_surface;
 
 typedef struct {
@@ -875,6 +878,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
     s->handle = handle;
     s->color_serial = 0;
+    s->kept_serial = 0;
     s->queued_clear_planes = 0;
     s->guest_dirty = 0;
     if (slot == g.n_surfaces) g.n_surfaces++;
@@ -2059,10 +2063,14 @@ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
  * PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED=1 (read at engine init) stores the
  * depth there again, the old behaviour. */
 static int s_depth_store_compressed;
+static int eng_format_compressed(u32 base_fmt)
+{
+    return base_fmt >= 0x86u && base_fmt <= 0x88u;   /* DXT1, DXT23, DXT45 */
+}
 static unsigned long long s_depth_stores_kept_back;
 static int eng_zdepth_under_compressed(u32 slot, const rsx_dsp_texture* t, u32 base_fmt)
 {
-    if (s_depth_store_compressed || base_fmt < 0x86u || base_fmt > 0x88u) return 0;  /* DXT1, DXT23, DXT45 */
+    if (s_depth_store_compressed || !eng_format_compressed(base_fmt)) return 0;
     eng_zdepth* z = &g.zdepths[slot];
     /* Once per write to the target: every draw with the texture comes here. */
     if (z->guest_dirty && z->kept_serial != z->depth_serial) {
@@ -2081,12 +2089,38 @@ static int eng_zdepth_under_compressed(u32 slot, const rsx_dsp_texture* t, u32 b
 }
 unsigned long long rsx_draw_engine_depth_stores_kept_back(void) { return s_depth_stores_kept_back; }
 
+/* The same for a colour target: its pixels are not 4x4 blocks, so a view of
+ * the image is never what a compressed texture at its address shows. Guest
+ * memory is read as it is; nothing was stored there before either.
+ * PS3RECOMP_RSX_SURFACE_AS_COMPRESSED=1 (read at engine init) samples the
+ * target's image again, the old behaviour. */
+static int s_surface_as_compressed;
+static unsigned long long s_surfaces_not_sampled;
+static int eng_surface_under_compressed(u32 slot, const rsx_dsp_texture* t, u32 base_fmt)
+{
+    if (s_surface_as_compressed || !eng_format_compressed(base_fmt)) return 0;
+    eng_surface* s = &g.surfaces[slot];
+    if (s->color_serial && s->kept_serial != s->color_serial) {
+        s->kept_serial = s->color_serial;
+        s_surfaces_not_sampled++;
+        static u32 logs = 0;
+        if (PS3_LOG_FIRST(logs, 64))
+            fprintf(stderr, "[rsx engine] colour target %u:0x%08X %ux%u (pitch %u) not sampled as a compressed texture"
+                            " (format 0x%02X %ux%u); last written %u frames and %llu target writes ago\n",
+                    s->location, s->offset, s->w, s->h, s->pitch, base_fmt, t->width, t->height,
+                    g.frames - s->written_frame, (unsigned long long)(g.write_serial - s->color_serial));
+    }
+    return 1;
+}
+unsigned long long rsx_draw_engine_surfaces_not_sampled(void) { return s_surfaces_not_sampled; }
+
 static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
 {
     const u64 serial = ++g.write_serial;
     for (u32 i = 0; i < n_targets; i++) {
         g.surfaces[targets[i]].color_serial = serial;
         g.surfaces[targets[i]].guest_dirty = 1;
+        g.surfaces[targets[i]].written_frame = g.frames;
     }
 }
 
@@ -4171,9 +4205,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 zsrc = (int)i;
             break;
         }
-        if (zsrc >= 0 && eng_zdepth_under_compressed((u32)zsrc, &t, base_fmt)) {
-            /* The depth is the newest write here, so an older colour target
-             * at the address is not this texture either: guest memory. */
+        if (zsrc >= 0 ? eng_zdepth_under_compressed((u32)zsrc, &t, base_fmt)
+                      : surface_at >= 0 && eng_surface_under_compressed((u32)surface_at, &t, base_fmt)) {
+            /* Neither target at the address is this texture: guest memory. */
             textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                            t.width, t.height, t.mipmaps, t.pitch,
                                            (int)t.cubemap, t.remap & 0xFFFFu,
@@ -5488,6 +5522,8 @@ static int original_rsx_draw_engine_init(u32 width, u32 height)
       s_snapshot_cleared = !(e && !strcmp(e, "0")); }
     { const char* e = getenv("PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED");
       s_depth_store_compressed = e && !strcmp(e, "1"); }
+    { const char* e = getenv("PS3RECOMP_RSX_SURFACE_AS_COMPRESSED");
+      s_surface_as_compressed = e && !strcmp(e, "1"); }
     { const char* e = getenv("PS3RECOMP_RSX_TEXTURE_IN_PLACE");
       s_texture_in_place = !(e && !strcmp(e, "0")); }
     { const char* e = getenv("PS3RECOMP_RSX_TEXTURE_REWRITE_HASH");
@@ -6240,7 +6276,7 @@ int rsx_draw_engine_native_publish_external(const rsx_native_external_pass* p)
         for(u32 i=0;i<write_count;++i) {
             const rsx_native_external_image_write* w=eng_external_ordered_write(p,clears,clear_count,i);
             if(w->key.kind==0) {
-                eng_surface* v=(slots[i]&ENG_NATIVE_STAGE_BIT)?&s_native_images.images[slots[i]&~ENG_NATIVE_STAGE_BIT].color:&g.surfaces[slots[i]];v->color_serial=++g.write_serial;v->guest_dirty=1;
+                eng_surface* v=(slots[i]&ENG_NATIVE_STAGE_BIT)?&s_native_images.images[slots[i]&~ENG_NATIVE_STAGE_BIT].color:&g.surfaces[slots[i]];v->color_serial=++g.write_serial;v->guest_dirty=1;v->written_frame=g.frames;
             } else {
                 eng_zdepth* v=&g.zdepths[slots[i]];v->depth_serial=++g.write_serial;v->guest_dirty=1;
                 v->snapshot_valid=0;

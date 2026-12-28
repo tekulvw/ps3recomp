@@ -72,6 +72,11 @@ the memory alone. The first 64 such cases are logged (`not stored over a compres
 the target's address, size and age, once per write to the target.
 `PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED=1`, read at engine init, restores the store.
 
+A compressed texture at a colour target's address is read from guest memory for the same reason; it
+used to show the target's image. `PS3RECOMP_RSX_SURFACE_AS_COMPRESSED=1` restores that. A title
+that builds compressed blocks with the GPU and reads them back as a DXT texture gets neither: the
+target's image was never decoded as blocks, and its pixels are not stored to guest memory for it.
+
 Not covered: an uncompressed texture placed at the start of an old depth target. Nothing in the
 texture's state tells it from a real depth read, and guest CPU and SPU writes to the memory are not
 reported to the engine.

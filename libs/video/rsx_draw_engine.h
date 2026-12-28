@@ -423,6 +423,8 @@ unsigned long long rsx_draw_engine_cleared_depth_snapshots(void);
  * their address is compressed, so other data lies there now; one count per
  * write to the target. */
 unsigned long long rsx_draw_engine_depth_stores_kept_back(void);
+/* The same for colour targets: not sampled as a compressed texture. */
+unsigned long long rsx_draw_engine_surfaces_not_sampled(void);
 /* Texture reads of depth that reached neither a snapshot, a GPU view nor a
  * guest-memory store (see the engine's one-time report). */
 u64 rsx_draw_engine_depth_unstored_count(void);

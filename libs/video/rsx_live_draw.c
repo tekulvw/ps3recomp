@@ -7918,9 +7918,20 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                     zeta_pref = 1;
                     break;
                 }
-        const int current_feedback = !zeta_pref &&
+        /* A compressed texture is never a view of a colour surface, whose
+         * pixels are not 4x4 blocks: the title has reused the memory, and the
+         * texture is read from guest memory as it is.
+         * PS3RECOMP_RSX_SURFACE_AS_COMPRESSED=1 samples the surface again. */
+        static int as_compressed = -1;
+        if (as_compressed < 0) {
+            const char* e = getenv("PS3RECOMP_RSX_SURFACE_AS_COMPRESSED");
+            as_compressed = e && !strcmp(e, "1");
+        }
+        const u32 bind_base = t.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
+        const int compressed = !as_compressed && bind_base >= 0x86u && bind_base <= 0x88u;   /* DXT1, DXT23, DXT45 */
+        const int current_feedback = !zeta_pref && !compressed &&
             surface_feedback_matches(&g.surfaces[target], &t, &sf);
-        if (!zeta_pref && !current_feedback) { u32 best_gen = 0;
+        if (!zeta_pref && !compressed && !current_feedback) { u32 best_gen = 0;
           for (u32 i = 0; i < g.n_surfaces; i++) {
               const surface_t* sf_i = &g.surfaces[i];
               if (sf_i->location != t.location || sf_i->offset != t.offset ||
@@ -8030,7 +8041,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                 fprintf(stderr, "\n");
             }
         }
-        if (sampled < 0 && !zeta_pref && g.surfaces[target].location == t.location &&
+        if (sampled < 0 && !zeta_pref && !compressed && g.surfaces[target].location == t.location &&
             g.surfaces[target].offset == t.offset) {
             /* Reads its own render target: sample a copy of it. */
             slots[u] = surface_feedback_srv(target);

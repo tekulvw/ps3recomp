@@ -10,6 +10,9 @@
  *      linear A8R8G8B8 texture with pitch 64. Texel (x, y) of that texture is
  *      sample (x, y) of A, so every texel is white. Bound to the whole 16x16
  *      surface and scaled into the 8x8 texture, the right half would be black.
+ *   C. the memory of A gets a DXT1 texture of one solid green block colour, as
+ *      a title that reuses it would load, and an 8x8 pass samples it there: it
+ *      must be green, from guest memory, not A's image.
  * Build and run: see live_draw_test_harness.h.
  */
 #include "live_draw_test_harness.h"
@@ -18,6 +21,7 @@
 
 #define SURF_A  0x00000000u   /* 8x8 pixels, 16x16 samples, pitch 64 */
 #define SURF_E  0x00010000u   /* 8x8, the result */
+#define SURF_F  0x00020000u   /* 8x8, the DXT1 result */
 #define VTX     0x00000000u
 #define FP_COL  0x00001000u
 #define FP_TX   0x00001100u
@@ -51,6 +55,24 @@ int main(void)
         char name[96];
         snprintf(name, sizeof name, "8x8 texture over a 16x16-sample surface reads its top-left "
                  "samples (%d of 64 white)", good);
+        ldh_check(name, good == 64);
+    }
+
+    /* Four blocks: colour 0 = colour 1 = green (565 little-endian), index 0. */
+    static const uint8_t green[8] = { 0xE0, 0x07, 0xE0, 0x07, 0, 0, 0, 0 };
+    for (u32 i = 0; i < 4; i++) memcpy(ldh_local + SURF_A + i * 8, green, 8);
+    ldh_surface(0x8u | (0x1u << 8), SURF_F, 32, 0x200000u, 64, 8, 8);
+    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF000000u);
+    ldh_m(NV4097_CLEAR_SURFACE, 0xF0u);
+    ldh_texture0(SURF_A, 0x86u, 8, 8, 0);                    /* DXT1 */
+    ldh_draw(FP_TX, 0x40u, 0, 0, 0x207u);                    /* C */
+    const int okc = ldh_read_rgb(SURF_F, "alias_subrect_f.ppm", rgb, 8, 8, &w, &h) == 0 && w == 8 && h == 8;
+    ldh_check("DXT1 result surface read back (8x8)", okc);
+    if (okc) {
+        int good = 0;
+        for (u32 i = 0; i < 64; i++) good += rgb[i * 3] < 40 && rgb[i * 3 + 1] > 200 && rgb[i * 3 + 2] < 40;
+        char name[96];
+        snprintf(name, sizeof name, "a DXT1 texture over an old surface reads guest memory (%d of 64 green)", good);
         ldh_check(name, good == 64);
     }
     return ldh_done(T);
