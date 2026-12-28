@@ -143,6 +143,9 @@ typedef struct {
     int guest_dirty;       /* written since guest memory last got a copy     */
     u32 zfmt, pitch;       /* SURFACE_FORMAT depth field and zeta pitch then */
     u32 used_w, used_h;    /* the clip that write went through              */
+    u32 written_frame;     /* g.frames of that write                         */
+    u64 kept_serial;       /* the depth_serial a compressed texture's read was
+                            * last reported for (eng_zdepth_under_compressed) */
     /* PS3RECOMP_RSX_GPU_DEPTH_VIEW: the last GPU-built Z24S8 colour view and
      * what it was built from (handle, write serial, rectangle, format). */
     u32 view, view_handle, view_w, view_h, view_remap, view_fmt;
@@ -1162,6 +1165,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     z->snapshot_valid = 0;
     z->depth_serial = 0;
     z->guest_dirty = 0;
+    z->kept_serial = 0;
     if (slot == g.n_zdepths) g.n_zdepths++;
     return slot;
 }
@@ -2041,7 +2045,41 @@ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
     z->pitch = sf->zeta_pitch;
     z->used_w = sf->clip_w ? sf->clip_w : g.width;
     z->used_h = sf->clip_h ? sf->clip_h : g.height;
+    z->written_frame = g.frames;
 }
+
+/* A compressed texture at the address of a depth target. No depth format has
+ * 4x4 blocks, so the texture is never a view of the depth: the title has put
+ * other data where the depth target used to be. Storing the target there, as
+ * a read in any other format does, would write its whole rectangle over that
+ * texture and over whatever else now lies in the range, for good -- the
+ * title's only copy is the one in guest memory. The texture is decoded from
+ * guest memory as it is, and the depth target keeps its contents and its
+ * claim, for a read that can be one.
+ * PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED=1 (read at engine init) stores the
+ * depth there again, the old behaviour. */
+static int s_depth_store_compressed;
+static unsigned long long s_depth_stores_kept_back;
+static int eng_zdepth_under_compressed(u32 slot, const rsx_dsp_texture* t, u32 base_fmt)
+{
+    if (s_depth_store_compressed || base_fmt < 0x86u || base_fmt > 0x88u) return 0;  /* DXT1, DXT23, DXT45 */
+    eng_zdepth* z = &g.zdepths[slot];
+    /* Once per write to the target: every draw with the texture comes here. */
+    if (z->guest_dirty && z->kept_serial != z->depth_serial) {
+        z->kept_serial = z->depth_serial;
+        s_depth_stores_kept_back++;
+        static u32 logs = 0;
+        if (PS3_LOG_FIRST(logs, 64))
+            fprintf(stderr, "[rsx engine] depth %u:0x%08X %ux%u (pitch %u, %u bytes) not stored over a compressed texture"
+                            " (format 0x%02X %ux%u); last written %u frames and %llu target writes ago%s\n",
+                    z->location, z->offset, z->used_w, z->used_h, z->pitch, z->pitch * z->used_h,
+                    base_fmt, t->width, t->height, g.frames - z->written_frame,
+                    (unsigned long long)(g.write_serial - z->depth_serial),
+                    z->had_write ? "" : ", cleared only");
+    }
+    return 1;
+}
+unsigned long long rsx_draw_engine_depth_stores_kept_back(void) { return s_depth_stores_kept_back; }
 
 static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
 {
@@ -4133,6 +4171,16 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 zsrc = (int)i;
             break;
         }
+        if (zsrc >= 0 && eng_zdepth_under_compressed((u32)zsrc, &t, base_fmt)) {
+            /* The depth is the newest write here, so an older colour target
+             * at the address is not this texture either: guest memory. */
+            textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                           t.width, t.height, t.mipmaps, t.pitch,
+                                           (int)t.cubemap, t.remap & 0xFFFFu,
+                                       (t.dimension == 3 && !t.cubemap) ? t.depth : 1u, 0);
+            eng_texture_descriptor_log(u, &t, textures[u], "upload", NULL);
+            continue;
+        }
         if (zsrc >= 0) {
             /* DEPTH24_D8 keeps the backend's own snapshot when it has one;
              * anything else goes through guest memory. */
@@ -5438,6 +5486,8 @@ static int original_rsx_draw_engine_init(u32 width, u32 height)
     g.height = height ? height : 720;
     { const char* e = getenv("PS3RECOMP_RSX_DEPTH_SNAPSHOT_CLEARED");
       s_snapshot_cleared = !(e && !strcmp(e, "0")); }
+    { const char* e = getenv("PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED");
+      s_depth_store_compressed = e && !strcmp(e, "1"); }
     { const char* e = getenv("PS3RECOMP_RSX_TEXTURE_IN_PLACE");
       s_texture_in_place = !(e && !strcmp(e, "0")); }
     { const char* e = getenv("PS3RECOMP_RSX_TEXTURE_REWRITE_HASH");
