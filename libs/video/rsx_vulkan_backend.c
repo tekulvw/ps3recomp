@@ -356,7 +356,7 @@ static atomic_int s_vulkan_unscoped_submit;
 static atomic_int s_vk_eng_failed;
 /* Batched engine recording (E6, PS3RECOMP_VK_BATCHED_ENGINE=1); defined below. */
 static int s_bat_on;
-enum { VK_RET_IMAGE = 1, VK_RET_BUFFER, VK_RET_SPARE, VK_RET_FRAMEBUFFER, VK_RET_PIPELINE, VK_RET_STAGE };
+enum { VK_RET_IMAGE = 1, VK_RET_BUFFER, VK_RET_SPARE, VK_RET_FRAMEBUFFER, VK_RET_PIPELINE, VK_RET_STAGE, VK_RET_SAMPLER };
 static int vk_bat_begin_op(void);
 static int vk_bat_end_op(void);
 static int vk_bat_flush(int wait);
@@ -375,7 +375,7 @@ static void vk_bat_shutdown(void);
 typedef struct {
     int kind;
     u64 ticket;                 /* 0: the open batch's, set when it is submitted */
-    union { vk_image im; vk_buffer buf; VkFramebuffer fb; VkPipeline pipe; } u;
+    union { vk_image im; vk_buffer buf; VkFramebuffer fb; VkPipeline pipe; VkSampler sampler; } u;
 } vk_bat_retired;
 typedef struct {
     VkCommandPool    pool;
@@ -5515,9 +5515,20 @@ static struct {
     u64                   vs_uploads, vs_reused;
 } s_e2;
 
-#define VK_ENG_SAMP_CACHE 64
-static struct { u64 key; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
+/* The engine's samplers by state. The least recently used one makes room when
+ * all are taken. s_esamp_hint remembers where a key was last found.
+ * s_esamp_seen is every distinct state so far (key + 1, open addressing),
+ * only for the log; it stops counting at three quarters full. */
+#define VK_ENG_SAMP_CACHE 256
+#define VK_ENG_SAMP_SEEN  4096
+static struct { u64 key, used; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
 static u32 s_esamp_count;
+static u64 s_esamp_serial;
+static u8  s_esamp_hint[256];
+static u64 s_esamp_seen[VK_ENG_SAMP_SEEN];
+static u32 s_esamp_states;
+static u64 s_esamp_fallbacks;
+static u64 s_esamp_retry_ns;      /* after a failed creation: not again before this */
 
 static void vk_eng_drop_framebuffer_at(u32 i)
 {
@@ -6150,16 +6161,53 @@ static int vk_eng_ensure_indices(VkDeviceSize bytes)
 
 /* rsx_be_sampler_desc is the registers decoded the D3D12 way; the wrap codes
  * stay the guest's 1..8, which vk_gcm_wrap already translates. */
+static u32 vk_eng_sampler_hash(u64 key) { return (u32)((key * 0x9E3779B97F4A7C15ull) >> 32); }
+
+/* Count a state the first time it is seen, and say so when a run passes 64
+ * (all the cache held before), 128 and 256 (all it holds now). */
+static void vk_eng_sampler_note_state(u64 key)
+{
+    u32 at = vk_eng_sampler_hash(key) % VK_ENG_SAMP_SEEN;
+    while (s_esamp_seen[at] && s_esamp_seen[at] != key + 1) at = (at + 1) % VK_ENG_SAMP_SEEN;
+    if (s_esamp_seen[at] || s_esamp_states >= VK_ENG_SAMP_SEEN / 4 * 3) return;
+    s_esamp_seen[at] = key + 1;
+    s_esamp_states++;
+    if (s_esamp_states == 65 || s_esamp_states == 129 || s_esamp_states == 257)
+        VK_LOG("engine: more than %u distinct sampler states (%u are cached)\n",
+               s_esamp_states - 1, VK_ENG_SAMP_CACHE);
+}
+
+/* The sampler of last resort: nearest, repeat, level 0 only. It ignores the
+ * minimum LOD, so it can show levels the title has not loaded. */
+static VkSampler vk_eng_sampler_fallback(const char* why)
+{
+    if (!s_esamp_fallbacks++)
+        VK_LOG("engine: sampler fallback used (nearest, repeat, level 0) at %u distinct states: %s\n",
+               s_esamp_states, why);
+    return s_vk.sampler;
+}
+
 static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
 {
-    u32 lo, hi;
-    memcpy(&lo, &d->min_lod, 4); memcpy(&hi, &d->max_lod, 4);
+    /* Both clamps are 4.8 fixed point, so 12 bits each hold them exactly. */
     const u64 key = (u64)d->min_linear | ((u64)d->mag_linear << 1) | ((u64)d->mip_linear << 2)
                   | ((u64)d->mip_present << 3) | ((u64)(d->wrap_s & 0xF) << 4)
                   | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
-                  | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
-    for (u32 i = 0; i < s_esamp_count; i++) if (s_esamp[i].key == key) return s_esamp[i].s;
-    if (s_esamp_count >= VK_ENG_SAMP_CACHE) return s_vk.sampler;
+                  | ((u64)((u32)(d->min_lod * 256.0f) & 0xFFFu) << 16)
+                  | ((u64)((u32)(d->max_lod * 256.0f) & 0xFFFu) << 28);
+    u8* hint = &s_esamp_hint[vk_eng_sampler_hash(key) >> 24];
+    u32 i = *hint;
+    if (i >= s_esamp_count || s_esamp[i].key != key)
+        for (i = 0; i < s_esamp_count && s_esamp[i].key != key; i++) {}
+    if (i < s_esamp_count) {
+        *hint = (u8)i;
+        s_esamp[i].used = ++s_esamp_serial;
+        return s_esamp[i].s;
+    }
+    vk_eng_sampler_note_state(key);
+    /* A failed creation is not repeated for every unit of every draw. */
+    if (s_esamp_retry_ns && rsx_build_now_ns() < s_esamp_retry_ns)
+        return vk_eng_sampler_fallback("vkCreateSampler failed");
     float min_lod = d->min_lod, max_lod = d->mip_present ? d->max_lod : d->min_lod;
     if (max_lod < min_lod) max_lod = min_lod;
     VkSamplerCreateInfo sci = {
@@ -6172,9 +6220,25 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
         .minLod = min_lod, .maxLod = max_lod,
         .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
     VkSampler smp;
-    if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) return s_vk.sampler;
-    s_esamp[s_esamp_count].key = key;
-    s_esamp[s_esamp_count++].s = smp;
+    if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) {
+        s_esamp_retry_ns = rsx_build_now_ns() + 1000000000ull;
+        return vk_eng_sampler_fallback("vkCreateSampler failed");
+    }
+    s_esamp_retry_ns = 0;
+    if (s_esamp_count < VK_ENG_SAMP_CACHE) i = s_esamp_count++;
+    else {
+        /* The oldest is never one of the draw being put together, which has at
+         * most 16. Recorded sets may still name it, so it is destroyed only
+         * when their batch has completed, like the images they name. */
+        i = 0;
+        for (u32 k = 1; k < s_esamp_count; k++) if (s_esamp[k].used < s_esamp[i].used) i = k;
+        if (!vk_bat_retire(VK_RET_SAMPLER, &s_esamp[i].s))
+            pvkDestroySampler(s_vk.device, s_esamp[i].s, NULL);
+    }
+    s_esamp[i].key = key;
+    s_esamp[i].used = ++s_esamp_serial;
+    s_esamp[i].s = smp;
+    *hint = (u8)i;
     return smp;
 }
 
@@ -6813,7 +6877,7 @@ static u64 vk_e5_submit(vk_e5_slot* sl, int recorded)
  *     ticket submits the open batch, so the ring is what bounds how far the
  *     consumer runs ahead of work queued behind native passes.
  *   - Descriptors. Every draw gets a fresh set from the batch's pool.
- *   - Lifetime. Images, buffers, framebuffers and pipelines released while
+ *   - Lifetime. Images, samplers, buffers, framebuffers and pipelines released while
  *     any batch may still use them are destroyed when the last ticket that
  *     could reference them retires.
  * Nothing about guest memory changes: inputs are still copied when recorded,
@@ -6864,6 +6928,7 @@ static void vk_bat_destroy_now(vk_bat_retired* r)
     case VK_RET_STAGE:       vk_stage_keep_or_destroy(&r->u.buf); break;
     case VK_RET_FRAMEBUFFER: pvkDestroyFramebuffer(s_vk.device, r->u.fb, NULL); break;
     case VK_RET_PIPELINE:    pvkDestroyPipeline(s_vk.device, r->u.pipe, NULL); break;
+    case VK_RET_SAMPLER:     pvkDestroySampler(s_vk.device, r->u.sampler, NULL); break;
     default: break;
     }
 }
@@ -6905,6 +6970,7 @@ static int vk_bat_retire(int kind, const void* object)
     case VK_RET_STAGE:       r->u.buf = *(const vk_buffer*)object; break;
     case VK_RET_FRAMEBUFFER: r->u.fb = *(const VkFramebuffer*)object; break;
     case VK_RET_PIPELINE:    r->u.pipe = *(const VkPipeline*)object; break;
+    case VK_RET_SAMPLER:     r->u.sampler = *(const VkSampler*)object; break;
     default: break;
     }
     return 1;
