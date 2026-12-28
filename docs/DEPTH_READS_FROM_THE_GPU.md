@@ -62,6 +62,20 @@ gets the synchronous store, as with the existing GPU depth view.
   touch the snapshot. A transfer that reads the target's guest bytes first triggers the store
   above.
 
+## Compressed textures
+
+No depth format has 4x4 blocks, so a DXT texture at a depth target's address is never a view of
+that depth: the title has reused the memory for other data. The engine used to store the target
+there like for any other format, which wrote the target's whole rectangle over the texture and its
+neighbours in the only copy the title has. It now decodes the texture from guest memory and leaves
+the memory alone. The first 64 such cases are logged (`not stored over a compressed texture`) with
+the target's address, size and age, once per write to the target.
+`PS3RECOMP_RSX_DEPTH_STORE_COMPRESSED=1`, read at engine init, restores the store.
+
+Not covered: an uncompressed texture placed at the start of an old depth target. Nothing in the
+texture's state tells it from a real depth read, and guest CPU and SPU writes to the memory are not
+reported to the engine.
+
 ## Synchronisation
 
 The backend's snapshot is a GPU copy recorded in stream order. On Vulkan it is an operation of
