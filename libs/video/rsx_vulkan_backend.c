@@ -5529,6 +5529,12 @@ static u64 s_esamp_seen[VK_ENG_SAMP_SEEN];
 static u32 s_esamp_states;
 static u64 s_esamp_fallbacks;
 static u64 s_esamp_retry_ns;      /* after a failed creation: not again before this */
+/* LAB ONLY: PS3RECOMP_VK_SAMPLER_LIMIT and its counters (vk_eng_sampler_lab). */
+static int s_esamp_limit = -1;    /* -1: not read yet, 0: unset, the fixed cache */
+static u32 s_esamp_min_lod_states;
+static u64 s_esamp_min_lod_fallbacks;
+static int s_esamp_lab_ended;
+static void vk_eng_sampler_lab_end(void);
 
 static void vk_eng_drop_framebuffer_at(u32 i)
 {
@@ -5992,6 +5998,7 @@ static void vk_eng2_shutdown(void* user)
     memset(&s_e2, 0, sizeof s_e2);
     for (u32 i = 0; i < s_esamp_count; i++) pvkDestroySampler(s_vk.device, s_esamp[i].s, NULL);
     s_esamp_count = 0;
+    vk_eng_sampler_lab_end();
 }
 
 /* Constants go straight into the shared UBO: vertex at 0, pixel at ps_off.
@@ -6172,6 +6179,7 @@ static void vk_eng_sampler_note_state(u64 key)
     if (s_esamp_seen[at] || s_esamp_states >= VK_ENG_SAMP_SEEN / 4 * 3) return;
     s_esamp_seen[at] = key + 1;
     s_esamp_states++;
+    if ((key >> 16) & 0xFFFu) s_esamp_min_lod_states++;
     if (s_esamp_states == 65 || s_esamp_states == 129 || s_esamp_states == 257)
         VK_LOG("engine: more than %u distinct sampler states (%u are cached)\n",
                s_esamp_states - 1, VK_ENG_SAMP_CACHE);
@@ -6187,14 +6195,105 @@ static VkSampler vk_eng_sampler_fallback(const char* why)
     return s_vk.sampler;
 }
 
+/* LAB ONLY, not for a release. PS3RECOMP_VK_SAMPLER_LIMIT=N (1..256) brings the
+ * old cache back with room for N states (it had 64): the old key, no
+ * replacement, and the default sampler for every state after the first N.
+ * Unset, the fixed cache is used. Either way the counters are logged once a
+ * minute and at exit. */
+static void vk_eng_sampler_lab_report(const char* when)
+{
+    char mode[32];
+    if (s_esamp_limit > 0) snprintf(mode, sizeof mode, "%d", s_esamp_limit);
+    else snprintf(mode, sizeof mode, "off");
+    VK_LOG("sampler lab (%s): limit=%s states=%u min_lod_states=%u fallbacks=%llu min_lod_fallbacks=%llu\n",
+           when, mode, s_esamp_states, s_esamp_min_lod_states,
+           (unsigned long long)s_esamp_fallbacks, (unsigned long long)s_esamp_min_lod_fallbacks);
+}
+static void vk_eng_sampler_lab_end(void)
+{
+    if (s_esamp_limit < 0 || s_esamp_lab_ended) return;
+    s_esamp_lab_ended = 1;
+    vk_eng_sampler_lab_report("exit");
+}
+static void vk_eng_sampler_lab_begin(void)
+{
+    const char* e = getenv("PS3RECOMP_VK_SAMPLER_LIMIT");
+    char* end = NULL;
+    const long v = e && *e ? strtol(e, &end, 10) : 0;
+    s_esamp_limit = 0;
+    if (!e || !*e)
+        VK_LOG("sampler lab: PS3RECOMP_VK_SAMPLER_LIMIT unset, fixed cache of %u\n", VK_ENG_SAMP_CACHE);
+    else if (*end || v < 1 || v > VK_ENG_SAMP_CACHE)
+        VK_LOG("sampler lab: PS3RECOMP_VK_SAMPLER_LIMIT=%s ignored (1..%u), fixed cache of %u\n",
+               e, VK_ENG_SAMP_CACHE, VK_ENG_SAMP_CACHE);
+    else {
+        s_esamp_limit = (int)v;
+        VK_LOG("sampler lab: PS3RECOMP_VK_SAMPLER_LIMIT=%d, OLD behaviour: states after the first %d "
+               "sample nearest, repeat, level 0\n", s_esamp_limit, s_esamp_limit);
+    }
+    atexit(vk_eng_sampler_lab_end);
+}
+/* Once a minute, looked at every 1024 lookups (a frame makes thousands). */
+static void vk_eng_sampler_lab_tick(void)
+{
+    static u32 calls;
+    static u64 next_ns;
+    if (calls++ & 1023u) return;
+    const u64 now = rsx_build_now_ns();
+    if (!next_ns) next_ns = now + 60000000000ull;
+    if (now < next_ns) return;
+    next_ns = now + 60000000000ull;
+    vk_eng_sampler_lab_report("minute");
+}
+/* The lookup as it was before the fix, with s_esamp_limit for its 64. */
+static VkSampler vk_eng_sampler_old(const rsx_be_sampler_desc* d)
+{
+    u32 lo, hi;
+    memcpy(&lo, &d->min_lod, 4); memcpy(&hi, &d->max_lod, 4);
+    const u64 key = (u64)d->min_linear | ((u64)d->mag_linear << 1) | ((u64)d->mip_linear << 2)
+                  | ((u64)d->mip_present << 3) | ((u64)(d->wrap_s & 0xF) << 4)
+                  | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
+                  | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
+    for (u32 i = 0; i < s_esamp_count; i++) if (s_esamp[i].key == key) return s_esamp[i].s;
+    if (s_esamp_count >= (u32)s_esamp_limit) {
+        if (d->min_lod > 0.0f) s_esamp_min_lod_fallbacks++;
+        return vk_eng_sampler_fallback("PS3RECOMP_VK_SAMPLER_LIMIT");
+    }
+    float min_lod = d->min_lod, max_lod = d->mip_present ? d->max_lod : d->min_lod;
+    if (max_lod < min_lod) max_lod = min_lod;
+    VkSamplerCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = d->mag_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .minFilter = d->min_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .mipmapMode = d->mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = vk_gcm_wrap(d->wrap_s), .addressModeV = vk_gcm_wrap(d->wrap_t),
+        .addressModeW = vk_gcm_wrap(d->wrap_r),
+        .minLod = min_lod, .maxLod = max_lod,
+        .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
+    VkSampler smp;
+    if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) {
+        if (d->min_lod > 0.0f) s_esamp_min_lod_fallbacks++;
+        return vk_eng_sampler_fallback("vkCreateSampler failed");
+    }
+    s_esamp[s_esamp_count].key = key;
+    s_esamp[s_esamp_count++].s = smp;
+    return smp;
+}
+
 static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
 {
+    if (s_esamp_limit < 0) vk_eng_sampler_lab_begin();
+    vk_eng_sampler_lab_tick();
     /* Both clamps are 4.8 fixed point, so 12 bits each hold them exactly. */
     const u64 key = (u64)d->min_linear | ((u64)d->mag_linear << 1) | ((u64)d->mip_linear << 2)
                   | ((u64)d->mip_present << 3) | ((u64)(d->wrap_s & 0xF) << 4)
                   | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
                   | ((u64)((u32)(d->min_lod * 256.0f) & 0xFFFu) << 16)
                   | ((u64)((u32)(d->max_lod * 256.0f) & 0xFFFu) << 28);
+    if (s_esamp_limit > 0) {
+        vk_eng_sampler_note_state(key);
+        return vk_eng_sampler_old(d);
+    }
     u8* hint = &s_esamp_hint[vk_eng_sampler_hash(key) >> 24];
     u32 i = *hint;
     if (i >= s_esamp_count || s_esamp[i].key != key)
@@ -6206,8 +6305,10 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
     }
     vk_eng_sampler_note_state(key);
     /* A failed creation is not repeated for every unit of every draw. */
-    if (s_esamp_retry_ns && rsx_build_now_ns() < s_esamp_retry_ns)
+    if (s_esamp_retry_ns && rsx_build_now_ns() < s_esamp_retry_ns) {
+        if (d->min_lod > 0.0f) s_esamp_min_lod_fallbacks++;
         return vk_eng_sampler_fallback("vkCreateSampler failed");
+    }
     float min_lod = d->min_lod, max_lod = d->mip_present ? d->max_lod : d->min_lod;
     if (max_lod < min_lod) max_lod = min_lod;
     VkSamplerCreateInfo sci = {
@@ -6222,6 +6323,7 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
     VkSampler smp;
     if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) {
         s_esamp_retry_ns = rsx_build_now_ns() + 1000000000ull;
+        if (d->min_lod > 0.0f) s_esamp_min_lod_fallbacks++;
         return vk_eng_sampler_fallback("vkCreateSampler failed");
     }
     s_esamp_retry_ns = 0;

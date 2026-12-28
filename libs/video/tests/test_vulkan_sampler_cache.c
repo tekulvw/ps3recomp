@@ -85,8 +85,38 @@ static unsigned count(const char* text)
     return n;
 }
 
+/* PS3RECOMP_VK_SAMPLER_LIMIT=N: the old cache with room for N states. */
+static int old_behaviour(u32 limit)
+{
+    VkSampler own[256];
+    char line[160];
+    s_bat.open = 1;
+    for (u32 i = 0; i < limit; i++) {
+        own[i] = get(i * 16, 4080);
+        CHECK(own[i] != FALLBACK && made[own[i]].minLod == (float)i / 16.0f);
+    }
+    CHECK(!s_esamp_fallbacks);
+    for (u32 i = limit; i < 255; i++) CHECK(get(i * 16, 4080) == FALLBACK);
+    for (u32 i = 0; i < limit; i++) CHECK(get(i * 16, 4080) == own[i]);
+    const unsigned past = limit < 255 ? 255 - limit : 0;
+    CHECK(created == limit && !destroyed && !s_bat.nret && s_esamp_fallbacks == past);
+    CHECK(count("sampler fallback used") == (past ? 1u : 0u) && count("OLD behaviour") == 1);
+    CHECK(count("(minute)") == 0);
+    now_ns += 60000000000ull;
+    for (int i = 0; i < 1024; i++) get(0, 4080);
+    snprintf(line, sizeof line, "sampler lab (minute): limit=%u states=255 min_lod_states=254 "
+             "fallbacks=%u min_lod_fallbacks=%u\n", limit, past, past);
+    CHECK(count(line) == 1);
+    vk_eng_sampler_lab_end(); vk_eng_sampler_lab_end();
+    CHECK(count("sampler lab (exit): limit=") == 1);
+    printf("sampler limit %u: %u fallbacks, %u failures\n", limit, past, failures);
+    return failures != 0;
+}
+
 int main(void)
 {
+    const char* limit = getenv("PS3RECOMP_VK_SAMPLER_LIMIT");
+    if (limit && atoi(limit) > 0) return old_behaviour((u32)atoi(limit));
     /* Neighbouring clamps are different states, up to the largest. */
     s_bat.open = 1;
     const VkSampler base = get(2048, 2560);
@@ -150,6 +180,11 @@ int main(void)
     for (u32 i = 0; i < 4000; i++) get(i, 4094);
     CHECK(s_esamp_states == VK_ENG_SAMP_SEEN / 4 * 3 && !latched);
 
+    CHECK(count(limit ? "=0 ignored" : "unset, fixed cache") == 1 && count("sampler lab (minute)") == 0);
+    now_ns += 60000000000ull;
+    for (int i = 0; i < 1024; i++) get(1500, 4000);
+    CHECK(count("sampler lab (minute): limit=off states=3072 ") == 1);
+    CHECK(count("fallbacks=2001 min_lod_fallbacks=2001\n") == 1);
     free(s_bat.ret);
     printf("sampler cache: %u created, %u destroyed, %u failures\n", created, destroyed, failures);
     return failures != 0;

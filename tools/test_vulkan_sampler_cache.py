@@ -33,4 +33,9 @@ with tempfile.TemporaryDirectory(prefix="vk-sampler-cache-") as tmp:
     subprocess.run([os.environ.get("CC", "cc"), "-std=gnu17", "-O1", "-Wall", "-Wextra", "-Werror",
                     "-I", tmp, "-I", str(root / "include"), "-I", str(video),
                     str(video / "tests/test_vulkan_sampler_cache.c"), "-o", str(binary)], check=True, timeout=120)
-    subprocess.run([str(binary)], check=True, timeout=60)
+    # Lab only: unset and invalid keep the fixed cache, a limit brings the old one back.
+    for limit in (None, "0", "1", "64"):
+        env = {k: v for k, v in os.environ.items() if k != "PS3RECOMP_VK_SAMPLER_LIMIT"}
+        if limit is not None:
+            env["PS3RECOMP_VK_SAMPLER_LIMIT"] = limit
+        subprocess.run([str(binary)], check=True, timeout=60, env=env)
